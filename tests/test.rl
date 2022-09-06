@@ -3,6 +3,9 @@ import "std/input.rl" as input;
 pub let is_testing = true;
 
 fn main(): int {
+    printf("res %i\n", 23 * -65);
+    printf("res %f\n", -65.2 / 23.5);
+
    let count: int = 0;
 
    while count <= 3 {
