@@ -1,5 +1,5 @@
 # Real Lang
-Simple toy language,
+Simple toy language compilier built in Rust and compiling to machine code using llvm-ir,
 *please do not use this*.
 [Syntax](./SYNTAX.md)
 
