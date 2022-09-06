@@ -1,0 +1,7 @@
+[workspace]
+
+members = [
+    "syntax",
+    "codegen",
+    "cli"
+]
