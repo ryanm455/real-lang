@@ -2,6 +2,7 @@
 
 members = [
     "syntax",
-    "codegen",
-    "cli"
+    "cli",
+    "codegen-cpp",
+    "builder",
 ]

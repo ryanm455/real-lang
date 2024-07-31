@@ -1,7 +1,7 @@
 use chumsky::prelude::*;
 
-use crate::enums::{BinaryOp, Expr, Span, Spanned, Token, TopLevelExpr, Type, Value};
-use crate::lexer;
+use crate::enums::{BinOp, Expr, Span, Spanned, Token, Type, Value};
+use crate::{lexer, Decl};
 
 fn identifier() -> impl Parser<Token, String, Error = Simple<Token>> + Clone {
     select! { Token::Ident(ident) => ident.clone() }.labelled("Identifier")
@@ -33,7 +33,7 @@ fn value_parser() -> impl Parser<Token, Value, Error = Simple<Token>> + Clone {
     .labelled("Value")
 }
 
-fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + Clone {
+fn expr_parser() -> impl Parser<Token, Spanned<Decl>, Error = Simple<Token>> + Clone {
     let expr = recursive(|expr| {
         let val = value_parser().map_with_span(|exp, span: Span| (Expr::Value(exp), span));
 
@@ -121,59 +121,59 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
             .foldr(|_, rhs| (Expr::Neg(Box::new((rhs.0, rhs.1.clone()))), rhs.1)); // TODO
 
         let op = just(Token::Op('/'.to_string()))
-            .to(BinaryOp::Div)
-            .or(just(Token::Op('*'.to_string())).to(BinaryOp::Mul));
+            .to(BinOp::Div)
+            .or(just(Token::Op('*'.to_string())).to(BinOp::Mul));
 
         let product = unary
             .clone()
             .then(op.then(unary).repeated())
             .foldl(|lhs, (op, rhs)| {
                 let span = lhs.1.start..rhs.1.end;
-                (Expr::BinaryOp(Box::new(lhs), op, Box::new(rhs)), span)
+                (Expr::BinOp(Box::new(lhs), op, Box::new(rhs)), span)
             });
 
         let op = just(Token::Op('+'.to_string()))
-            .to(BinaryOp::Add)
-            .or(just(Token::Op('-'.to_string())).to(BinaryOp::Sub));
+            .to(BinOp::Add)
+            .or(just(Token::Op('-'.to_string())).to(BinOp::Sub));
 
         let sum = product
             .clone()
             .then(op.then(product).repeated())
             .foldl(|lhs, (op, rhs)| {
                 let span = lhs.1.start..rhs.1.end;
-                (Expr::BinaryOp(Box::new(lhs), op, Box::new(rhs)), span)
+                (Expr::BinOp(Box::new(lhs), op, Box::new(rhs)), span)
             });
 
         let op = just(Token::Op("==".to_string()))
-            .to(BinaryOp::EQ)
+            .to(BinOp::EQ)
             .or(just(Token::Op("!=".to_string()))
-                .to(BinaryOp::NE)
+                .to(BinOp::NE)
                 .or(just(Token::Op(">".to_string()))
-                    .to(BinaryOp::GT)
-                    .or(just(Token::Op("<".to_string())).to(BinaryOp::LT))
+                    .to(BinOp::GT)
+                    .or(just(Token::Op("<".to_string())).to(BinOp::LT))
                     .or(just(Token::Op(">=".to_string()))
-                        .to(BinaryOp::GE)
-                        .or(just(Token::Op("<=".to_string())).to(BinaryOp::LE)))));
+                        .to(BinOp::GE)
+                        .or(just(Token::Op("<=".to_string())).to(BinOp::LE)))));
 
         let comp = sum
             .clone()
             .then(op.then(sum).repeated())
             .foldl(|lhs, (op, rhs)| {
                 let span = lhs.1.start..rhs.1.end;
-                (Expr::BinaryOp(Box::new(lhs), op, Box::new(rhs)), span)
+                (Expr::BinOp(Box::new(lhs), op, Box::new(rhs)), span)
             });
 
         let op = just(Token::Op('&'.to_string()))
             .then(just(Token::Op('&'.to_string())))
-            .to(BinaryOp::And)
-            .or(just(Token::Op("||".to_owned())).to(BinaryOp::Or));
+            .to(BinOp::And)
+            .or(just(Token::Op("||".to_owned())).to(BinOp::Or));
 
         let and_or = comp
             .clone()
             .then(op.then(comp).repeated())
             .foldl(|lhs, (op, rhs)| {
                 let span = lhs.1.start..rhs.1.end;
-                (Expr::BinaryOp(Box::new(lhs), op, Box::new(rhs)), span)
+                (Expr::BinOp(Box::new(lhs), op, Box::new(rhs)), span)
             });
 
         and_or
@@ -183,28 +183,23 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
         let block = decl
             .repeated()
             .delimited_by(just(Token::Ctrl('{')), just(Token::Ctrl('}')))
-            .map_with_span(|body, span| (Expr::Block(body), span));
+            .map(|b| Decl::Block(b));
 
         let r#let = just(Token::Let)
             .ignore_then(
-                spanned_identifier().then(
-                    just(Token::Ctrl(':'))
-                        .ignore_then(type_parser(expr.clone()))
-                        .or_not(),
-                ),
+                spanned_identifier()
+                    .then(just(Token::Ctrl(':')).ignore_then(type_parser()).or_not()),
             )
             .then_ignore(just(Token::Op('='.to_string())))
             .then(expr.clone())
             .then_ignore(just(Token::Ctrl(';')))
-            .map_with_span(|((name, r#type), rhs), span| {
-                (Expr::Let(name, Box::new(rhs), r#type), span)
-            })
+            .map_with_span(|((name, r#type), rhs), span| (Decl::Let(name, rhs, r#type), span))
             .labelled("Let");
 
         let r#return = just(Token::Ret)
             .ignore_then(expr.clone().or_not())
             .then_ignore(just(Token::Ctrl(';')))
-            .map_with_span(|expr, span| (Expr::Return(Box::new(expr)), span))
+            .map_with_span(|e, s| (Decl::Return(e), s))
             .labelled("Return");
 
         let r#if = recursive(|r#if| {
@@ -213,17 +208,19 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
                 .then(block.clone())
                 .then(
                     just(Token::Else)
-                        .ignore_then(r#if.or(block.clone()))
+                        .ignore_then(
+                            r#if.map(|(b, _)| (b))
+                                .or(block.clone())
+                                .map(|e| Decl::Else(Box::new(e))),
+                        )
                         .or_not(),
                 )
                 .map_with_span(|((cond, body), r#else), span| {
                     (
-                        Expr::If {
-                            cond: Box::new(cond),
+                        Decl::If {
+                            cond,
                             body: Box::new(body),
-                            r#else: r#else.and_then(|b| {
-                                Some(Box::new((Expr::Else(Box::new((b.0, b.1.clone()))), b.1)))
-                            }),
+                            r#else: Box::new(r#else),
                         },
                         span,
                     )
@@ -234,15 +231,13 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
         let r#while = just(Token::While)
             .ignore_then(expr.clone())
             .then(block.clone())
-            .map_with_span(|(cond, body), span| {
-                (Expr::While(Box::new(cond), Box::new(body)), span)
-            });
+            .map_with_span(|(cond, body), span| (Decl::While(cond, Box::new(body)), span));
 
         let assign_without_semi = expr
             .clone()
             .then_ignore(just(Token::Op('='.to_string())))
             .then(expr.clone())
-            .map_with_span(|(var, val), span| (Expr::Assign(Box::new(var), Box::new(val)), span));
+            .map_with_span(|(var, val), span| (Decl::Assign(Box::new(var), Box::new(val)), span));
 
         let r#for = just(Token::For)
             .ignore_then(r#let.clone())
@@ -252,9 +247,9 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
             .then(block)
             .map_with_span(|(((init, cond), inc), body), span| {
                 (
-                    Expr::For {
+                    Decl::For {
                         init: Box::new(init),
-                        cond: Box::new(cond),
+                        cond,
                         inc: Box::new(inc),
                         body: Box::new(body),
                     },
@@ -264,10 +259,10 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
 
         let r#break = just(Token::Break)
             .then_ignore(just(Token::Ctrl(';')))
-            .map_with_span(|_, span| (Expr::Break, span));
+            .map_with_span(|_, span| (Decl::Break, span));
         let r#continue = just(Token::Continue)
             .then_ignore(just(Token::Ctrl(';')))
-            .map_with_span(|_, span| (Expr::Continue, span));
+            .map_with_span(|_, span| (Decl::Continue, span));
 
         let assign = assign_without_semi.then_ignore(just(Token::Ctrl(';')));
 
@@ -279,29 +274,13 @@ fn expr_parser() -> impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + C
             .or(r#break)
             .or(r#continue)
             .or(assign)
-            .or(expr.then_ignore(just(Token::Ctrl(';'))))
+            .or(expr
+                .then_ignore(just(Token::Ctrl(';')))
+                .map_with_span(|e, s| (Decl::Expr(e), s)))
     })
 }
 
-fn type_parser(
-    expr_parse: impl Parser<Token, Spanned<Expr>, Error = Simple<Token>> + Clone + 'static,
-) -> impl Parser<Token, Spanned<Type>, Error = Simple<Token>> + Clone {
-    recursive(|r#type| {
-        just(Token::Op('*'.to_string()))
-            .ignore_then(r#type.clone())
-            .map_with_span(|rhs, span: Span| (Type::Ptr(Box::new(rhs)), span))
-            .or(expr_parse
-                .or_not()
-                .delimited_by(just(Token::Ctrl('[')), just(Token::Ctrl(']')))
-                .then(r#type.clone())
-                .map_with_span(|(size, rhs), span: Span| {
-                    (Type::Array(Box::new(rhs), Box::new(size)), span)
-                }))
-            .or(types())
-    })
-}
-
-fn fn_type_parser() -> impl Parser<Token, Spanned<Type>, Error = Simple<Token>> + Clone {
+fn type_parser() -> impl Parser<Token, Spanned<Type>, Error = Simple<Token>> + Clone {
     recursive(|r#type| {
         just(Token::Op('*'.to_string()))
             .ignore_then(r#type.clone())
@@ -309,24 +288,13 @@ fn fn_type_parser() -> impl Parser<Token, Spanned<Type>, Error = Simple<Token>> 
             .or(just(Token::Ctrl('['))
                 .ignore_then(just(Token::Ctrl(']')))
                 .then(r#type.clone())
-                .map_with_span(|(_, rhs), span: Span| {
-                    (Type::Array(Box::new(rhs), Box::new(None)), span)
-                }))
+                .map_with_span(|(_, rhs), span: Span| (Type::Array(Box::new(rhs)), span)))
             .or(types())
     })
 }
 
-pub fn parser() -> impl Parser<Token, Vec<Spanned<TopLevelExpr>>, Error = Simple<Token>> + Clone {
-    let type_def_fn = just(Token::Ctrl(':'))
-        .ignore_then(just(Token::Variadic).or_not().map(|t| t.is_some()))
-        .then(fn_type_parser())
-        .map_with_span(|(variadic, exp), span| {
-            if variadic {
-                (Type::Variadic(Box::new(exp)), span)
-            } else {
-                exp
-            }
-        });
+pub fn parser() -> impl Parser<Token, Vec<Spanned<Decl>>, Error = Simple<Token>> + Clone {
+    let type_def_fn = just(Token::Ctrl(':')).ignore_then(type_parser());
 
     let r#fn = one_of::<_, _, Simple<Token>>(vec![Token::Extern, Token::Pub])
         .repeated()
@@ -337,18 +305,14 @@ pub fn parser() -> impl Parser<Token, Vec<Spanned<TopLevelExpr>>, Error = Simple
         .then(identifier())
         .then(
             spanned_identifier()
-                .then(type_def_fn)
+                .then(type_def_fn.clone())
                 .separated_by(just(Token::Ctrl(',')))
                 .delimited_by(just(Token::Ctrl('(')), just(Token::Ctrl(')'))),
         )
-        .then(
-            just(Token::Ctrl(':'))
-                .ignore_then(fn_type_parser())
-                .or_not(),
-        )
+        .then(type_def_fn.clone().or_not())
         .map_with_span(|((((is_extern, is_pub), fn_name), args), ty), span| {
             (
-                TopLevelExpr::Prototype {
+                Decl::Prototype {
                     fn_name,
                     args,
                     ty,
@@ -364,14 +328,13 @@ pub fn parser() -> impl Parser<Token, Vec<Spanned<TopLevelExpr>>, Error = Simple
         .then(
             expr_parser()
                 .repeated()
-                .delimited_by(just(Token::Ctrl('{')), just(Token::Ctrl('}')))
-                .map_with_span(|body, span| (Expr::Block(body), span)),
+                .delimited_by(just(Token::Ctrl('{')), just(Token::Ctrl('}'))),
         )
         .map_with_span(|(proto, body), span| {
             (
-                TopLevelExpr::Fn {
+                Decl::Fn {
                     proto: Box::new(proto),
-                    body,
+                    body: Box::new(Decl::Block(body)),
                 },
                 span,
             )
@@ -379,38 +342,15 @@ pub fn parser() -> impl Parser<Token, Vec<Spanned<TopLevelExpr>>, Error = Simple
         .labelled("Function");
 
     let import = just(Token::Import)
-        .ignore_then(
-            select! {
-                Token::Str(i) => i
-            }
-            .map_with_span(|s, sp| (s, sp)),
-        )
-        .then(just(Token::As).ignore_then(identifier()).or_not())
+        .ignore_then(identifier().repeated().map_with_span(|f, s| (f, s)))
+        .then(just(Token::As).ignore_then(identifier()))
         .then_ignore(just(Token::Ctrl(';')))
-        .map_with_span(|(file, r#as), span| (TopLevelExpr::Import(file, r#as), span));
+        .map_with_span(|(file, r#as), span| (Decl::Import(file, r#as), span));
 
-    let r#let = just(Token::Pub)
-        .or_not()
-        .map(|p| p.is_some())
-        .then_ignore(just(Token::Let))
-        .then(
-            identifier().then(
-                just(Token::Ctrl(':'))
-                    .ignore_then(fn_type_parser().map(|t| t.0))
-                    .or_not(),
-            ),
-        )
-        .then_ignore(just(Token::Op('='.to_string())))
-        .then(value_parser())
-        .then_ignore(just(Token::Ctrl(';')))
-        .map_with_span(|((is_pub, (name, r#type)), rhs), span| {
-            (TopLevelExpr::Let(name, rhs, r#type, is_pub), span)
-        })
-        .labelled("Let");
-
-    r#fn.or(prototype.then_ignore(just(Token::Ctrl(';'))))
+    expr_parser()
+        .or(r#fn)
+        .or(prototype.then_ignore(just(Token::Ctrl(';'))))
         .or(import)
-        .or(r#let)
         .repeated()
         .then_ignore(end())
 }

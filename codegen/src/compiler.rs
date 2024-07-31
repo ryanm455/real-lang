@@ -1,7 +1,7 @@
 use core::panic;
 use std::{borrow::Borrow, cmp::max, fs};
 
-use syntax::{BinaryOp, Expr, Span, Spanned, TopLevelExpr, Type, Value};
+use syntax::{BinOp, Expr, Span, Spanned, TopLevelExpr, Type, Value};
 
 use inkwell::{
     basic_block::BasicBlock,
@@ -394,7 +394,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                     }),
                 }
             }
-            Expr::BinaryOp(lhs_val, op, rhs_val) => {
+            Expr::BinOp(lhs_val, op, rhs_val) => {
                 let lhs = self.compile_expr(&*lhs_val, None)?;
                 let lhs = self.is_expr_present(&lhs, &lhs_val.1)?;
                 let rhs = self.compile_expr(&*rhs_val, None)?;
@@ -410,23 +410,23 @@ impl<'a, 'c> Compiler<'a, 'c> {
                 Ok(Some(match lhs {
                     BasicValueEnum::FloatValue(lhs) => {
                         match op {
-                            BinaryOp::Add => BasicValueEnum::FloatValue(
+                            BinOp::Add => BasicValueEnum::FloatValue(
                                 self.builder
                                     .build_float_add(lhs, rhs.into_float_value(), "tmpadd"),
                             ),
-                            BinaryOp::Sub => BasicValueEnum::FloatValue(
+                            BinOp::Sub => BasicValueEnum::FloatValue(
                                 self.builder
                                     .build_float_sub(lhs, rhs.into_float_value(), "tmpsub"),
                             ),
-                            BinaryOp::Mul => BasicValueEnum::FloatValue(
+                            BinOp::Mul => BasicValueEnum::FloatValue(
                                 self.builder
                                     .build_float_mul(lhs, rhs.into_float_value(), "tmpmul"),
                             ),
-                            BinaryOp::Div => BasicValueEnum::FloatValue(
+                            BinOp::Div => BasicValueEnum::FloatValue(
                                 self.builder
                                     .build_float_div(lhs, rhs.into_float_value(), "tmpdiv"),
                             ),
-                            BinaryOp::EQ => BasicValueEnum::IntValue({
+                            BinOp::EQ => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::OEQ,
                                     rhs.into_float_value(),
@@ -434,7 +434,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::NE => BasicValueEnum::IntValue({
+                            BinOp::NE => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::ONE,
                                     rhs.into_float_value(),
@@ -442,7 +442,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::GT => BasicValueEnum::IntValue({
+                            BinOp::GT => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::OGT,
                                     lhs,
@@ -450,7 +450,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::LT => BasicValueEnum::IntValue({
+                            BinOp::LT => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::OLT,
                                     lhs,
@@ -458,7 +458,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::GE => BasicValueEnum::IntValue({
+                            BinOp::GE => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::OGE,
                                     lhs,
@@ -466,7 +466,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::LE => BasicValueEnum::IntValue({
+                            BinOp::LE => BasicValueEnum::IntValue({
                                 self.builder.build_float_compare(
                                     FloatPredicate::OLE,
                                     lhs,
@@ -474,31 +474,31 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                     "tmpcmp",
                                 )
                             }),
-                            BinaryOp::And => todo!(),
-                            BinaryOp::Or => todo!(),
+                            BinOp::And => todo!(),
+                            BinOp::Or => todo!(),
                         }
                     }
                     BasicValueEnum::IntValue(lhs) => match op {
-                        BinaryOp::Add => BasicValueEnum::IntValue(self.builder.build_int_add(
+                        BinOp::Add => BasicValueEnum::IntValue(self.builder.build_int_add(
                             lhs,
                             rhs.into_int_value(),
                             "tmpadd",
                         )),
-                        BinaryOp::Sub => BasicValueEnum::IntValue(self.builder.build_int_sub(
+                        BinOp::Sub => BasicValueEnum::IntValue(self.builder.build_int_sub(
                             lhs,
                             rhs.into_int_value(),
                             "tmpsub",
                         )),
-                        BinaryOp::Mul => BasicValueEnum::IntValue(self.builder.build_int_mul(
+                        BinOp::Mul => BasicValueEnum::IntValue(self.builder.build_int_mul(
                             lhs,
                             rhs.into_int_value(),
                             "tmpmul",
                         )),
-                        BinaryOp::Div => BasicValueEnum::IntValue(
+                        BinOp::Div => BasicValueEnum::IntValue(
                             self.builder
                                 .build_int_signed_div(lhs, rhs.into_int_value(), "tmpdiv"),
                         ),
-                        BinaryOp::EQ => BasicValueEnum::IntValue({
+                        BinOp::EQ => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::EQ,
                                 rhs.into_int_value(),
@@ -506,7 +506,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::NE => BasicValueEnum::IntValue({
+                        BinOp::NE => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::NE,
                                 lhs,
@@ -514,7 +514,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::GT => BasicValueEnum::IntValue({
+                        BinOp::GT => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::SGT,
                                 lhs,
@@ -522,7 +522,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::LT => BasicValueEnum::IntValue({
+                        BinOp::LT => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::SLT,
                                 lhs,
@@ -530,7 +530,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::GE => BasicValueEnum::IntValue({
+                        BinOp::GE => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::SGE,
                                 lhs,
@@ -538,7 +538,7 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::LE => BasicValueEnum::IntValue({
+                        BinOp::LE => BasicValueEnum::IntValue({
                             self.builder.build_int_compare(
                                 IntPredicate::SLE,
                                 lhs,
@@ -546,10 +546,10 @@ impl<'a, 'c> Compiler<'a, 'c> {
                                 "tmpcmp",
                             )
                         }),
-                        BinaryOp::And => BasicValueEnum::IntValue({
+                        BinOp::And => BasicValueEnum::IntValue({
                             self.builder.build_and(lhs, rhs.into_int_value(), "and")
                         }),
-                        BinaryOp::Or => BasicValueEnum::IntValue({
+                        BinOp::Or => BasicValueEnum::IntValue({
                             self.builder.build_or(lhs, rhs.into_int_value(), "or")
                         }),
                     },

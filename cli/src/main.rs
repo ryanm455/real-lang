@@ -4,29 +4,18 @@ extern crate lazy_static;
 use ariadne::{sources, Color, Fmt, Label, Report, ReportKind};
 use chumsky::{error::SimpleReason, prelude::Simple};
 use clap::Parser;
-use codegen::Compiler;
+use codegen_cpp::Compiler;
 use console::{style, Emoji};
-use dashmap::DashMap;
 use indicatif::HumanDuration;
-use inkwell::{
-    builder::Builder,
-    context::Context,
-    module::Module,
-    passes::PassManager,
-    targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
-    types::BasicType,
-    values::FunctionValue,
-    AddressSpace, OptimizationLevel,
-};
 use std::{
     env::temp_dir,
-    fs::{read_to_string, remove_file},
+    fs::{self, read_to_string, remove_file, File},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Mutex,
-    time::Instant,
+    time::Instant, io::Write,
 };
-use syntax::{lexer, parser, Span, TopLevelExpr};
+use syntax::{lexer, parser, Span};
 
 #[derive(Parser, Debug)]
 #[clap(about, version, author, bin_name = "real-lang")]
@@ -47,18 +36,13 @@ static LINKING: Emoji<'_, '_> = Emoji("🔗 ", "");
 static ERROR: Emoji<'_, '_> = Emoji("❌ ", "!");
 
 lazy_static! {
-    static ref IMPORTED_MODULES: DashMap<String, codegen::Module> = DashMap::new();
     static ref C_IMPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 }
 
 fn compile_file<'a, 'c>(
-    context: &'c Context,
-    module: &'a Module<'c>,
-    builder: &'a Builder<'c>,
-    fpm: &'a PassManager<FunctionValue<'c>>,
     file_name: PathBuf,
     import_file_name: Option<(PathBuf, Span)>,
-) -> Result<codegen::Module, (PathBuf, Vec<syntax::Error>)> {
+) -> Result<String, (PathBuf, Vec<syntax::Error>)> {
     let source = import_file_name
         .clone()
         .and_then(|(f_n, s)| {
@@ -88,56 +72,11 @@ fn compile_file<'a, 'c>(
 
     println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
 
-    let mut compiler = Compiler::new(context, module, builder, fpm);
+    let mut compiler = Compiler::new();
 
-    for (expr, span) in expressions {
-        match expr {
-            TopLevelExpr::Import((import_fn, span), r#as) => {
-                let import_fn = PathBuf::from(import_fn).canonicalize().unwrap();
+    compiler.compile(&expressions);
 
-                if let Some(r#as) = r#as {
-                    let module = IMPORTED_MODULES
-                        .get(import_fn.to_str().unwrap())
-                        .and_then(|m| Some(Ok(m.to_owned())))
-                        .unwrap_or_else(|| {
-                            compile_file(
-                                context,
-                                module,
-                                builder,
-                                fpm,
-                                import_fn,
-                                Some((file_name.to_owned(), span)),
-                            )
-                        })?;
-
-                    compiler.module_store.add_module(r#as, module);
-                } else if !C_IMPORTS.lock().unwrap().contains(&import_fn) {
-                    C_IMPORTS.lock().unwrap().push(import_fn);
-                }
-            }
-            _ => {
-                compiler
-                    .compile(&expr, &span, false, import_file_name.is_none())
-                    .or_else(|e| {
-                        Err((file_name.to_owned(), vec![Simple::custom(e.span, e.msg)]))
-                    })?;
-            }
-        }
-    }
-
-    Ok(compiler.module_store.get_exports().clone())
-}
-
-fn compile_builtin_fn<'a, 'c>(context: &'c Context, module: &'a Module<'c>) {
-    // more builtin / c functions can be added here
-    let param = context.i8_type().ptr_type(AddressSpace::Generic);
-    module.add_function(
-        "printf",
-        context
-            .void_type()
-            .fn_type(&[param.as_basic_type_enum().into()], true),
-        None,
-    );
+    Ok(compiler.to_string())
 }
 
 fn compile_object_file(output_object: &Path, output_file: &str) -> Result<Child, std::io::Error> {
@@ -170,36 +109,15 @@ fn compile_object_file(output_object: &Path, output_file: &str) -> Result<Child,
     }
 }
 
-fn package_file(module: &Module, output_path: PathBuf, emit_llvm: bool) {
+fn package_file(code: &String, output_path: PathBuf) {
     println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
 
-    Target::initialize_x86(&InitializationConfig::default());
+    let compiled_file = output_path.with_extension("cpp");
 
-    let target_triple = TargetMachine::get_default_triple();
-    let target = Target::from_triple(&target_triple).unwrap();
-    let target_machine = target
-        .create_target_machine(
-            &target_triple,
-            "x86-64",
-            "+avx2",
-            OptimizationLevel::Default,
-            RelocMode::Default,
-            CodeModel::Default,
-        )
-        .unwrap();
-
-    let mut object_file_loc: PathBuf = temp_dir();
-    object_file_loc.push("tmp_object.o");
-
-    target_machine
-        .write_to_file(module, FileType::Object, object_file_loc.as_path())
-        .unwrap();
-
-    if emit_llvm {
-        let ir_file = output_path.with_extension("ll");
-        module.print_to_file(&ir_file).unwrap();
-        println!("\n{} IR code {}\n", FILE_OUT, ir_file.to_str().unwrap());
-    }
+    File::create(&compiled_file)
+        .expect("Failed to create file")
+        .write_all(code.as_bytes())
+        .expect("Failed to write to file");
 
     println!(
         "{} {}Creating Executable",
@@ -214,7 +132,7 @@ fn package_file(module: &Module, output_path: PathBuf, emit_llvm: bool) {
     });
 
     let compiler_output =
-        compile_object_file(object_file_loc.as_path(), output_exe.to_str().unwrap());
+        compile_object_file(compiled_file.as_path(), output_exe.to_str().unwrap());
 
     if let Err(e) = compiler_output {
         panic!(
@@ -231,7 +149,7 @@ fn package_file(module: &Module, output_path: PathBuf, emit_llvm: bool) {
             ERROR, e
         );
     } else {
-        remove_file(object_file_loc).expect("Failed to cleanup file");
+        // remove_file(compiled_file).expect("Failed to cleanup file");
 
         println!(
             "\n{} Output Executable {}\n",
@@ -316,29 +234,10 @@ fn output_errs(file_name: String, errs: &Vec<syntax::Error>) {
 fn main() {
     let args = Args::parse();
 
-    let context = Context::create();
-    let module = context.create_module(args.input.to_str().unwrap());
-    let builder = context.create_builder();
-
-    let fpm = PassManager::create(&module);
-
-    fpm.add_instruction_combining_pass();
-    fpm.add_reassociate_pass();
-    fpm.add_gvn_pass();
-    fpm.add_cfg_simplification_pass();
-    fpm.add_basic_alias_analysis_pass();
-    fpm.add_promote_memory_to_register_pass();
-    fpm.add_instruction_combining_pass();
-    fpm.add_reassociate_pass();
-
-    fpm.initialize();
-
     let started = Instant::now();
 
-    compile_builtin_fn(&context, &module);
-
-    match compile_file(&context, &module, &builder, &fpm, args.input.clone(), None) {
-        Ok(_) => package_file(&module, args.input, args.emit_llvm),
+    match compile_file(args.input.clone(), None) {
+        Ok(ref code) => package_file(code, args.input),
         Err((file_name, errs)) => output_errs(file_name.to_str().unwrap().to_string(), &errs),
     };
 

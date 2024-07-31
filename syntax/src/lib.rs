@@ -26,7 +26,7 @@ pub fn lexer(source: &String) -> Result<Vec<Spanned<Token>>, Vec<Error>> {
 pub fn parser(
     tokens: &Vec<Spanned<Token>>,
     file_len: usize,
-) -> Result<Vec<Spanned<TopLevelExpr>>, Vec<Error>> {
+) -> Result<Vec<Spanned<Decl>>, Vec<Error>> {
     let (exprs, parse_errs) = parser_fn().parse_recovery(Stream::from_iter(
         file_len..file_len + 1,
         tokens.iter().cloned(),
