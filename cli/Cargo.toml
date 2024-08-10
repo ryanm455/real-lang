@@ -10,7 +10,7 @@ clap = { version = "3.0.0-rc.9", features = ["derive"] }
 indicatif = "0.16.2"
 console = "0.15.0"
 syntax = { path = "../syntax" }
-codegen-cpp = { path = "../codegen-cpp" }
+codegen = { path = "../codegen" }
 ariadne = "0.1.5"
 chumsky = "0.8.0"
 dashmap = "5.3.4"

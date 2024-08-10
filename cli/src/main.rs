@@ -4,7 +4,7 @@ extern crate lazy_static;
 use ariadne::{sources, Color, Fmt, Label, Report, ReportKind};
 use chumsky::{error::SimpleReason, prelude::Simple};
 use clap::Parser;
-use codegen_cpp::Compiler;
+use codegen::Compiler;
 use console::{style, Emoji};
 use indicatif::HumanDuration;
 use std::{
