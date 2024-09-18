@@ -11,6 +11,7 @@ indicatif = "0.16.2"
 console = "0.15.0"
 syntax = { path = "../syntax" }
 codegen = { path = "../codegen" }
+ir = { path = "../ir" }
 ariadne = "0.1.5"
 chumsky = "0.8.0"
 dashmap = "5.3.4"

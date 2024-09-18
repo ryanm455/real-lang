@@ -7,13 +7,14 @@ use clap::Parser;
 use codegen::Compiler;
 use console::{style, Emoji};
 use indicatif::HumanDuration;
+use ir::IrCompiler;
 use std::{
-    env::temp_dir,
-    fs::{self, read_to_string, remove_file, File},
+    fs::{read_to_string, File},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Mutex,
-    time::Instant, io::Write,
+    time::Instant,
 };
 use syntax::{lexer, parser, Span};
 
@@ -28,6 +29,8 @@ struct Args {
 
 static LEXICAL: Emoji<'_, '_> = Emoji("🔍  ", "");
 static PARSING: Emoji<'_, '_> = Emoji("🤖  ", "");
+static SEMANTIC: Emoji<'_, '_> = Emoji("🧠  ", "");
+static IR: Emoji<'_, '_> = Emoji("🧱  ", "");
 static PACKAGING: Emoji<'_, '_> = Emoji("🚚  ", "");
 static COMPILING: Emoji<'_, '_> = Emoji("📦  ", "");
 static FINISHED: Emoji<'_, '_> = Emoji("✨ ", ":)");
@@ -42,7 +45,7 @@ lazy_static! {
 fn compile_file<'a, 'c>(
     file_name: PathBuf,
     import_file_name: Option<(PathBuf, Span)>,
-) -> Result<String, (PathBuf, Vec<syntax::Error>)> {
+) -> Result<Compiler, (PathBuf, Vec<syntax::Error>)> {
     let source = import_file_name
         .clone()
         .and_then(|(f_n, s)| {
@@ -59,24 +62,34 @@ fn compile_file<'a, 'c>(
 
     println!(
         "{} {}Running Lexical Analysis",
-        style("[1/3]").bold().dim(),
+        style("[1/4]").bold().dim(),
         LEXICAL
     );
 
     let tokens = lexer(&source).or_else(|err| Err((file_name.to_owned(), err)))?;
 
-    println!("{} {}Parsing", style("[2/3]").bold().dim(), PARSING);
+    println!("{} {}Parsing", style("[2/4]").bold().dim(), PARSING);
 
     let expressions =
         parser(&tokens, source.chars().count()).or_else(|err| Err((file_name.to_owned(), err)))?;
 
-    println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
+    println!("{} {}Converting to IR", style("[3/4]").bold().dim(), IR);
 
-    let mut compiler = Compiler::new();
+    let mut ir = IrCompiler::new();
+    ir.compile(&expressions)
+        .or_else(|err| Err((file_name.to_owned(), vec![err])))?;
 
-    compiler.compile(&expressions);
+    println!("{:?}", ir);
 
-    Ok(compiler.to_string())
+    println!("{} {}Compiling", style("[4/4]").bold().dim(), COMPILING);
+
+    let mut compiler = Compiler::new(ir);
+
+    if let Err(e) = compiler.compile() {
+        panic!("{} There was a problem compiling the IR\n{:?}", ERROR, e);
+    }
+
+    Ok(compiler)
 }
 
 fn compile_object_file(output_object: &Path, output_file: &str) -> Result<Child, std::io::Error> {
@@ -109,14 +122,18 @@ fn compile_object_file(output_object: &Path, output_file: &str) -> Result<Child,
     }
 }
 
-fn package_file(code: &String, output_path: PathBuf) {
+fn package_file(compiler: Compiler, output_path: PathBuf) {
     println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
 
-    let compiled_file = output_path.with_extension("cpp");
-
+    let compiled_file = output_path.with_extension("o");
     File::create(&compiled_file)
         .expect("Failed to create file")
-        .write_all(code.as_bytes())
+        .write_all(
+            compiler
+                .output()
+                .expect("Could not output the code.")
+                .as_slice(),
+        )
         .expect("Failed to write to file");
 
     println!(
@@ -237,7 +254,7 @@ fn main() {
     let started = Instant::now();
 
     match compile_file(args.input.clone(), None) {
-        Ok(ref code) => package_file(code, args.input),
+        Ok(comp) => package_file(comp, args.input),
         Err((file_name, errs)) => output_errs(file_name.to_str().unwrap().to_string(), &errs),
     };
 

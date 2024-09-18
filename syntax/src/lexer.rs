@@ -2,29 +2,35 @@ use std::fmt;
 
 use chumsky::{prelude::*, text::*};
 
-use crate::Token;
-
-pub type Span = std::ops::Range<usize>;
+use crate::Span;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Type {
-    Str,
-    Int,
-    Float,
-    Bool,
-    Char,
-}
-
-impl fmt::Display for Type {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Type::Str => write!(f, "str"),
-            Type::Int => write!(f, "int"),
-            Type::Float => write!(f, "float"),
-            Type::Bool => write!(f, "bool"),
-            Type::Char => write!(f, "char"),
-        }
-    }
+pub enum Token {
+    Fn,
+    Let,
+    Ret,
+    If,
+    Else,
+    Extern,
+    While,
+    For,
+    Break,
+    Continue,
+    Import,
+    As,
+    Pub,
+    Then,
+    Struct,
+    Protocol,
+    Type,
+    Bool(bool),
+    Int(String),
+    Float(String),
+    Str(String),
+    Char(char),
+    Op(String),
+    Ctrl(char),
+    Ident(String),
 }
 
 impl fmt::Display for Token {
@@ -36,7 +42,6 @@ impl fmt::Display for Token {
             Token::If => write!(f, "if"),
             Token::Else => write!(f, "else"),
             Token::Extern => write!(f, "extern"),
-            Token::Variadic => write!(f, "..."),
             Token::While => write!(f, "while"),
             Token::For => write!(f, "for"),
             Token::Break => write!(f, "break"),
@@ -45,6 +50,9 @@ impl fmt::Display for Token {
             Token::As => write!(f, "as"),
             Token::Pub => write!(f, "pub"),
             Token::Then => write!(f, "then"),
+            Token::Struct => write!(f, "struct"),
+            Token::Protocol => write!(f, "protocol"),
+            Token::Type => write!(f, "type"),
             Token::Bool(i) => write!(f, "{}", i),
             Token::Int(i) => write!(f, "{}", i),
             Token::Float(i) => write!(f, "{}", i),
@@ -53,7 +61,6 @@ impl fmt::Display for Token {
             Token::Op(i) => write!(f, "{}", i),
             Token::Ctrl(i) => write!(f, "{}", i),
             Token::Ident(i) => write!(f, "{}", i),
-            Token::Type(i) => write!(f, "{}", i),
         }
     }
 }
@@ -98,9 +105,7 @@ pub fn lexer() -> impl Parser<char, Vec<(Token, Span)>, Error = Simple<char>> {
             .ignore_then(filter(|f| *f != '\\').or(str_escape))
             .then_ignore(just("'"))
             .map(Token::Char),
-        just("...").to(Token::Variadic),
-        one_of("*&").map(|c: char| Token::Op(c.to_string())),
-        one_of("+-/=><!|") // maybe not repeated test! TODO
+        one_of("+-/=><!|%*&") // maybe not repeated test! TODO
             .repeated()
             .at_least(1)
             .collect::<String>()
@@ -123,18 +128,16 @@ pub fn lexer() -> impl Parser<char, Vec<(Token, Span)>, Error = Simple<char>> {
         keyword("as").to(Token::As),
         keyword("pub").to(Token::Pub),
         keyword("then").to(Token::Then),
+        keyword("protocol").to(Token::Protocol),
+        keyword("type").to(Token::Type),
         keyword("true").to(Token::Bool(true)),
         keyword("false").to(Token::Bool(false)),
-        keyword("str").to(Token::Type(Type::Str)),
-        keyword("int").to(Token::Type(Type::Int)),
-        keyword("float").to(Token::Type(Type::Float)),
-        keyword("bool").to(Token::Type(Type::Bool)),
-        keyword("char").to(Token::Type(Type::Char)),
+        keyword("struct").to(Token::Struct),
     ));
 
     let token = keywords.or(ctrl_op).or(ident().map(Token::Ident));
 
-    let comment = just("//").then(take_until(just("\n"))).padded().repeated();
+    let comment = just("#").then(take_until(just("\n"))).padded().repeated();
 
     token
         .recover_with(skip_then_retry_until([]))
