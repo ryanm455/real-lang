@@ -13,6 +13,5 @@ cranelift-module = "0.110.1"
 cranelift-native = "0.110.1"
 cranelift-object = "0.110.1"
 syntax = { path = "../syntax" }
-ir = { path = "../ir" }
+symbols = { path = "../symbols" }
 target-lexicon = "0.12.16"
-match_cast = "0.1.2"

@@ -1,18 +1,41 @@
-struct Int<T> {
-    let value: T;
+struct Int {
+    let value: int = 0;
+
+    fn test(self: Self) -> nil {
+        self.value = 23;
+        ret;
+    }
 }
 
+let test123: Int = new Int { value: 2 };
 
-fn main<T, R>(): int {
-   let count: int = 0;
+let globalStr = "test";
 
-   while count <= 3 {
-       count = count + 1;
+fn main() -> int {
+type Int2 = Int;
+    fn testing() {
+        test123.value = 32;
+        test123.value = 2;
+        ret;
+    }
+
+   let count: Int2 = new Int { };
+
+   while count.value <= 3 {
+       count.value = count.value + 1;
    }
 
-   for let i = 0; i < 4; i = i + 1 {
-       let test = 12 * i;
+   for let i = new Int { value: 0 }; i.value < 4; i.value = i.value + 1 {
+       let test = 12 * i.value;
    }
+
+    let character: char = "test"[0];
+
+    globalStr[2];
+
+   count.test();
 
    ret 0;
 }
+
+main();

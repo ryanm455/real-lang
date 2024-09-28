@@ -4,5 +4,7 @@ resolver = "2"
 members = [
     "syntax",
     "cli",
-    "codegen", "ir",
+    "codegen",
+    "semantic",
+    "symbols"
 ]

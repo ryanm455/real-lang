@@ -11,6 +11,7 @@ The syntax will change **a lot** in the future.
 - [Imports](#imports)
 - [Pointers and References](#pointers-and-references)
 - [Exposing to C and using C functions](#exposing-to-c-and-using-c-functions)
+- [Structs](#structs)
 
 ## Variables
 
@@ -23,7 +24,7 @@ let hello = "World";
 They can also be given an optional type e.g.
 
 ```
-let hello: str = "World";
+let hello: string = "World";
 ```
 
 ## Arithmetic
@@ -71,7 +72,7 @@ function_name()
 Functions can have arguments:
 
 ```
-fn function_with_args(name: str, number: int) {
+fn function_with_args(name: string, number: int) {
     printf("Name: %s, Number: %i", name, number);
 }
 ```
@@ -79,7 +80,7 @@ fn function_with_args(name: str, number: int) {
 You can return values from functions using ```ret``` statement as well specifying the type in the function prototype:
 
 ```
-fn get_name(): str {
+fn get_name() -> str {
     ret "John";
 }
 ```
@@ -210,7 +211,7 @@ The types in their C form are
 Exposing functions:
 
 ```
-extern fn test(hello: str): str {
+extern fn test(hello: string): string {
     ret hello;
 }
 ```
@@ -228,10 +229,29 @@ If the C function uses variadic arguments:
 extern fn printf(...str);
 ```
 
-Importing .c / .cpp files
+Importing .c / .cpp files (removed)
 
 ```
 import "./c_file.c";
 
 extern fn c_function();
+```
+
+## Structs
+
+```
+struct Int {
+    let value: int = 0;
+    let value2: int;
+
+    fn test(self: Self) -> nil {
+        self.value = 23;
+        ret;
+    }
+}
+```
+
+```
+let foo: Int = new Int { value2: 23 };
+let bar: Int = new Int { value: 2, value2: 23 };
 ```

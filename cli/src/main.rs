@@ -4,33 +4,53 @@ extern crate lazy_static;
 use ariadne::{sources, Color, Fmt, Label, Report, ReportKind};
 use chumsky::{error::SimpleReason, prelude::Simple};
 use clap::Parser;
-use codegen::Compiler;
+use codegen::compiler::Compiler;
 use console::{style, Emoji};
 use indicatif::HumanDuration;
-use ir::IrCompiler;
+use semantic::semantic_processing;
 use std::{
-    fs::{read_to_string, File},
-    io::Write,
+    fs::{self, read_to_string},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Command, Output},
     sync::Mutex,
     time::Instant,
 };
-use syntax::{lexer, parser, Span};
+use syntax::{parse, Span};
 
 #[derive(Parser, Debug)]
 #[clap(about, version, author, bin_name = "real-lang")]
 struct Args {
+    // Input file to compile
+    #[clap(value_parser)]
     input: PathBuf,
 
+    // Emit IR
     #[clap(short, long)]
-    emit_llvm: bool,
+    emit_ir: bool,
+
+    // Output file name (default: input file name without extension)
+    #[clap(short, long, value_parser)]
+    output: Option<PathBuf>,
+
+    // Optimization level (0-3)
+    #[clap(short = 'O', long, default_value = "none", possible_values=["none", "speed", "speed_and_size"])]
+    opt_level: String,
+
+    // Enable verbose output
+    #[clap(short, long)]
+    verbose: bool,
+
+    // Only run the parser and print the AST
+    #[clap(long)]
+    parse_only: bool,
+
+    // Include paths for C imports
+    #[clap(short = 'I', long = "include", value_parser, number_of_values = 1)]
+    include_paths: Vec<PathBuf>,
 }
 
 static LEXICAL: Emoji<'_, '_> = Emoji("🔍  ", "");
-static PARSING: Emoji<'_, '_> = Emoji("🤖  ", "");
 static SEMANTIC: Emoji<'_, '_> = Emoji("🧠  ", "");
-static IR: Emoji<'_, '_> = Emoji("🧱  ", "");
 static PACKAGING: Emoji<'_, '_> = Emoji("🚚  ", "");
 static COMPILING: Emoji<'_, '_> = Emoji("📦  ", "");
 static FINISHED: Emoji<'_, '_> = Emoji("✨ ", ":)");
@@ -43,143 +63,124 @@ lazy_static! {
 }
 
 fn compile_file<'a, 'c>(
-    file_name: PathBuf,
-    import_file_name: Option<(PathBuf, Span)>,
-) -> Result<Compiler, (PathBuf, Vec<syntax::Error>)> {
-    let source = import_file_name
-        .clone()
-        .and_then(|(f_n, s)| {
-            Some(read_to_string(file_name.to_owned()).or(Err((
-                f_n,
-                vec![Simple::custom(s, "Failed to read file.".to_string())],
-            ))))
-        })
-        .unwrap_or(Ok(
-            read_to_string(file_name.to_owned()).expect("Failed to read file")
-        ))?;
+    file_name: &PathBuf,
+    opt_level: &String,
+    verbose: bool,
+    parse_only: bool,
+) -> Result<Option<Compiler>, (PathBuf, Vec<Simple<String>>)> {
+    let source = read_to_string(file_name).map_err(|_| {
+        (
+            file_name.to_path_buf(),
+            vec![Simple::custom(
+                Span::default(),
+                "Failed to read file".to_string(),
+            )],
+        )
+    })?;
 
-    println!("\n{} Compiling {}\n", FILE_OUT, file_name.to_str().unwrap());
-
-    println!(
-        "{} {}Running Lexical Analysis",
-        style("[1/4]").bold().dim(),
-        LEXICAL
-    );
-
-    let tokens = lexer(&source).or_else(|err| Err((file_name.to_owned(), err)))?;
-
-    println!("{} {}Parsing", style("[2/4]").bold().dim(), PARSING);
-
-    let expressions =
-        parser(&tokens, source.chars().count()).or_else(|err| Err((file_name.to_owned(), err)))?;
-
-    println!("{} {}Converting to IR", style("[3/4]").bold().dim(), IR);
-
-    let mut ir = IrCompiler::new();
-    ir.compile(&expressions)
-        .or_else(|err| Err((file_name.to_owned(), vec![err])))?;
-
-    println!("{:?}", ir);
-
-    println!("{} {}Compiling", style("[4/4]").bold().dim(), COMPILING);
-
-    let mut compiler = Compiler::new(ir);
-
-    if let Err(e) = compiler.compile() {
-        panic!("{} There was a problem compiling the IR\n{:?}", ERROR, e);
+    if verbose {
+        println!("\n{} Compiling {}\n", FILE_OUT, file_name.to_str().unwrap());
+        println!(
+            "{} {}Lexing & Parsing Code",
+            style("[1/3]").bold().dim(),
+            LEXICAL
+        );
     }
 
-    Ok(compiler)
+    let mut ast = parse(&source).map_err(|err| {
+        (
+            file_name.to_path_buf(),
+            vec![Simple::custom(Span::default(), err)],
+        )
+    })?;
+
+    if verbose {
+        println!(
+            "{} {}Running Semantic Analysis & Transformations",
+            style("[2/3]").bold().dim(),
+            SEMANTIC
+        );
+    }
+
+    semantic_processing(&mut ast).map_err(|err| (file_name.to_path_buf(), err))?;
+
+    if parse_only {
+        println!("AST: {:?}", ast);
+        return Ok(None);
+    }
+
+    if verbose {
+        println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
+    }
+
+    let mut compiler = Compiler::new(opt_level, verbose);
+    compiler.compile(ast).map_err(|err| {
+        (
+            file_name.to_path_buf(),
+            vec![Simple::custom(Span::default(), format!("{:?}", err))],
+        )
+    })?;
+
+    Ok(Some(compiler))
 }
 
-fn compile_object_file(output_object: &Path, output_file: &str) -> Result<Child, std::io::Error> {
-    if cfg!(not(target_os = "windows")) {
-        let mut com = Command::new("g++");
-        com.args([
+fn package_file(compiler: Compiler, output_path: &Path, verbose: bool) -> std::io::Result<Output> {
+    if compiler.verbose {
+        println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
+    }
+
+    let compiled_file = output_path.with_extension("o");
+    fs::write(&compiled_file, compiler.output().expect("Output failed"))?;
+
+    if verbose {
+        println!(
+            "{} {}Creating Executable",
+            style("[2/2]").bold().dim(),
+            LINKING
+        );
+    }
+
+    let mut command = if cfg!(not(target_os = "windows")) {
+        let mut cmd = Command::new("gcc");
+        cmd.args([
             "-no-pie",
             "-o",
-            output_file,
-            output_object.canonicalize().unwrap().to_str().unwrap(),
+            output_path.to_str().unwrap(),
+            compiled_file.to_str().unwrap(),
         ]);
-        for p in C_IMPORTS.lock().unwrap().iter() {
-            com.arg(p.to_str().unwrap());
-        }
-        com.spawn()
+        cmd
     } else {
-        let mut com = Command::new("link");
-        com.arg(output_object.canonicalize().unwrap().to_str().unwrap());
-        for p in C_IMPORTS.lock().unwrap().iter() {
-            com.arg(p.to_str().unwrap());
-        }
-        com.args([
+        let mut cmd = Command::new("link");
+        cmd.arg(compiled_file.to_str().unwrap()).args([
             "/subsystem:console",
-            &format!("/out:{}.exe", output_file),
+            &format!("/out:{}", output_path.to_str().unwrap()),
             "kernel32.lib",
             "legacy_stdio_definitions.lib",
             "msvcrt.lib",
         ]);
-        com.spawn()
-    }
-}
+        cmd
+    };
 
-fn package_file(compiler: Compiler, output_path: PathBuf) {
-    println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
-
-    let compiled_file = output_path.with_extension("o");
-    File::create(&compiled_file)
-        .expect("Failed to create file")
-        .write_all(
-            compiler
-                .output()
-                .expect("Could not output the code.")
-                .as_slice(),
-        )
-        .expect("Failed to write to file");
-
-    println!(
-        "{} {}Creating Executable",
-        style("[2/2]").bold().dim(),
-        LINKING
-    );
-
-    let output_exe = output_path.with_extension(if cfg!(target_os = "windows") {
-        "exe"
-    } else {
-        ""
+    C_IMPORTS.lock().unwrap().iter().for_each(|p| {
+        command.arg(p.to_str().unwrap());
     });
 
-    let compiler_output =
-        compile_object_file(compiled_file.as_path(), output_exe.to_str().unwrap());
+    let output = command.output()?;
 
-    if let Err(e) = compiler_output {
-        panic!(
-            "{} There was a problem compiling the object file\n{}\nMake sure either gcc or link.exe are added to path.",
-            ERROR, e
-        );
+    if output.status.success() {
+        fs::remove_file(compiled_file)?;
+        if verbose {
+            println!("\n{} Output Executable {}", FILE_OUT, output_path.display());
+        }
     }
 
-    let running = compiler_output.unwrap().wait();
-
-    if let Err(e) = running {
-        panic!(
-            "{} There was a compiler error when compiling the object file\n{}.",
-            ERROR, e
-        );
-    } else {
-        // remove_file(compiled_file).expect("Failed to cleanup file");
-
-        println!(
-            "\n{} Output Executable {}\n",
-            FILE_OUT,
-            output_exe.to_str().unwrap()
-        );
-    };
+    Ok(output)
 }
 
-fn output_errs(file_name: String, errs: &Vec<syntax::Error>) {
+fn output_errs(file_name: &String, errs: &[Simple<String>]) {
     let mut report = Report::build(
         ReportKind::Error,
-        file_name.as_str(),
+        file_name,
         errs.first().unwrap().span().start,
     );
     for e in errs.iter() {
@@ -243,7 +244,7 @@ fn output_errs(file_name: String, errs: &Vec<syntax::Error>) {
         .finish()
         .print(sources(vec![(
             file_name.clone(),
-            read_to_string(file_name).unwrap(),
+            fs::read_to_string(file_name).unwrap(),
         )]))
         .unwrap();
 }
@@ -253,9 +254,49 @@ fn main() {
 
     let started = Instant::now();
 
-    match compile_file(args.input.clone(), None) {
-        Ok(comp) => package_file(comp, args.input),
-        Err((file_name, errs)) => output_errs(file_name.to_str().unwrap().to_string(), &errs),
+    {
+        let mut c_imports = C_IMPORTS.lock().unwrap();
+        c_imports.extend(args.include_paths);
+    }
+
+    let output_path = args.output.unwrap_or_else(|| {
+        args.input.with_extension(if cfg!(target_os = "windows") {
+            "exe"
+        } else {
+            ""
+        })
+    });
+
+    if args.verbose {
+        println!("Input file: {:?}", args.input);
+        println!("Output file: {:?}", output_path);
+        println!("Optimization level: {}", args.opt_level);
+        println!("Emit IR: {}", args.emit_ir);
+    }
+
+    match compile_file(&args.input,  &args.opt_level, args.verbose, args.parse_only) {
+        Ok(Some(compiler)) => {
+            if args.emit_ir {
+                // Emit IR
+                let output_ir = compiler.emit_ir();
+                let output_file = output_path.with_extension("ll");
+                std::fs::write(output_file, output_ir).expect("Failed to write IR");
+            }
+
+            match package_file(compiler, &output_path, args.verbose) {
+                Ok(output) => {
+                    if !output.status.success() {
+                        eprintln!(
+                            "Compilation failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                }
+                Err(e) => eprintln!("Error during packaging: {}", e),
+            }
+        }
+        Err((file_name, errs)) => output_errs(&String::from(file_name.to_str().unwrap()), &errs),
+        _ => {}
     };
 
     println!(

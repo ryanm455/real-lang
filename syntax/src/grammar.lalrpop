@@ -1,0 +1,415 @@
+use std::str::FromStr;
+use std::cell::RefCell;
+use symbols::interner::Symbol;
+use crate::ast::*;
+use crate::ty::Type;
+
+grammar;
+
+pub Program: Vec<Stmt> = {
+    <stmts:TopLevelStmt*> => stmts,
+};
+
+TopLevelStmt: Stmt = {
+    StructStmt,
+    ExternBlock,
+    TopLevelFnStmt,
+    TopLevelPrototypeStmt,
+    TypeStmt,
+    VarDecl,
+    WhileStmt,
+    ForStmt,
+    IfStmt,
+    ExprStmt,
+};
+
+Stmt: Stmt = {
+    StructStmt,
+    LocalFnStmt,
+    LocalPrototypeStmt,
+    TypeStmt,
+    VarDecl,
+    ReturnStmt,
+    WhileStmt,
+    ForStmt,
+    IfStmt,
+    ExprStmt,
+};
+
+StructStmt: Stmt = {
+    "struct" <name: Ident> "{" <body: StructBody*> "}" => {
+        let composite_body = body.into_iter().collect();
+        Stmt::Struct(RefCell::new(CompositeType {
+            name,
+            body: composite_body,
+        }).into())
+    }
+};
+
+StructBody: Stmt = {
+    TypeStmt,
+    VarDecl,
+    LocalFnStmt,
+};
+
+ExternBlock: Stmt = {
+    "extern" "{" <extern_fns: LocalPrototypeStmt*> "}" => Stmt::ExternBlock(extern_fns)
+};
+
+TopLevelFnStmt: Stmt = {
+    <vis: ("pub")?> <linkage: ("extern")?> "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> "{" <body: Stmt*> "}" => {
+        Stmt::Fn(RefCell::new(Function {
+            prototype: Prototype {
+                name,
+                args,
+                ty: ret_type.unwrap_or(Type::Nil),
+                is_pub: vis.is_some(),
+                is_extern: linkage.is_some(),
+            },
+            body,
+        }).into())
+    }
+};
+
+LocalFnStmt: Stmt = {
+    "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> "{" <body: Stmt*> "}" => {
+        Stmt::Fn(RefCell::new(Function {
+            prototype: Prototype {
+                name,
+                args,
+                ty: ret_type.unwrap_or(Type::Nil),
+                is_pub: false,
+                is_extern: false,
+            },
+            body,
+        }).into())
+    }
+};
+
+TopLevelPrototypeStmt: Stmt = {
+    <linkage: ("extern")?> "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> ";" => {
+        Stmt::Prototype(RefCell::new(Prototype {
+            name,
+            args,
+            ty: ret_type.unwrap_or(Type::Nil),
+            is_pub: false,
+            is_extern: linkage.is_some(),
+        }).into())
+    }
+};
+
+LocalPrototypeStmt: Stmt = {
+    "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> ";" => {
+        Stmt::Prototype(RefCell::new(Prototype {
+            name,
+            args,
+            ty: ret_type.unwrap_or(Type::Nil),
+            is_pub: false,
+            is_extern: false,
+        }).into())
+    }
+};
+
+Param: TypedIdentifier = {
+    <r#mut:"mut"?> <name:Ident> ":" <ty:Type> => (name, ty),
+};
+
+TypeStmt: Stmt = {
+    "type" <name:Ident> "=" <ty:Type> ";" => {
+        Stmt::Type((name, ty))
+    }
+};
+
+VarDecl: Stmt = {
+    "let" <r#mut:"mut"?>  <name:Ident> <ty:(":" <Type>)?> "=" <expr:Expr> ";" => {
+        Stmt::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::Unknown), Some(expr))
+    },
+
+    "let" <r#mut: "mut"?> <name: Ident> <ty: (":" <Type>)?> ";" => {
+        Stmt::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::Unknown), None)
+    }
+};
+
+ReturnStmt: Stmt = {
+    "ret" <expr:Expr?> ";" => Stmt::Return(expr),
+};
+
+WhileStmt: Stmt = {
+    "while" <cond:Expr> "{" <body:Stmt*> "}" => {
+        Stmt::While(cond, body)
+    }
+};
+
+ForStmt: Stmt = {
+    "for" <init:VarDecl> <cond:Expr> ";" <inc:Expr> "{" <body:Stmt*> "}" => {
+        Stmt::For {
+            init: Box::new(init),
+            cond,
+            inc,
+            body,
+        }
+    }
+};
+
+IfStmt: Stmt = {
+    "if" <cond: Expr> "{" <then_body: Stmt*> "}" <r#else: ElseBlock?> => {
+        Stmt::If {
+            cond,
+            body: then_body,
+            r#else: r#else.map(Box::new),
+        }
+    }
+};
+
+ElseBlock: Stmt = {
+    "else" "if" <cond: Expr> "{" <body: Stmt*> "}" <r#else: ElseBlock?> => {
+        Stmt::If {
+            cond,
+            body,
+            r#else: r#else.map(Box::new),
+        }
+    },
+    "else" "{" <body: Stmt*> "}" => {
+        Stmt::Else(body)
+    }
+};
+
+ExprStmt: Stmt = {
+    <expr:Expr> ";" => Stmt::Expr(expr),
+};
+
+Expr: Expr = {
+    AssignExpr,
+};
+
+AssignExpr: Expr = {
+    <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    OrExpr,
+};
+
+OrExpr: Expr = {
+    <lhs:OrExpr> "||" <rhs:AndExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op: BinOp::Or,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    AndExpr,
+};
+
+AndExpr: Expr = {
+    <lhs:AndExpr> "&&" <rhs:EqualityExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op: BinOp::And,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    EqualityExpr,
+};
+
+EqualityExpr: Expr = {
+    <lhs:EqualityExpr> <op:EqualityOp> <rhs:RelationalExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    RelationalExpr,
+};
+
+RelationalExpr: Expr = {
+    <lhs:RelationalExpr> <op:RelationalOp> <rhs:AdditiveExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    AdditiveExpr,
+};
+
+AdditiveExpr: Expr = {
+    <lhs:AdditiveExpr> <op:AdditiveOp> <rhs:MultiplicativeExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    MultiplicativeExpr,
+};
+
+MultiplicativeExpr: Expr = {
+    <lhs:MultiplicativeExpr> <op:MultiplicativeOp> <rhs:UnaryExpr> => Expr {
+        kind: ExprKind::BinOp(BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    UnaryExpr,
+};
+
+UnaryExpr: Expr = {
+    <op:UnaryOp> <rhs:UnaryExpr> => Expr {
+        kind: ExprKind::UnaryOp(UnaryOpExpr {
+            op,
+            rhs: Box::new(rhs),
+        }),
+        ty: Type::Unknown,
+    },
+    PrimaryExpr,
+};
+
+PrimaryExpr: Expr = {
+    Literal,
+    VariableExpr,
+    GroupedExpr,
+    CallExpr,
+    AccessExpr,
+    StructExpr,
+    IndexExpr,
+};
+
+Literal: Expr = {
+    <i:Int> => Expr { kind: ExprKind::Literal(Literal::Int(i)), ty: Type::Int },
+    <f:Float> => Expr { kind: ExprKind::Literal(Literal::Float(f)), ty: Type::Float },
+    <b:Bool> => Expr { kind: ExprKind::Literal(Literal::Bool(b)), ty: Type::Bool },
+    <s:String> => Expr { kind: ExprKind::Literal(Literal::Str(s)), ty: Type::String },
+};
+
+VariableExpr: Expr = {
+    <i:Ident> => Expr { kind: ExprKind::Variable(i), ty: Type::Unknown },
+};
+
+GroupedExpr: Expr = {
+    "(" <e:Expr> ")" => e,
+};
+
+CallExpr: Expr = {
+    <func:PrimaryExpr> "(" <args:Comma<Expr>> ")" => Expr {
+        kind: ExprKind::Call(Box::new(func), args),
+        ty: Type::Unknown,
+    },
+};
+
+AccessExpr: Expr = {
+    <obj:PrimaryExpr> "." <field:Ident> => Expr {
+        kind: ExprKind::Access(Box::new(obj), field),
+        ty: Type::Unknown,
+    },
+};
+
+StructExpr: Expr = {
+    "new" <name:Ident> "{" <fields:Comma<StructField>> "}" => Expr {
+        kind: ExprKind::StructInstantiation(name, fields),
+        ty: Type::Unknown,
+    },
+};
+
+StructField: (Symbol, Expr) = {
+    <name:Ident> ":" <value:Expr> => (name, value),
+};
+
+IndexExpr: Expr = {
+    <lhs:PrimaryExpr> "[" <idx:PrimaryExpr> "]" => Expr {
+        kind: ExprKind::Index(Box::new(lhs), Box::new(idx)),
+        ty: Type::Unknown,
+    }
+}
+
+AssignmentOp: BinOp = {
+    "=" => BinOp::Assign,
+    "+=" => BinOp::AddAssign,
+    "-=" => BinOp::SubAssign,
+    "*=" => BinOp::MulAssign,
+    "/=" => BinOp::DivAssign,
+}
+
+EqualityOp: BinOp = {
+    "==" => BinOp::Eq,
+    "!=" => BinOp::Ne,
+};
+
+RelationalOp: BinOp = {
+    ">" => BinOp::Gt,
+    "<" => BinOp::Lt,
+    ">=" => BinOp::Ge,
+    "<=" => BinOp::Le,
+};
+
+AdditiveOp: BinOp = {
+    "+" => BinOp::Add,
+    "-" => BinOp::Sub,
+};
+
+MultiplicativeOp: BinOp = {
+    "*" => BinOp::Mul,
+    "/" => BinOp::Div,
+    "%" => BinOp::Mod,
+};
+
+UnaryOp: UnaryOp = {
+    "-" => UnaryOp::Neg,
+    "!" => UnaryOp::Not,
+};
+
+Type: Type = {
+    "int" => Type::Int,
+    "float" => Type::Float,
+    "bool" => Type::Bool,
+    "string" => Type::String,
+    "char" => Type::Char,
+    "nil" => Type::Nil,
+    <i:Ident> => Type::Named(i),
+};
+
+#[inline]
+Float: f64 = {
+    <s:r"-?[0-9]+\.[0-9]+"> => f64::from_str(s).unwrap(),
+};
+
+#[inline]
+Int: i64 = {
+    <s:r"-?[0-9]+"> => i64::from_str(s).unwrap(),
+};
+
+Bool: bool = {
+    "true" => true,
+    "false" => false,
+};
+
+#[inline]
+String: String = {
+    <s:r#""[^"]*""#> => s[1..s.len()-1].to_string(),
+};
+
+#[inline]
+Ident: Symbol = {
+    <s:r"[a-zA-Z_][a-zA-Z0-9_]*"> => Symbol::intern(s),
+};
+
+#[inline]
+Comma<T>: Vec<T> = {
+    <items: (<T> ",")*> <last: T?> => {
+        let mut items = items;
+        items.extend(last);
+        items
+    }
+};

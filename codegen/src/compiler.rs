@@ -1,0 +1,246 @@
+use cranelift::prelude::*;
+use cranelift_codegen::Context;
+use cranelift_module::DataDescription;
+use cranelift_module::Linkage;
+use cranelift_module::Module;
+use cranelift_object::ObjectBuilder;
+use cranelift_object::ObjectModule;
+use func_translator::FunctionTranslator;
+use std::rc::Rc;
+use syntax::ast;
+use syntax::ty;
+use target_lexicon::Triple;
+
+use crate::*;
+
+pub struct Compiler {
+    module: ObjectModule,
+    builder_ctx: FunctionBuilderContext,
+    fn_ctx: Context,
+    fn_env: FuncEnv,
+    global_env: GlobalEnv,
+    global_vars: GlobalVars,
+    function_ir: HashMap<FuncId, String>,
+    pub verbose: bool,
+}
+
+impl Compiler {
+    pub fn new(opt_level: &String, verbose: bool) -> Self {
+        let module = Self::init_module(&opt_level).expect("Failed to initialize module");
+
+        if verbose {
+            println!(
+                "\nModule is initialized with optimization level of: {}",
+                opt_level
+            );
+        }
+
+        let fn_ctx = module.make_context();
+        Self {
+            module,
+            builder_ctx: FunctionBuilderContext::new(),
+            fn_ctx,
+            fn_env: Default::default(),
+            global_env: Default::default(),
+            global_vars: Default::default(),
+            function_ir: HashMap::new(),
+
+            verbose,
+        }
+    }
+
+    pub fn emit_ir(&self) -> String {
+        let mut result = String::from("Thanks cranelift for making such a good method to output the IR 😀\n");
+
+        for (func_id, func) in self.module.declarations().get_functions() {
+            if let Some(ir) = self.function_ir.get(&func_id) {
+                result.push_str(&format!("Function {} IR:\n", func.name.clone().unwrap()));
+                result.push_str(ir);
+                result.push_str("\n\n");
+            } else {
+                result.push_str(&format!("Function {} (IR not available)\n\n", func.name.clone().unwrap()));
+            }
+        }
+
+        result
+    }
+
+    fn init_module(opt_level: &String) -> Result<ObjectModule, CompileError> {
+        let triple = Triple::host();
+
+        let mut flag_builder = settings::builder();
+        flag_builder.set("use_colocated_libcalls", "false").unwrap();
+        flag_builder.set("is_pic", "false").unwrap();
+        flag_builder.set("opt_level", opt_level).unwrap();
+
+        let isa_builder = cranelift_codegen::isa::lookup(triple).unwrap();
+        let isa = isa_builder
+            .finish(settings::Flags::new(flag_builder))
+            .unwrap();
+
+        let builder =
+            ObjectBuilder::new(isa, "", cranelift_module::default_libcall_names()).unwrap();
+        Ok(ObjectModule::new(builder))
+    }
+
+    pub fn register_prototypes(&mut self, protos: &[ast::Prototype]) -> Result<(), CompileError> {
+        for proto in protos {
+            let linkage = if proto.is_extern {
+                Linkage::Import
+            } else {
+                Linkage::Local
+            };
+            self.declare_function(proto, linkage)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn register_globals(&mut self, globals: &[ast::GlobalDecl]) -> Result<(), CompileError> {
+        for (name, ty) in globals {
+            let ty = translate_ty(ty, &self.module)?.unwrap();
+            let data_id = self
+                .module
+                .declare_data(
+                    &format!(".Lvar_{}", name.as_str()),
+                    Linkage::Local,
+                    true,
+                    false
+                )
+                .unwrap();
+
+            let mut data_ctx = DataDescription::new();
+            data_ctx.define_zeroinit(ty.bytes() as usize);
+            self.module.define_data(data_id, &data_ctx).unwrap();
+
+            self.global_vars.insert(*name, data_id);
+        }
+
+        Ok(())
+    }
+
+    fn extract_declarations(
+        &self,
+        ast: Vec<ast::Stmt>,
+    ) -> (
+        Vec<ast::Prototype>,
+        Vec<ast::Function>,
+        Vec<ast::GlobalDecl>,
+    ) {
+        ast.into_iter()
+            .fold((vec![], vec![], vec![]), |(mut p, mut f, mut g), stmt| {
+                match stmt {
+                    ast::Stmt::Prototype(proto) => {
+                        p.push(Rc::try_unwrap(proto).unwrap().into_inner())
+                    }
+                    ast::Stmt::Fn(func) => f.push(Rc::try_unwrap(func).unwrap().into_inner()),
+                    ast::Stmt::GlobalDecl(global) => g.push(global),
+                    _ => {}
+                }
+                (p, f, g)
+            })
+    }
+
+    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), CompileError> {
+        let (prototypes, funcs, globals) = self.extract_declarations(ast);
+
+        self.register_prototypes(&prototypes)?;
+        self.register_globals(&globals)?;
+
+        let mut func_info = Vec::with_capacity(funcs.len());
+
+        /*
+        Functions can be compiled in any order - at this level at least.
+        Useful as they may be moved during in sematic processing.
+        In future optimize this for all levels.
+         */
+
+        for func in funcs.iter() {
+            let linkage = if func.prototype.is_extern {
+                Linkage::Export
+            } else {
+                Linkage::Local
+            };
+
+            let sig = self.declare_function(&func.prototype, linkage)?;
+            func_info.push((func, sig));
+        }
+
+        for (func, sig) in func_info {
+            self.define_function(func, sig)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn output(self) -> Result<Vec<u8>, CompileError> {
+        let finished_object = self.module.finish();
+        finished_object.emit().map_err(CompileError::EmissionError)
+    }
+
+    fn declare_function(
+        &mut self,
+        prototype: &ast::Prototype,
+        linkage: Linkage,
+    ) -> Result<Signature, CompileError> {
+        let sig = self.translate_signature(&prototype.args, &prototype.ty)?;
+
+        let func_id = self
+            .module
+            .declare_function(prototype.name.as_str(), linkage, &sig)
+            .unwrap();
+
+        self.fn_env.insert(prototype.name.clone(), func_id);
+
+        Ok(sig)
+    }
+
+    fn define_function(
+        &mut self,
+        func: &ast::Function,
+        sig: Signature,
+    ) -> Result<(), CompileError> {
+        self.fn_ctx.func.signature = sig;
+
+        let builder = FunctionBuilder::new(&mut self.fn_ctx.func, &mut self.builder_ctx);
+        let translator = FunctionTranslator::new(
+            &mut self.module,
+            builder,
+            &self.fn_env,
+            &mut self.global_env,
+            &self.global_vars,
+        );
+        translator.translate_func(&func)?;
+
+        let func_id = self.fn_env.get(&func.prototype.name).unwrap();
+
+        let ir = self.fn_ctx.func.display().to_string();
+        self.function_ir.insert(*func_id, ir);
+
+        self.module
+            .define_function(*func_id, &mut self.fn_ctx)
+            .unwrap();
+        self.module.clear_context(&mut self.fn_ctx);
+
+        Ok(())
+    }
+
+    fn translate_signature(
+        &mut self,
+        args: &[ast::TypedIdentifier],
+        ret_ty: &ty::Type,
+    ) -> Result<Signature, CompileError> {
+        let mut sig = self.module.make_signature();
+
+        for arg in args {
+            let abi_param = AbiParam::new(translate_ty(&arg.1, &self.module)?.unwrap());
+            sig.params.push(abi_param);
+        }
+
+        if let Some(ty) = translate_ty(ret_ty, &self.module)? {
+            sig.returns.push(AbiParam::new(ty));
+        }
+
+        Ok(sig)
+    }
+}
