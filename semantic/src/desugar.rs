@@ -37,7 +37,6 @@ impl Desugarer {
     }
 
     fn desugar_stmt(&mut self, stmt: Stmt) -> Result<Vec<Stmt>, Simple<String>> {
-        // desurgar function calls
         match stmt {
             Stmt::Struct(struct_stmt) => self.desugar_struct(struct_stmt),
             Stmt::Type(_) => Ok(vec![]),
@@ -150,7 +149,6 @@ impl Desugarer {
         fields: Vec<(Symbol, Expr)>,
         ty: Type,
     ) -> Result<Expr, Simple<String>> {
-        // First, extract all the necessary information from composite
         let field_info: Vec<(Symbol, Option<Expr>)> = {
             let composite = self.composites.get(&struct_name).unwrap();
             composite
@@ -166,7 +164,6 @@ impl Desugarer {
                 .collect()
         };
 
-        // Now process each field
         let desugared_fields = field_info
             .into_iter()
             .map(|(name, default_expr)| {
