@@ -1,8 +1,12 @@
+extern fn printf(one: string);
+
 struct Int {
     let value: int = 0;
 
     fn test(self: Self) -> nil {
         self.value = 23;
+
+        printf("Test");
         ret;
     }
 }
@@ -34,6 +38,8 @@ type Int2 = Int;
     globalStr[2];
 
    count.test();
+
+   printf("Hey");
 
    ret 0;
 }
