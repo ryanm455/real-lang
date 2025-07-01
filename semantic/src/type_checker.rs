@@ -66,8 +66,22 @@ impl TypeChecker {
                 let ty = self.resolve_type(ty)?;
                 self.type_table.add_symbol(*name, ty);
             }
-            Stmt::If { .. } => todo!(),
-            Stmt::Else(..) => todo!(),
+            Stmt::If { cond, body, r#else } => {
+                self.check_expr(cond)?;
+                if cond.ty != Type::Bool {
+                    return Err(Simple::custom(
+                        Span::default(),
+                        "If condition must be a boolean expression.",
+                    ));
+                }
+                self.check(body)?;
+                if let Some(els) = r#else {
+                    self.check(&mut vec![(*els.clone())])?;
+                }
+            },
+            Stmt::Else(body) => {
+                self.check(body)?;
+            },
             Stmt::Return(expr) => {
                 if let Some(expr) = expr {
                     self.check_expr(expr)?

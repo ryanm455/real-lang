@@ -1,33 +1,59 @@
-# Real Lang
+# Real Lang - Experimental Compiled Language
 
-Simple toy language,
-*please do not use this*.
-[Syntax](./SYNTAX.md)
+**Real Lang** is an educational compiler project exploring modern language design. It is currently **not production-ready** and should only be used for experimental purposes.
 
-## TODO
+This project has been in development for many years (on and off) with the language it compiles to changing from LLVM IR, C++ to now Cranelift.
 
-Completely redesign codegen process. This will be done by compiling to cranelift instead.
-The direction of the language will also change, the language will be more pythonic but typed and compiled but will embrace other modern features found in newer languages like swift.
+[Syntax Documentation](./SYNTAX.md)
 
-A big rewrite is required in the ir. This compiler is poorly designed here is a good example of a language that compiles to assembly:
-<https://github.com/adam-mcdaniel/sage/tree/main/src/lir>
-and one for cranelift:
-<https://github.com/Y-Nak/tiger-cranelift/tree/master>
+## Project Vision
 
-I should be using this as an example on how to properly design the compiler and it should make this way easier.
+A statically-typed, compiled language combining Python-like ergonomics with modern features from Swift/Rust. Current development priorities:
 
-- Aim to get on a similar usable level as C, then C++, then idk Swift or something between
+1. Achieve C-level functionality
+2. Advance to C++-equivalent features
+3. Implement Swift-inspired capabilities
 
-- Add tests
-- Store global values once using another hashmap in the codegen of the function and using the same method as strings storing to check if exists or not.
-- Return
-- Mut on let
-- Optimizations
-- Imports
-- Builtins
-- Data structures
-- Classes implementation
-- Enums
-- Match
-- Other cool language features
-- Generics - should be much easier now
+## Current Status
+
+The compiler is undergoing significant architectural changes:
+
+- Transitioning to Cranelift-based code generation
+- Redesigning core semantics and visibility systems (`pub`/`extern`)
+- Major syntax refinements in progress
+- Current progress in the language redesign can be seen in the compiler-tests crate with the currently passing and failing tests
+
+### Immediate Priorities
+
+- [ ] Fix control flow (if statements currently non-functional)
+- [ ] Implement proper return semantics
+- [ ] Redesign mutability system (`mut`/`let` interaction)
+- [ ] Global value management optimization
+
+### Planned Features
+
+- **Core Systems**  
+  [ ] Import resolution  
+  [ ] Built-in functions  
+  [ ] Optimizations pipeline  
+
+- **Type System**  
+  [ ] Advanced data structures  
+  [ ] Class implementation  
+  [ ] Enum types  
+  [ ] Match expressions  
+  [ ] Generics implementation  
+
+- **Compiler Architecture**  
+  [ ] Mid-level IR for semantic analysis  
+  [ ] Builtin/high-level type lowering  
+  [ ] Enhanced error diagnostics
+
+## Contributing
+
+This project is currently not accepting external contributions during core architecture redesign. The codebase may undergo radical changes.
+
+---
+
+> **Disclaimer**  
+> Real Lang is a learning project. The syntax, semantics, and architecture are unstable and subject to dramatic changes. Not recommended for any production use.

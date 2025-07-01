@@ -1,0 +1,23 @@
+Thanks cranelift for making such a good method to output the IR 😀
+Function main_1 IR:
+function u0:0() -> i64 apple_aarch64 {
+    ss0 = explicit_slot 8, align = 8
+
+block0:
+    v0 = iconst.i64 2
+    v1 = stack_addr.i64 ss0
+    store v0, v1  ; v0 = 2
+    v2 = stack_addr.i64 ss0
+    v3 = iconst.i64 0
+    return v3  ; v3 = 0
+}
+
+
+Function main IR:
+function u0:0() -> i64 apple_aarch64 {
+block0:
+    v0 = iconst.i64 0
+    return v0  ; v0 = 0
+}
+
+

@@ -1,0 +1,29 @@
+Thanks cranelift for making such a good method to output the IR 😀
+Function printf (IR not available)
+
+Function main_1 IR:
+function u0:0() -> i64 apple_aarch64 {
+    gv0 = symbol colocated userextname0
+    sig0 = (i64, i64) apple_aarch64
+    fn0 = u0:0 sig0
+
+block0:
+    v0 = global_value.i64 gv0
+    v1 = iconst.i64 23
+    v2 = iconst.i64 -65
+    v3 = imul v1, v2  ; v1 = 23, v2 = -65
+    call fn0(v0, v3)
+    v4 = iconst.i64 0
+    v5 = iconst.i64 0
+    return v5  ; v5 = 0
+}
+
+
+Function main IR:
+function u0:0() -> i64 apple_aarch64 {
+block0:
+    v0 = iconst.i64 0
+    return v0  ; v0 = 0
+}
+
+

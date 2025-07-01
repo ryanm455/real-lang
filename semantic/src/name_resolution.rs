@@ -56,8 +56,20 @@ impl NameResolver {
             Stmt::Type((name, _)) => {
                 self.symbol_table.add_symbol(name.to_owned(), ());
             }
-            Stmt::If { .. } => todo!(),
-            Stmt::Else(..) => todo!(),
+            Stmt::If { cond, body, r#else } => {
+                self.resolve_expr(cond)?;
+                self.symbol_table.enter_scope();
+                self.resolve(body)?;
+                self.symbol_table.exit_scope();
+                if let Some(els) = r#else {
+                    self.symbol_table.enter_scope();
+                    self.resolve(&vec![*els.clone()])?;
+                    self.symbol_table.exit_scope();
+                }
+            },
+            Stmt::Else(body) => {
+                self.resolve(body)?;
+            },
             Stmt::Return(expr) => {
                 if let Some(expr) = expr {
                     self.resolve_expr(expr)?;

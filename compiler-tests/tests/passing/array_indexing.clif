@@ -1,0 +1,24 @@
+Thanks cranelift for making such a good method to output the IR 😀
+Function main_1 IR:
+function u0:0() -> i64 apple_aarch64 {
+    gv0 = symbol colocated userextname0
+
+block0:
+    v0 = global_value.i64 gv0
+    v1 = iconst.i64 0
+    v2 = imul_imm v1, 8  ; v1 = 0
+    v3 = iadd v0, v2
+    v4 = load.i64 v3
+    v5 = iconst.i64 0
+    return v5  ; v5 = 0
+}
+
+
+Function main IR:
+function u0:0() -> i64 apple_aarch64 {
+block0:
+    v0 = iconst.i64 0
+    return v0  ; v0 = 0
+}
+
+

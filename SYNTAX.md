@@ -205,7 +205,7 @@ The types in their C form are
 - bool -> bool
 - int -> i64
 - float -> f64
-- str -> u8[]
+- string -> u8[]
 - char -> u8
 
 Exposing functions:
