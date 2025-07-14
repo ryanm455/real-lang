@@ -289,7 +289,7 @@ impl<'a> FunctionTranslator<'a> {
         let then_bb = self.builder.create_block();
         let else_bb = self.builder.create_block();
         let merge_bb = self.builder.create_block();
-        self.builder.append_block_param(merge_bb, self.ptr_type);
+        // self.builder.append_block_param(merge_bb, self.ptr_type); idk why this was ever here
 
         let cond = self.translate_expr(cond)?;
         self.builder.ins().brif(cond, then_bb, &[], else_bb, &[]);

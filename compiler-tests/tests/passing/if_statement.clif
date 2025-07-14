@@ -1,0 +1,21 @@
+Thanks cranelift for making such a good method to output the IR 😀
+Function main IR:
+function u0:0() -> i64 apple_aarch64 {
+block0:
+    v0 = iconst.i8 1
+    brif v0, block1, block2  ; v0 = 1
+
+block1:
+    v1 = iconst.i64 1
+    jump block3
+
+block2:
+    v2 = iconst.i64 2
+    jump block3
+
+block3:
+    v3 = iconst.i64 0
+    return v3  ; v3 = 0
+}
+
+
