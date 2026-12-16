@@ -4,7 +4,7 @@
 
 This project has been in development for many years (on and off) with the language it compiles to changing from LLVM IR, C++ to now Cranelift.
 
-[Syntax Documentation](./SYNTAX.md)
+[Syntax and examples](SYNTAX.md) · [Compiler pipeline](docs/COMPILER_DESIGN_NOTES.md) · [Type system](docs/TYPE_SYSTEM_GUIDE.md) · [Generics](docs/GENERICS_IMPLEMENTATION_PLAN.md)
 
 ## Running the compiler
 
@@ -32,41 +32,9 @@ A statically-typed, compiled language combining Python-like ergonomics with mode
 2. Advance to C++-equivalent features
 3. Implement Swift-inspired capabilities
 
-## Current Status
+## Open compiler work
 
-The compiler is undergoing significant architectural changes:
-
-- Transitioning to Cranelift-based code generation
-- Redesigning core semantics and visibility systems (`pub`/`extern`)
-- Major syntax refinements in progress
-- Current progress in the language redesign can be seen in the compiler-tests crate with the currently passing and failing tests
-
-### Immediate Priorities
-
-- [✅] Fix control flow (if statements currently non-functional)
-- [ ] Implement proper return semantics
-- [ ] Redesign mutability system (`mut`/`let` interaction)
-- [ ] Global value management optimization
-
-### Planned Features
-
-- **Core Systems**  
-  [ ] Import resolution  
-  [ ] Built-in functions  
-  [ ] Optimizations pipeline  
-
-- **Type System**  
-  [ ] Advanced data structures  
-  [ ] Class implementation
-  [ ] Tuple types
-  [ ] Enum types  
-  [ ] Match expressions  
-  [ ] Generics implementation  
-
-- **Compiler Architecture**  
-  [ ] Mid-level IR for semantic analysis  
-  [ ] Builtin/high-level type lowering  
-  [ ] Enhanced error diagnostics
+The [issue tracker](https://github.com/ryanm455/real-lang/issues) records current limitations and ways to reproduce them. The main design questions are how types keep their identity during inference, how aggregates cross function boundaries, and who owns storage when a collection is copied. The design notes distinguish what the compiler does today from options still under discussion.
 
 ## Contributing
 

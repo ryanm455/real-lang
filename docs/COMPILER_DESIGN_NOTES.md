@@ -1,53 +1,30 @@
+# Compiler pipeline
 
-# Compiler Design Notes: Standard Library and Type System
+Start with [the box example](../examples/box.rl). Run these commands from the repository root to find the first stage where a program fails.
 
-This document outlines the design philosophy for how the Real-Lang compiler interacts with its standard library, drawing inspiration from modern languages like Swift.
+| Command | Last stage reached |
+| --- | --- |
+| `cargo run -p cli -- --parse-only examples/box.rl` | Parse the library and input into a combined syntax tree |
+| `cargo run -p cli -- --analyze-only examples/box.rl` | Analyze types and lifetimes, then print the desugared tree |
+| `cargo run -p cli -- --emit-ir examples/box.rl -o /tmp/real-box` | Generate Cranelift IR, write it to `/tmp/real-box.ll`, and link the executable |
+| `/tmp/real-box` | Run the program |
 
-## The Core Problem
+The historical `.ll` extension can be misleading. The file contains Cranelift's textual output. The numeric IDs in the syntax tree refer to entries in the current compilation's type store.
 
-How does a compiler grant special privileges and understanding to types like `Int` and `Bool` when their definitions are just regular `struct`s in the standard library, written in the language itself? For example, how does an `if` statement *know* that its condition must be a `Bool` struct, and how does that high-level struct get "unwrapped" into a low-level machine instruction for a conditional branch?
+## Following a compilation
 
-The solution is a two-phase system that separates the concerns of **semantic correctness** from **code generation efficiency**.
+1. [The CLI](../cli/src/main.rs) reads the `.rl` files under `std/` and then the input. Each parse passes the same type store on to the next file. Standard library declarations enter the combined tree before user code.
+2. [Semantic analysis](../semantic/src/analyzer.rs) registers names, populates members, checks expressions and specializes generic structs on demand. An unused template can parse successfully even when its body would fail after specialization.
+3. [Liveness](../semantic/src/liveness.rs) identifies potential drop sites. [Desugaring](../semantic/src/desugar.rs) rewrites constructors into records and operators into calls. The drop analysis is experimental. Ownership of shared or copied buffers remains an [open question](https://github.com/ryanm455/real-lang/issues/5).
+4. [Main hoisting](../semantic/src/hoisting_main.rs) moves top-level execution into a generated entry point. [Lambda lifting](../semantic/src/lambda_lift.rs) moves functions to module scope and rewrites calls. [Global shadowing](https://github.com/ryanm455/real-lang/issues/6) still causes a diagnostic at native compilation.
+5. [Code generation](../codegen/src/compiler.rs) receives the transformed syntax tree and its type store, declares symbols and compiles functions into an object file. On Linux the CLI invokes GCC to link it.
 
----
+## Why the experimental IR is separate
 
-### Phase 1: Semantic Analysis (The "Public API" Phase)
+The [experimental transform](../ir/src/transform.rs) drains its input tree and function bodies. Calling it before the AST-based backend left Cranelift with an empty module, so the linker could not find `main`. The CLI currently goes straight to Cranelift.
 
-In this phase, the compiler's only goal is to verify that the code is **correct and type-safe** according to the language's rules. It operates exclusively on high-level, user-facing types.
+[Issue #2](https://github.com/ryanm455/real-lang/issues/2) tracks the architectural choice. A dedicated IR could centralize control flow, layout and drop decisions if the backend consumes it. Keeping the current path avoids maintaining two lowerings while those rules are changing. A useful test for either choice is that requesting an IR dump preserves program behavior.
 
-1.  **The Code:** The programmer writes `if a == b`.
-2.  **Type Checking `==`:** The compiler resolves the `==` operator. For two `Int` variables, this resolves to the `==(lhs: Int, rhs: Int) -> Bool` function defined on the `Int` struct.
-3.  **The Result:** The compiler determines that the expression `a == b` produces a value of type **`Bool` (the struct)**.
-4.  **Type Checking `if`:** The compiler then checks the `if` statement. It has a rule: "The condition of an `if` must be a type that fulfills a specific contract." In a protocol-based system, this rule would be: "The condition's type must conform to the `BooleanLiteralConvertible` protocol."
-5.  **Verification:** The compiler checks the definition of the `Bool` struct in the standard library and confirms that it is marked as conforming to this protocol. The code is deemed valid.
+## Verifying changes
 
-At the end of this phase, the compiler has a fully type-checked Abstract Syntax Tree (AST). The code is proven correct, but it's still represented in high-level terms like "call the `==` function" and "use the resulting `Bool` struct."
-
----
-
-### Phase 2: Code Generation (The "Engine Room" Phase)
-
-In this phase, the compiler's goal is to generate the fastest, most efficient machine code possible. It "unwraps" the high-level struct abstractions to get to the primitive, low-level values they contain.
-
-1.  **The AST:** The code generator receives the verified AST from Phase 1.
-2.  **Seeing `a == b`:** It sees the expression `a == b`, which is typed as the `Bool` struct.
-3.  **Special Knowledge:** The code generator has **hardcoded, special knowledge** about the standard library. It knows:
-    *   The `Int` struct is just a wrapper around a `Builtin.Int64`.
-    *   The `Bool` struct is just a wrapper around a `Builtin.i1` (a single-bit integer).
-    *   The `==(lhs: Int, rhs: Int)` function can be replaced with a single CPU instruction.
-4.  **Optimization and "Unwrapping":** Instead of generating a real function call, the compiler emits optimized, low-level instructions:
-    *   It extracts the raw `Builtin.Int64` value directly from the `a` and `b` variables.
-    *   It emits a single, primitive `integer_compare_equal` instruction.
-    *   This instruction produces a **`Builtin.i1`**—the raw, machine-level boolean value.
-5.  **Generating the `if`:** The code generator sees the `if` statement. It doesn't work with the `Bool` struct at all. It emits a `cond_br` (conditional branch) instruction that operates directly on the primitive `Builtin.i1` value.
-
----
-
-## Conclusion for Real-Lang
-
-This two-phase approach is the ideal model.
-
--   **Semantic Analysis** should work with `StandardLibraryType` and `CompositeType`. This keeps the type-checking logic clean and focused on correctness.
--   **Code Generation** is the phase responsible for "unwrapping" these high-level types into their `BuiltinType` equivalents to produce efficient machine code.
-
-Trying to force semantic analysis to work with `BuiltinType`s for user-level operations like `if` conditions would break the language's abstractions and lead to a confusing and inconsistent type system. The `can_coerce` function is the wrong tool for this; coercion is a user-visible type conversion, while this unwrapping is a hidden compiler optimization.
+The [CLI tests](../cli/tests/generics.rs) compile through the real driver with the bundled library. The older [snapshot harness](../compiler-tests/src/lib.rs) parses standalone files. Its expected output includes target calling conventions and symbol names. [Issue #7](https://github.com/ryanm455/real-lang/issues/7) tracks migration. Check the actual behavior before refreshing a snapshot.

@@ -1,38 +1,31 @@
-# Generics Implementation Plan
+# Generic specialization
 
-This document outlines the proposed strategy for implementing generics in the Real-Lang compiler, based on the existing two-phase design (Semantic Analysis and Code Generation).
+The current approach is monomorphization. A use of a generic struct requests a concrete version of its declaration. The native backend receives concrete types. The working baseline is [Box with Int and Bool](../examples/box.rl).
 
-## Core Approach: Monomorphization
+## Trace one specialization
 
-The implementation will use **monomorphization**, which is the process of creating a specialized version of a generic function or struct for each concrete type it's used with. This approach fits well with the compiler's current design, where the semantic analyzer works with high-level types and the code generator works with concrete, low-level types.
+For `let number: Box<Int> = new Box::<Int> { value: 42 };` the declaration and constructor refer to the same specialization.
 
-## Implementation Steps
+1. [The grammar](../syntax/src/grammar.lalrpop) parses parameters on the declaration, type arguments in annotations, and explicit arguments after `::` in expressions.
+2. [The analyzer](../semantic/src/analyzer.rs) registers the template in the symbol table and removes it from the ordinary statement passes. Its body remains available through the composite definition.
+3. `instantiate_struct` resolves the arguments, checks the cache and validates the parameter count on a miss. It substitutes `Int` for `T`, registers the resulting definition and caches it before populating its members.
+4. The analyzer checks field initializers against the specialized fields and queues concrete declarations for analysis. [Desugaring](../semantic/src/desugar.rs) collects struct definitions before rewriting constructors, so the definition can appear after its first use.
+5. The [native integration test](../cli/tests/generics.rs) checks both integer and boolean results in one process. The negative fixtures exercise [wrong arity](../cli/tests/fixtures/wrong_arity.rl) and [a wrong field type](../cli/tests/fixtures/wrong_field.rl).
 
-### 1. Update the AST (`syntax` crate)
+## Next experiments
 
-The Abstract Syntax Tree will be extended to represent generic constructs.
+| Experiment | What it would establish |
+| --- | --- |
+| Use the same nested type in separate annotations and constructors | Cache identity is independent of where a type was parsed ([#1](https://github.com/ryanm455/real-lang/issues/1)) |
+| Call `identity::<Int>(42)` and `identity::<Bool>(true)` | Function signatures and bodies specialize independently ([#4](https://github.com/ryanm455/real-lang/issues/4)) |
+| Return a two-field generic pair from a function | Layout and lifetime rules work across a call boundary ([#3](https://github.com/ryanm455/real-lang/issues/3)) |
+| Instantiate `Array<Int>` and read an element | Associated types, bounds checks and storage operations work together ([#5](https://github.com/ryanm455/real-lang/issues/5)) |
 
--   **`GenericParamList`:** A new AST node to represent a list of generic parameters, like `<T, U>`.
--   **`GenericArgList`:** A new AST node to represent a list of concrete generic arguments, like `<i32, string>`.
--   **`Function` and `Struct` nodes:** These AST nodes will be modified to include an optional `generic_params` field to hold the `GenericParamList`.
--   **`Type` node:** The `Type` enum will be updated to include a variant for generic parameters, such as `Type::Generic("T")`.
+## Reproducing the array blocker
 
-### 2. Update Semantic Analysis (`semantic` crate)
+```sh
+printf 'let a: Array<Int>;\n' > /tmp/real-array.rl
+cargo run -p cli -- --analyze-only /tmp/real-array.rl
+```
 
-The semantic analyzer will be responsible for instantiating and type-checking generic code.
-
--   **Parsing and Storing Generics:** When the analyzer encounters a generic function or struct, it will not type-check its body immediately. Instead, it will store the generic definition, including its generic parameters and unbound body, in a special scope or table.
--   **Instantiation on Use:** When a generic function is called (e.g., `max<i32>(a, b)`) or a generic struct is instantiated, the analyzer will perform the following steps:
-    1.  **Create a Copy:** It will create a new, non-generic copy of the function or struct's AST.
-    2.  **Substitution:** It will traverse the new AST and substitute all occurrences of the generic parameters (e.g., `T`) with the provided concrete types (e.g., `i32`).
-    3.  **Type Check:** It will then type-check this new, fully-concrete AST as if it were a regular, non-generic piece of code.
-    4.  **Queue for Codegen:** If the type check is successful, the analyzer will add the newly generated concrete function/struct to the list of items to be passed to the code generator.
-
-### 3. Update Code Generation (`codegen` crate)
-
-The code generator will require minimal changes.
-
--   **Receiving Concrete Code:** The code generator will receive a list of monomorphized (fully concrete) functions and structs from the semantic analyzer. For example, it will see `max_i32` and `max_f64` as two independent functions.
--   **No Generic Logic Needed:** The code generator will not need any special logic to handle generics itself. It will generate code for the monomorphized items just as it does for any other non-generic code.
-
-This approach leverages the existing separation of concerns in the compiler, placing the complexity of generics within the semantic analysis phase and keeping the code generator simple and efficient.
+Expect diagnostics. [Array](../std/array.rl) declares `type Element = T;`, refers to an undeclared array literal protocol, and calls memory builtins that the compiler does not yet provide. Resolve the associated type in isolation first. That gives a smaller test than debugging collection protocols, allocation and generic methods in one program.
