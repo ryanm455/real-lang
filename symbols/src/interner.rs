@@ -117,7 +117,7 @@ mod tests {
         let s0 = Symbol::intern("s0");
         let fresh = s0.fresh();
         assert_ne!(s0, fresh);
-        assert_eq!("s0_0", fresh.as_str());
+        assert_eq!("s0#0", fresh.as_str());
     }
 
     #[test]

@@ -141,7 +141,7 @@ impl<'b> FuncTransformer<'b> {
                 ),
                 ty, // Assign the converted type
             }),
-            ast::ExprKind::StructInstantiation(_, fields) => Ok(IrExpr {
+            ast::ExprKind::StructInstantiation(ast::StructInstantiationExpr { fields, .. }) => Ok(IrExpr {
                 kind: IrExprKind::Record(
                     fields
                         .iter()
@@ -185,7 +185,7 @@ impl<'b> FuncTransformer<'b> {
                 ),
                 ty, // Assign the converted type
             }),
-            ast::ExprKind::Call(expr, vec) => Ok(self.transform_call(*expr, vec, ty)?), // Pass converted type to transform_call
+            ast::ExprKind::Call(call) => self.transform_call(*call.callee, call.args, ty), // Pass converted type to transform_call
             ast::ExprKind::Index(lhs, idx) => Ok(IrExpr {
                 kind: IrExprKind::Index(
                     Box::new(self.transform_expr(*lhs)?),

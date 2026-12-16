@@ -7,7 +7,7 @@ use codegen::compiler::Compiler;
 use console::{style, Emoji};
 use errors::{IntoDiagnosticReport, Located, SyntaxError};
 use indicatif::HumanDuration;
-use ir::compile_ir;
+
 use semantic::semantic_processing;
 use std::{
     collections::HashMap,
@@ -232,6 +232,13 @@ fn compile_file<'a, 'c>(
     type_store = new_type_store;
     combined_ast.extend(ast);
 
+    if parse_only {
+        for stmt in combined_ast {
+            println!("{}", stmt);
+        }
+        return Ok(None);
+    }
+
     if verbose {
         println!(
             "{} {}Running Semantic Analysis & Transformations",
@@ -252,28 +259,11 @@ fn compile_file<'a, 'c>(
         return Ok(None);
     }
 
-    if parse_only {
-        for stmt in combined_ast {
-            println!("{}", stmt);
-        }
-        return Ok(None);
-    }
-
     if verbose {
         println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
     }
 
-    compile_ir(&mut combined_ast, errors::FileId::new(err_fn), type_store).map_err(|errs| {
-        let reports = errs
-            .into_iter()
-            .map(|err| {
-                err.to_diagnostic_report()
-            })
-            .collect::<Vec<_>>();
-        (reports, sources_map.clone())
-    })?;
-
-    let mut compiler = Compiler::new(opt_level, verbose, errors::FileId::new(err_fn));
+    let mut compiler = Compiler::new(opt_level, verbose, errors::FileId::new(err_fn), type_store);
     compiler.compile(combined_ast).map_err(|err| {
         let mut reports = Vec::new();
         reports.push(err.to_diagnostic_report());
@@ -389,12 +379,19 @@ fn main() {
                             "Compilation failed: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
+                        std::process::exit(1);
                     }
                 }
-                Err(e) => eprintln!("Error during packaging: {}", e),
+                Err(e) => {
+                    eprintln!("Error during packaging: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
-        Err((errs, sources_map)) => output_errs(sources_map, errs),
+        Err((errs, sources_map)) => {
+            output_errs(sources_map, errs);
+            std::process::exit(1);
+        }
         _ => {}
     };
 

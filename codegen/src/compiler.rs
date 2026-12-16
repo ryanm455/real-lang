@@ -24,10 +24,11 @@ pub struct Compiler {
     function_ir: HashMap<FuncId, String>,
     pub verbose: bool,
     file_id: FileId,
+    store: TypeStorage,
 }
 
 impl Compiler {
-    pub fn new(opt_level: &String, verbose: bool, file_id: FileId) -> Self {
+    pub fn new(opt_level: &String, verbose: bool, file_id: FileId, store: TypeStorage) -> Self {
         let module = Self::init_module(&opt_level).expect("Failed to initialize module");
 
         if verbose {
@@ -49,6 +50,7 @@ impl Compiler {
 
             verbose,
             file_id,
+            store,
         }
     }
 
@@ -111,7 +113,12 @@ impl Compiler {
         globals: &[ast::GlobalDecl],
     ) -> Result<(), Located<CodegenError>> {
         for (name, ty) in globals {
-            let ty = translate_ty(ty, &self.module, self.file_id)?.unwrap();
+            if self.global_vars.contains_key(name) {
+                return Err(Located::new(CodegenError::UnsupportedOperation {
+                    message: format!("Global shadowing is unsupported: {name}"),
+                }, ty.span));
+            }
+            let ty = value_type(ty, &self.store)?;
             let data_id = self
                 .module
                 .declare_data(
@@ -229,6 +236,7 @@ impl Compiler {
             &self.fn_env,
             &mut self.global_env,
             &self.global_vars,
+            &self.store,
             self.file_id,
         );
         translator.translate_func(&func)?;
@@ -262,11 +270,11 @@ impl Compiler {
 
         for arg in args {
             let abi_param =
-                AbiParam::new(translate_ty(&arg.1, &self.module, self.file_id)?.unwrap());
+                AbiParam::new(value_type(&arg.1, &self.store)?);
             sig.params.push(abi_param);
         }
 
-        if let Some(ty) = translate_ty(ret_ty, &self.module, self.file_id)? {
+        if let Some(ty) = translate_ty(ret_ty, &self.store)? {
             sig.returns.push(AbiParam::new(ty));
         }
 

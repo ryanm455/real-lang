@@ -7,6 +7,7 @@ use crate::ast::{Function, Literal, Prototype, UncompiledProtocol};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ProtocolType {
+    pub associated_types: Vec<Symbol>,
     pub name: Symbol,
     pub methods: Vec<Rc<FunctionType>>,
 }
@@ -21,6 +22,7 @@ impl From<UncompiledProtocol> for ProtocolType {
 
         Self {
             name: uncompiled_protocol.name,
+            associated_types: uncompiled_protocol.associated_types,
             methods,
         }
     }
@@ -188,6 +190,7 @@ impl From<crate::ast::UncompiledCompositeType> for CompositeType {
     fn from(ast_composite_type: crate::ast::UncompiledCompositeType) -> Self {
         CompositeType {
             name: ast_composite_type.name,
+            template: ast_composite_type.generic_params.is_some().then_some(ast_composite_type),
             fields: Vec::new(),
             methods: Vec::new(),
             parent: None,
@@ -197,7 +200,7 @@ impl From<crate::ast::UncompiledCompositeType> for CompositeType {
     }
 }
 
-#[derive(Clone, Debug, Eq)]
+#[derive(Clone, Debug)]
 pub struct CompositeType {
     pub name: Symbol,
     pub fields: Vec<(Symbol, Type, bool)>,
@@ -205,7 +208,7 @@ pub struct CompositeType {
     pub types: HashMap<Symbol, Type>,
     pub parent: Option<Rc<Self>>,
     pub conformances: Vec<Rc<RefCell<ProtocolType>>>,
-    pub generic_params: Vec<Type>
+    pub template: Option<crate::ast::UncompiledCompositeType>,
 }
 
 impl Hash for CompositeType {
@@ -213,6 +216,8 @@ impl Hash for CompositeType {
         self.name.hash(state);
     }
 }
+
+impl Eq for CompositeType {}
 
 impl PartialEq for CompositeType {
     fn eq(&self, other: &Self) -> bool {

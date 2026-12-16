@@ -99,7 +99,7 @@ TopLevelStmt: Stmt = {
 Stmt: Stmt = {
     StructStmt,
     LocalFnStmt,
-    LocalPrototypeStmt,
+    LocalPrototypeStmt<Ident>,
     TypeStmt,
     VarDecl,
     ReturnStmt,
@@ -127,7 +127,7 @@ StructStmt: Stmt = {
 };
 
 ProtocolStmt: Stmt = {
-    <start:@L> "protocol" <name: Ident> "{" <body: ProtocolBody*> <end:@R> "}" => {
+    <start:@L> "protocol" <name: Ident> "{" <associated_types:("type" <Ident> ";")*> <body: ProtocolBody*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
         let protocol_body = body.into_iter().collect();
@@ -135,6 +135,7 @@ ProtocolStmt: Stmt = {
             kind: StmtKind::Protocol(UncompiledProtocol {
                 name,
                 methods: protocol_body,
+                associated_types,
             }),
             span,
         }
@@ -142,7 +143,7 @@ ProtocolStmt: Stmt = {
 };
 
 ProtocolBody: Rc<RefCell<Prototype>> = {
-    <proto:LocalPrototypeStmt> => {
+    <proto:LocalPrototypeStmt<MethodName>> => {
         if let StmtKind::Prototype(p) = proto.kind {
             p
         } else {
@@ -158,7 +159,7 @@ StructBody: Stmt = {
 };
 
 ExternBlock: Stmt = {
-    <start:@L> "extern" "{" <extern_fns: LocalPrototypeStmt*> <end:@R> "}" => {
+    <start:@L> "extern" "{" <extern_fns: LocalPrototypeStmt<Ident>*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
         Stmt::new(StmtKind::ExternBlock(extern_fns), span)
@@ -210,6 +211,7 @@ LocalFnStmt: Stmt = {
 };
 
 MethodName: Symbol = {
+    "[" "]" => Symbol::intern("[]"),
     <id: Ident>        => id,
     <_plus: "+">       => Symbol::intern("+"),
     <_minus: "-">      => Symbol::intern("-"),
@@ -267,8 +269,8 @@ TopLevelPrototypeStmt: Stmt = {
     }
 };
 
-LocalPrototypeStmt: Stmt = {
-    <start:@L> "fn" <name: Ident> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > ";" <end:@R> => {
+LocalPrototypeStmt<Name>: Stmt = {
+    <start:@L> "fn" <name: Name> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > ";" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
         Stmt {
@@ -739,24 +741,26 @@ TypePath: Type = {
     <path:TypePath> "." <next_start:@L> <next:Ident> <next_end:@R> => Type::new(type_store.add(TypeKind::Access(path.get_id(), next)), SimpleSpan::new(path.span.start, next_end, file_id)),
 };
 
-#[inline]
 Ident: Symbol = {
     <s:"Ident"> => Symbol::intern(&s),
 };
 
-#[inline]
+GenericParam: TypedIdentifier = {
+    Param,
+    <start:@L> <name:Ident> <end:@R> =>
+        (name, Type::new(type_store.add(TypeKind::Generic(name)), SimpleSpan::new(start, end, file_id))),
+};
+
 OptGenericParams: Option<Vec<TypedIdentifier>> = {
-    "<" <p:Comma<Param>> ">" => Some(p),
+    "<" <p:Comma<GenericParam>> ">" => Some(p),
     => None,
 };
 
-#[inline]
 OptGenericArgs: Option<Vec<Type>> = {
     "<" <a:Comma<Type>> ">" => Some(a),
     => None,
 };
 
-#[inline]
 Comma<T>: Vec<T> = {
     <items: (<T> ",")*> <last: T?> => {
         let mut items = items;

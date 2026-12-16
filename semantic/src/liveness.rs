@@ -269,7 +269,7 @@ impl<'a> LivenessAnalyzer<'a> {
                 self.analyze_scope(i);
             }
 
-            StmtKind::Protocol(_) => {}
+            StmtKind::Protocol(_) | StmtKind::Prototype(_) | StmtKind::ExternBlock(_) | StmtKind::Type(..) => {}
             i => unreachable!("{}", i),
         }
     }

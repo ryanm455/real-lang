@@ -6,6 +6,24 @@ This project has been in development for many years (on and off) with the langua
 
 [Syntax Documentation](./SYNTAX.md)
 
+## Running the compiler
+
+Run from the repository root so the CLI can find `std/`. The workspace uses Rust nightly via rustup. Native compilation on Linux requires GCC.
+
+```sh
+cargo run -p cli -- --parse-only test.rl
+cargo run -p cli -- --analyze-only test.rl
+cargo run -p cli -- examples/box.rl -o /tmp/real-box
+/tmp/real-box
+cargo test -p cli --test generics
+```
+
+The [box example](examples/box.rl) uses `Box<Int>` for a type and `new Box::<Int> { value: 42 }` for construction. It exits silently. The Linux integration test links a C function to verify the computed integer and boolean.
+
+The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. Multi-field layout, generic functions, and the memory operations required by `Array<T>` remain unfinished. The larger `test.rl` exercises analysis and still uses unsupported global shadowing and tuples.
+
+Run `cargo test --workspace --exclude compiler-tests` for unit and CLI tests. The older `compiler-tests` suite uses standalone inputs and target-specific Cranelift snapshots, including Apple ARM64 calling conventions. It still needs migration to the current language and standard library.
+
 ## Project Vision
 
 A statically-typed, compiled language combining Python-like ergonomics with modern features from Swift/Rust. Current development priorities:

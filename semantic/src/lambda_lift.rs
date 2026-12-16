@@ -258,7 +258,11 @@ impl LambdaLifter {
     ) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut func = f.borrow_mut();
         let old_name = func.prototype.name.clone();
-        let new_name = self.generate_unique_name(&func.prototype.name);
+        let new_name = if func.prototype.is_extern {
+            old_name
+        } else {
+            self.generate_unique_name(&old_name)
+        };
 
         let free_variables = self.find_free_variables(&func);
 

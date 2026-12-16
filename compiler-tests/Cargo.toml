@@ -10,3 +10,4 @@ codegen = { path = "../codegen" }
 ariadne = "0.5.1"
 
 
+errors = { path = "../errors" }

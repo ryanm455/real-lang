@@ -1,7 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use ariadne::{Color, Label, Report, ReportKind, Source};
+    use ariadne::{Report, Source};
     use codegen::compiler::Compiler;
+    use errors::{FileId, IntoDiagnosticReport, SimpleSpan};
     use semantic::semantic_processing;
     use std::{
         fs,
@@ -9,49 +10,36 @@ mod tests {
     };
     use syntax::{parse, type_provider::TypeStorage};
 
-    type ReportTy = Report<'static, (&'static str, std::ops::Range<usize>)>;
+    type ReportTy = Report<'static, SimpleSpan>;
 
-    fn compile_file(file_path: &Path) -> Result<String, (Source<String>, Vec<ReportTy>)> {
-        let file_path_fn: &'static str =
-            Box::leak(file_path.display().to_string().into_boxed_str());
-        let source = fs::read_to_string(file_path).map_err(|e| {
+    fn compile_file(
+        file_path: &Path,
+    ) -> Result<String, (Source<String>, Vec<ReportTy>, &'static str)> {
+        let filename: &'static str = Box::leak(file_path.display().to_string().into_boxed_str());
+        let file_id = FileId::new(filename);
+        let source = fs::read_to_string(file_path).unwrap();
+        let (mut ast, store) = parse(filename, &source, TypeStorage::new()).map_err(|e| {
             (
-                Source::from("".to_string()),
-                vec![Report::build(ReportKind::Error, (file_path_fn, 0..0))
-                    .with_message("Failed to read file")
-                    .with_label(
-                        Label::new((file_path_fn, 0..0))
-                            .with_message(e.to_string())
-                            .with_color(Color::Red),
-                    )
-                    .finish()],
+                Source::from(source.clone()),
+                vec![e.to_diagnostic_report()],
+                filename,
             )
         })?;
-
-        let mut type_storage = TypeStorage::new();
-
-        let (mut ast, new_ty_store) =
-            parse(file_path_fn, &source, type_storage).map_err(|r| (Source::from(source.clone()), vec![r]))?;
-        type_storage = new_ty_store;
-
-        type_storage = semantic_processing(&mut ast, file_id, type_storage)
-            .map_err(|r| (Source::from(source.clone()), r))?;
-
-        let mut compiler = Compiler::new(&"none".to_string(), false, file_id);
+        let store = semantic_processing(&mut ast, file_id, store, false).map_err(|errors| {
+            let reports = errors
+                .into_iter()
+                .map(|e| e.to_diagnostic_report())
+                .collect();
+            (Source::from(source.clone()), reports, filename)
+        })?;
+        let mut compiler = Compiler::new(&"none".to_string(), false, file_id, store);
         compiler.compile(ast).map_err(|e| {
             (
                 Source::from(source),
-                vec![Report::build(ReportKind::Error, (file_path_fn, 0..0))
-                    .with_message("Failed to read file")
-                    .with_label(
-                        Label::new((file_path_fn, 0..0))
-                            .with_message(format!("Compilation error: {:?}", e))
-                            .with_color(Color::Red),
-                    )
-                    .finish()],
+                vec![e.to_diagnostic_report()],
+                filename,
             )
         })?;
-
         Ok(compiler.emit_ir())
     }
 
@@ -76,8 +64,7 @@ mod tests {
 
         let ir = compile_file(test_path).unwrap_or_else(|e| {
             for err in e.1 {
-                err.eprint((test_path.display().to_string().as_str(), e.0.clone()))
-                    .unwrap();
+                err.eprint((e.2, e.0.clone())).unwrap();
             }
             panic!("Test '{test_name}' failed unexpectedly!")
         });
@@ -101,11 +88,10 @@ mod tests {
             "Test '{test_name}' was expected to fail, but passed"
         );
 
-        let (src, reps) = result.unwrap_err();
+        let (src, reps, filename) = result.unwrap_err();
 
         for err in reps {
-            err.eprint((test_path.display().to_string().as_str(), src.clone()))
-                .unwrap();
+            err.eprint((filename, src.clone())).unwrap();
         }
 
         println!("Test '{test_name}' failed as expected with errors",);

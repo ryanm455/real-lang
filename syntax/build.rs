@@ -1,4 +1,4 @@
 fn main() {
-    println!("cargo:rerun-if-changed=\"./src/grammar.lalrpop\"");
+    println!("cargo:rerun-if-changed=src/grammar.lalrpop");
     lalrpop::process_src().unwrap();
 }

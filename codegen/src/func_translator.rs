@@ -19,6 +19,7 @@ pub(crate) struct FunctionTranslator<'a> {
     fn_env: &'a FuncEnv,
     global_env: &'a mut GlobalEnv,
     global_vars: &'a GlobalVars,
+    store: &'a TypeStorage,
     ptr_type: Type,
     variable_id: usize,
     file_id: FileId,
@@ -31,6 +32,7 @@ impl<'a> FunctionTranslator<'a> {
         fn_env: &'a FuncEnv,
         global_env: &'a mut GlobalEnv,
         global_vars: &'a GlobalVars,
+        store: &'a TypeStorage,
         file_id: FileId,
     ) -> Self {
         let ptr_type = module.target_config().pointer_type();
@@ -42,6 +44,7 @@ impl<'a> FunctionTranslator<'a> {
             fn_env,
             global_env,
             global_vars,
+            store,
             ptr_type,
             variable_id: 0,
             file_id,
@@ -49,6 +52,7 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     pub fn translate_func(mut self, func: &ast::Function) -> Result<(), Located<CodegenError>> {
+        self.value_env.enter_scope();
         let func_entry = self.builder.create_block();
 
         self.builder
@@ -56,7 +60,7 @@ impl<'a> FunctionTranslator<'a> {
         self.builder.seal_block(func_entry);
         self.builder.switch_to_block(func_entry);
         for (i, arg) in func.prototype.args.iter().enumerate() {
-            let var = self.new_variable(arg.0.clone());
+            let var = self.new_variable(arg.0, self.builder.func.signature.params[i].value_type);
             self.builder
                 .def_var(var, self.builder.block_params(func_entry)[i]);
         }
@@ -65,6 +69,14 @@ impl<'a> FunctionTranslator<'a> {
             self.translate_decl(decl)?;
         }
 
+        if !matches!(func.body.last().map(|s| &s.kind), Some(ast::StmtKind::Return(_))) {
+            if !self.builder.func.signature.returns.is_empty() {
+                return Err(Located::new(CodegenError::UnsupportedOperation {
+                    message: format!("Missing return in {}", func.prototype.name),
+                }, func.prototype.ty.span));
+            }
+            self.builder.ins().return_(&[]);
+        }
         self.builder.finalize();
 
         Ok(())
@@ -132,14 +144,14 @@ impl<'a> FunctionTranslator<'a> {
             ast::ExprKind::BinOp(binop) => self.translate_binop(binop),
             ast::ExprKind::UnaryOp(unaryop) => self.translate_unop(unaryop),
             ast::ExprKind::Literal(lit) => self.translate_literal(lit),
-            ast::ExprKind::Call(callee, args) => self.translate_call(callee, args),
+            ast::ExprKind::Call(call) => self.translate_call(&call.callee, &call.args),
             ast::ExprKind::Record(fields) => self.translate_record(fields),
             //ast::ExprKind::Array(init) => self.translate_array(&ast::ExprKind::Lit(ast::Literal::Int(init.len() as i64)), init),
             ast::ExprKind::Variable(var) => {
                 if self.global_vars.contains_key(var) {
-                    let value = self.get_global_value_ptr(var, &expr.ty)?;
+                    let value = self.get_global_value_ptr(var)?;
                     Ok(self.builder.ins().load(
-                        translate_ty(&expr.ty, self.module, self.file_id)?.unwrap(),
+                        value_type(&expr.ty, self.store)?,
                         MemFlags::new(),
                         value,
                         0,
@@ -315,6 +327,12 @@ impl<'a> FunctionTranslator<'a> {
             }
         };
 
+        match (func_name.as_str(), arg_values.as_slice()) {
+            ("Builtin_int64_add", [a, b]) => return Ok(self.builder.ins().iadd(*a, *b)),
+            ("Builtin_bool_eq", [a, b]) => return Ok(self.builder.ins().icmp(IntCC::Equal, *a, *b)),
+            ("Builtin_bool_neq", [a, b]) => return Ok(self.builder.ins().icmp(IntCC::NotEqual, *a, *b)),
+            _ => {}
+        }
         let func_id = self.fn_env.get(func_name).ok_or_else(|| {
             Located::new(
                 CodegenError::UndefinedFunction {
@@ -338,28 +356,12 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         fields: &[(Symbol, ast::Expr)],
     ) -> Result<Value, Located<CodegenError>> {
-        let size = (fields.len() * self.ptr_type.bytes() as usize) as i64;
-
-        let align_bytes = self.ptr_type.bytes();
-        let align_shift = align_bytes.trailing_zeros() as u8;
-
-        let record = self.builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            size as u32,
-            align_shift,
-        ));
-
-        for (i, (_, expr)) in fields.iter().enumerate() {
-            let value = self.translate_expr(expr)?;
-            let offset = (i * self.ptr_type.bytes() as usize) as i32;
-
-            let field_addr = self.builder.ins().stack_addr(self.ptr_type, record, offset);
-            self.builder
-                .ins()
-                .store(MemFlags::new(), value, field_addr, 0);
+        match fields {
+            [(_, field)] => self.translate_expr(field),
+            _ => Err(Located::new(CodegenError::UnsupportedOperation {
+                message: "Only single-field records are supported".into(),
+            }, SimpleSpan::dummy(self.file_id))),
         }
-
-        Ok(self.builder.ins().stack_addr(self.ptr_type, record, 0))
     }
 
     fn translate_if_else(
@@ -493,12 +495,9 @@ impl<'a> FunctionTranslator<'a> {
         var_name: &Symbol,
         value: &ast::Expr,
     ) -> Result<(), Located<CodegenError>> {
-        self.value_env.enter_scope();
-        let var = self.new_variable(*var_name);
-        let val = self.translate_expr(&value)?;
+        let val = self.translate_expr(value)?;
+        let var = self.new_variable(*var_name, self.builder.func.dfg.value_type(val));
         self.builder.def_var(var, val);
-
-        self.value_env.exit_scope();
 
         Ok(())
     }
@@ -562,12 +561,14 @@ impl<'a> FunctionTranslator<'a> {
         lvalue: &ast::Expr,
         field: &Symbol,
     ) -> Result<Value, Located<CodegenError>> {
-        let p = self.translate_expr(lvalue)?;
-        let offset = self.offset_of_record(lvalue, field)?;
-        Ok(self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), p, offset))
+        if let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) = lvalue.ty.get_kind(self.store) {
+            if matches!(def.borrow().fields.as_slice(), [(name, _, _)] if name == field) {
+                return self.translate_expr(lvalue);
+            }
+        }
+        Err(Located::new(CodegenError::UnsupportedOperation {
+            message: format!("Unsupported field access: {field}"),
+        }, lvalue.span))
     }
 
     fn translate_index(
@@ -605,7 +606,7 @@ impl<'a> FunctionTranslator<'a> {
         match &lhs.kind {
             ast::ExprKind::Variable(name) => {
                 if self.global_vars.contains_key(name) {
-                    let value = self.get_global_value_ptr(name, &lhs.ty)?;
+                    let value = self.get_global_value_ptr(name)?;
                     self.builder.ins().store(MemFlags::new(), rhs, value, 0);
                 } else {
                     let var = self.value_env.lookup(name).ok_or_else(|| {
@@ -619,11 +620,9 @@ impl<'a> FunctionTranslator<'a> {
                     self.builder.def_var(*var, rhs);
                 }
             }
-            ast::ExprKind::Access(lvalue, field) => {
-                let p = self.translate_expr(lvalue)?;
-                let offset = self.offset_of_record(lvalue, field)?;
-                self.builder.ins().store(MemFlags::new(), rhs, p, offset);
-            }
+            ast::ExprKind::Access(..) => return Err(Located::new(
+                CodegenError::UnsupportedOperation { message: "Field assignment".into() }, lhs.span,
+            )),
             ast::ExprKind::Index(lvalue, index) => {
                 let p = self.pointer_of_indexed_array(lvalue, index)?;
                 self.builder.ins().store(MemFlags::new(), rhs, p, 0);
@@ -656,7 +655,6 @@ impl<'a> FunctionTranslator<'a> {
     fn get_global_value_ptr(
         &mut self,
         symbol: &Symbol,
-        ty: &ty::Type,
     ) -> Result<Value, Located<CodegenError>> {
         let var_memory = self.global_vars.get(symbol).ok_or_else(|| {
             Located::new(
@@ -671,7 +669,7 @@ impl<'a> FunctionTranslator<'a> {
             .module
             .declare_data_in_func(*var_memory, self.builder.func);
         Ok(self.builder.ins().global_value(
-            translate_ty(ty, self.module, self.file_id)?.unwrap(),
+            self.ptr_type,
             global_ptr,
         ))
     }
@@ -690,33 +688,10 @@ impl<'a> FunctionTranslator<'a> {
         Ok(self.builder.ins().iadd(lvalue, offset))
     }
 
-    fn offset_of_record(
-        &self,
-        lvalue: &ast::Expr,
-        field: &Symbol,
-    ) -> Result<i32, Located<CodegenError>> {
-        todo!()
-        // let record_field = &lvalue.ty.composite_field_unchecked();
-        // let offset = record_field
-        //     .iter()
-        //     .position(|(name, _, _)| *name == *field)
-        //     .ok_or_else(|| {
-        //         Located::new(
-        //             CodegenError::FieldNotFound {
-        //                 struct_name: lvalue.ty.to_string(),
-        //                 field_name: field.to_string(),
-        //             },
-        //             SimpleSpan::new(0, 0, self.file_id),
-        //         )
-        //     })?;
-        // Ok((offset * self.ptr_type.bytes() as usize) as i32)
-    }
-
-    fn new_variable(&mut self, name: Symbol) -> Variable {
+    fn new_variable(&mut self, name: Symbol, ty: Type) -> Variable {
         let var = Variable::new(self.variable_id);
         self.variable_id += 1;
         self.value_env.add_symbol(name, var);
-        let ty = self.ptr_type;
         self.builder.declare_var(var, ty);
         var
     }

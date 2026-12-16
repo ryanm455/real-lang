@@ -231,6 +231,7 @@ pub struct UncompiledCompositeType {
 
 #[derive(Clone, Debug)]
 pub struct UncompiledProtocol {
+    pub associated_types: Vec<Symbol>,
     pub name: Symbol,
     pub methods: Vec<Rc<RefCell<Prototype>>>,
 }

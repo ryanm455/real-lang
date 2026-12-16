@@ -152,6 +152,12 @@ impl<'a> Desugarer<'a> {
     pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
         self.symbol_table.enter_scope();
         let mut new_ast = Vec::new();
+        // A specialization can be emitted after its first use.
+        for stmt in ast.iter() {
+            if let StmtKind::Struct(def) = &stmt.kind {
+                self.composites.insert(def.name, def.clone());
+            }
+        }
         for stmt in ast.drain(..) {
             let desugared_stmts = self.desugar_stmt(stmt)?;
             new_ast.extend(desugared_stmts);
@@ -620,7 +626,13 @@ impl<'a> Desugarer<'a> {
                     .map(|(_, expr)| expr.clone())
                     .or(default_expr);
 
-                let desugared = self.desugar_expr(field_expr.unwrap())?;
+                let field_expr = field_expr.ok_or_else(|| Located::new(
+                    SemanticError::InvalidStructBody {
+                        message: format!("Missing initializer for field {name}"),
+                    },
+                    span,
+                ))?;
+                let desugared = self.desugar_expr(field_expr)?;
                 Ok((name, desugared))
             })
             .collect::<Result<Vec<(Symbol, ast::Expr)>, Located<SemanticError>>>()?;
