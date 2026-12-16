@@ -539,6 +539,15 @@ impl Analyzer {
 
     }
 
+    // Resolving Self redirects a type ID. Never redirect the shared
+    // protocol declaration to its first conforming type.
+    fn requirement_type(&mut self, ty: Type, cp: &Rc<RefCell<SyntaxCompositeType>>, resolving: &mut HashSet<Symbol>) -> Type {
+        let kind = ty.get_kind(&self.type_store).clone();
+        let local = Type::new(self.type_store.add(kind), ty.span);
+        self.resolve_type(&local, &Some(cp.clone()), resolving);
+        local
+    }
+
     fn check_conformance(
         &mut self,
         cp: &Rc<RefCell<SyntaxCompositeType>>,
@@ -573,10 +582,10 @@ impl Analyzer {
                             ));
                         }
 
-                        for (i, (_, required_param_ty)) in required_method.params.iter().enumerate()
+                        for ((_, required), (_, provided_param_ty)) in
+                            required_method.params.iter().zip(&provided_method.params)
                         {
-                            self.resolve_type(required_param_ty, &Some(cp.clone()), resolving);
-                            let (_, provided_param_ty) = &provided_method.params[i];
+                            let required_param_ty = self.requirement_type(*required, cp, resolving);
 
                             if required_param_ty.get_kind(&self.type_store)
                                 != provided_param_ty.get_kind(&self.type_store)
@@ -597,20 +606,17 @@ impl Analyzer {
                             }
                         }
 
-                        self.resolve_type(
-                            &required_method.return_type,
-                            &Some(cp.clone()),
-                            resolving,
-                        );
+                        let required_return =
+                            self.requirement_type(required_method.return_type, cp, resolving);
 
-                        if required_method.return_type.get_kind(&self.type_store)
+                        if required_return.get_kind(&self.type_store)
                             != provided_method.return_type.get_kind(&self.type_store)
                         {
                             self.errors.push(Located::new(
                                 SemanticError::TypeMismatch {
                                     expected: format!(
                                         "{}",
-                                        required_method.return_type.get_kind(&self.type_store)
+                                        required_return.get_kind(&self.type_store)
                                     ),
                                     found: format!(
                                         "{}",
@@ -829,12 +835,12 @@ impl Analyzer {
                 self.convert_condition(cond);
 
                 self.do_analysis(body, resolving)?;
-                if let Some(Stmt {
-                    kind: StmtKind::Else(block),
-                    ..
-                }) = r#else.as_deref_mut()
-                {
-                    self.do_analysis(block, resolving)?;
+                if let Some(other) = r#else.as_deref_mut() {
+                    if let StmtKind::Else(block) = &mut other.kind {
+                        self.do_analysis(block, resolving)?;
+                    } else {
+                        self.analyze_stmt(other, resolving)?;
+                    }
                 }
             }
             StmtKind::While(cond, body) => {

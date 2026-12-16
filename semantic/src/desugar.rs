@@ -1,156 +1,40 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
-use symbols::table::SymbolTable;
 use syntax::ast::{
-    self, BinOpExpr, CallExpr, Expr, ExprKind, Literal, Stmt, StmtKind, StructInstantiationExpr,
+    self, BinOpExpr, CallExpr, Expr, ExprKind, Stmt, StmtKind, StructInstantiationExpr,
     UncompiledCompositeType,
 };
-use syntax::ty::{BuiltinType, CompositeType, FunctionType, LiteralType, Type, TypeKind};
+use syntax::ty::{BuiltinType, LiteralType, Type, TypeKind};
 use syntax::type_provider::TypeStorage;
-
-use crate::liveness::DropMap;
 
 pub fn desugar(
     ast: &mut Vec<Stmt>,
     file_id: FileId,
     type_store: TypeStorage,
-    drop_map: &DropMap,
 ) -> Result<TypeStorage, Located<SemanticError>> {
-    let mut desugarer = Desugarer::new(file_id, type_store, drop_map);
+    let mut desugarer = Desugarer::new(file_id, type_store);
     desugarer.desugar(ast)?;
     Ok(desugarer.type_store)
 }
 
-pub struct Desugarer<'a> {
+pub struct Desugarer {
     composites: HashMap<Symbol, UncompiledCompositeType>,
     file_id: FileId,
     type_store: TypeStorage,
-    symbol_table: SymbolTable<Type>,
-    drop_map: &'a DropMap,
 }
 
-impl<'a> Desugarer<'a> {
-    pub fn new(file_id: FileId, type_store: TypeStorage, drop_map: &'a DropMap) -> Self {
+impl Desugarer {
+    pub fn new(file_id: FileId, type_store: TypeStorage) -> Self {
         Desugarer {
             composites: HashMap::new(),
             file_id,
             type_store,
-            symbol_table: SymbolTable::new(),
-            drop_map,
-        }
-    }
-
-    fn create_drop_call_in_ast(
-        &mut self,
-        composite: &Rc<RefCell<CompositeType>>,
-        callee: &Expr,
-    ) -> Vec<Expr> {
-        if composite
-            .borrow()
-            .conformances
-            .iter()
-            .map(|c| c.borrow().name)
-            .find(|c| c.as_str() == Symbol::intern("Drop").as_str())
-            .is_some()
-        {
-            let drop_method: Option<Rc<FunctionType>> = composite
-                .borrow()
-                .methods
-                .iter()
-                .filter(|m| m.0.as_str() == Symbol::intern("drop").as_str())
-                .map(|m| m.1.clone())
-                .into_iter()
-                .find(|m| {
-                    m.params.len() == 1
-                        && *m.return_type.get_kind(&self.type_store) == TypeKind::Nil
-                });
-
-            if let Some(drop_method) = drop_method {
-                let drop_method_ty = self.type_store.add(TypeKind::Function(drop_method.clone()));
-                let access = Expr::new_dummy(
-                    ExprKind::Access(Box::new(callee.clone()), Symbol::intern("drop")),
-                    Type::new_dummy(drop_method_ty, self.file_id),
-                    self.file_id,
-                );
-                vec![Expr::new_dummy(
-                    ExprKind::Call(CallExpr { callee: Box::new(access), args: vec![], generic_args: None }),
-                    drop_method.return_type.clone(),
-                    self.file_id,
-                )]
-            } else {
-                unreachable!()
-            }
-        } else {
-            // composite does not implement drop method
-            vec![]
-        }
-    }
-
-    fn process_drop_expr(&mut self, callee: &Expr, ty_id: usize) -> Vec<Expr> {
-        let ty_kind = self.type_store.get(ty_id).clone();
-
-        match ty_kind {
-            TypeKind::Tuple(items) => {
-                let mut drops = Vec::new();
-                for (idx, item_ty_id) in items.iter().enumerate() {
-                    // construct access expression `callee.<idx>`
-                    let access_expr = Expr::new_dummy(
-                        ExprKind::Access(
-                            Box::new(callee.clone()),
-                            Symbol::intern(&idx.to_string()),
-                        ),
-                        Type::new_dummy(*item_ty_id, self.file_id),
-                        self.file_id,
-                    );
-
-                    // recursively collect drops for the element
-                    drops.extend(self.process_drop_expr(&access_expr, *item_ty_id));
-                }
-                drops
-            }
-
-            TypeKind::Array(elem_ty_id) => {
-                // Conservative approach: call drop on the whole array.
-                // If you want element-wise drops, you need length info and iteration semantics.
-                if let TypeKind::CompositeInstance(_) = self.type_store.get(elem_ty_id) {
-                    // create a single drop call on the array itself (common choice)
-                    if let TypeKind::CompositeInstance(_) = self.type_store.get(ty_id) {
-                        self.create_drop_call_in_ast(
-                            &match self.type_store.get(ty_id) {
-                                TypeKind::CompositeInstance(ci) => ci.clone(),
-                                _ => unreachable!(),
-                            },
-                            callee,
-                        )
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                }
-            }
-
-            TypeKind::CompositeInstance(_) => {
-                // Call the composite's drop method on `callee`
-                self.create_drop_call_in_ast(
-                    &match self.type_store.get(ty_id) {
-                        TypeKind::CompositeInstance(ci) => ci.clone(),
-                        _ => unreachable!(),
-                    },
-                    callee,
-                )
-            }
-
-            _ => vec![],
         }
     }
 
     pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
-        self.symbol_table.enter_scope();
         let mut new_ast = Vec::new();
         // A specialization can be emitted after its first use.
         for stmt in ast.iter() {
@@ -163,40 +47,11 @@ impl<'a> Desugarer<'a> {
             new_ast.extend(desugared_stmts);
         }
         *ast = new_ast;
-        self.symbol_table.exit_scope();
         Ok(())
     }
 
     fn desugar_stmt(&mut self, stmt: Stmt) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut stmts = Vec::new();
-        if let Some(vars_to_drop) = self.drop_map.get(&stmt.span) {
-            for (var, idx) in vars_to_drop {
-                println!("Looking up {:?} binding index {} in symbol table", var, idx);
-
-                if let Some(ty) = self.symbol_table.lookup_by_index(var, *idx) {
-                    // build an Expr representing the variable itself (by symbol)
-                    let var_expr = Expr::new_dummy(
-                        ExprKind::Variable(*var),
-                        Type::new_dummy(ty.get_id(), self.file_id),
-                        self.file_id,
-                    );
-
-                    let drop_exprs = self.process_drop_expr(&var_expr, ty.get_id());
-                    for drop_expr in drop_exprs {
-                        println!("adding drop expr: {}", drop_expr);
-                        let drop_expr = self.desugar_expr(drop_expr)?;
-                        stmts.push(Stmt::new_dummy(StmtKind::Expr(drop_expr), self.file_id));
-                    }
-                } else {
-                    // helpful debug - symbol lookup failed
-                    println!(
-                        "warning: asked to drop symbol {:?} binding index {} but it wasn't found in desugarer symbol table",
-                        var, idx
-                    );
-                }
-            }
-        }
-
         match stmt.kind {
             StmtKind::Struct(struct_stmt) => stmts.extend(self.desugar_struct(&struct_stmt)?),
             StmtKind::Type(..) => {}
@@ -280,7 +135,6 @@ impl<'a> Desugarer<'a> {
                 });
             }
             StmtKind::VarDecl(o, m, t, e) => {
-                self.symbol_table.add_symbol(o, t.clone());
                 stmts.push(Stmt {
                     kind: StmtKind::VarDecl(o, m, t, e.map(|e| self.desugar_expr(e)).transpose()?),
                     span: stmt.span,

@@ -1,0 +1,126 @@
+# Real Lang design
+
+Real should feel familiar to someone who writes Python or TypeScript. They should be able to read a small program, predict which values change, and compile it to native code without learning how the runtime manages memory.
+
+This document records the direction of the language. The [syntax guide](../SYNTAX.md) covers what runs today. The examples below illustrate proposals. As decisions are made, move them into the agreed section and record the reason.
+
+## Agreed direction
+
+- **Concise, readable code.** Infer obvious local types. Make mutation, public contracts and operations with surprising costs easy to spot. Judge syntax by how it reads in a complete program.
+- **Static types and native compilation.** Catch invalid operations before execution. Diagnostics should describe the source expression and the expected type in the programmer's vocabulary.
+- **A Swift-inspired standard library.** Write ordinary types such as `Int`, `Bool`, `String` and `Array<T>` in Real. Keep the compiler's `Builtin` interface small. Add an intrinsic when an operation needs compiler or target knowledge.
+- **No tracing garbage collector.** Ordinary programs should manage memory automatically without a runtime that scans the object graph for unreachable allocations. Use deterministic cleanup, compile-time ownership checks and reference counting for shared buffers where needed.
+
+## Proposed language surface
+
+```real-lang
+struct User {
+    let name: String
+    let age: Int
+}
+
+let users = [User("Ada", 36), User("Lin", 28)]
+for user in users {
+    print(user.name)
+}
+```
+
+The reader can see the data shape and infer the element type from the constructors. There is no explicit entry point, allocation or cleanup. Constructor shorthand, optional semicolons, iteration and printing here are design sketches.
+
+### Values and mutation
+
+Prefer immutable bindings by default. Use one visible way to declare a mutable binding. The examples use `var`. The current parser accepts `let mut`. Decide the spelling separately from the rules for mutation.
+
+Give structs, strings and arrays value semantics. Assigning a copyable value gives the destination an independent logical value. Passing an argument for reading should leave the caller's value usable. A function that mutates the caller's binding should make that visible at the call site.
+
+### Protocols and generics
+
+Keep protocols as named contracts with explicit conformance. A matching method name can be accidental. A type that declares conformance promises the intended behavior, and the compiler checks its signatures.
+
+```real-lang
+protocol Describable {
+    fn describe() -> String
+}
+
+struct User: Describable {
+    let name: String
+    fn describe() -> String { ret name }
+}
+
+fn display<T: Describable>(item: T) {
+    print(item.describe())
+}
+```
+
+Start with compile-time constraints and specialize generic code for concrete types. A function accepting a mixture of unrelated conforming types at runtime needs a separate representation and dispatch decision. Leave that for a concrete use case.
+
+For collections, compare `Collection<T>` with the existing `Collection` protocol's associated `Element` type. The deciding question is whether a given collection should have exactly one element type. Try writing an indexing operation and a generic algorithm both ways before committing to the syntax.
+
+### The boundary around unsafe operations
+
+Keep raw pointer types, address-taking and dereferencing out of everyday syntax. Put allocation, typed loads and stores, and foreign memory access behind a restricted `Builtin` interface. A low-level library can expose explicit unsafe operations for systems code and C interop. Ordinary collection access should check bounds and preserve ownership.
+
+The compiler must enforce this boundary. Merely putting functions in a namespace gives them a name, not an access restriction. The current compiler registers `Builtin.RawPointer` but does not yet enforce a privileged library boundary.
+
+## Agreed ownership direction
+
+Use Swift-style value semantics for everyday code. Borrow Rust's distinction between reading, exclusive mutation and transferring ownership. Start by using those distinctions inside the compiler, with no lifetime annotations in ordinary programs.
+
+| Operation | Observable rule | Possible implementation |
+| --- | --- | --- |
+| Read an argument | Caller can keep using it | Borrow for the call when the value cannot escape |
+| Assign a copyable value | Subsequent changes are independent | Copy small values directly or share a buffer |
+| Mutate an array | Only the selected array changes | Require exclusive access and detach shared storage before writing |
+| Transfer a unique resource | The previous owner cannot use it again | Move ownership and suppress cleanup at the old location |
+| Leave a scope or return early | Release each remaining owned resource exactly once | Insert cleanup on each exit and transfer returned values to the caller |
+
+The design calls for rejecting overlapping mutation and escaping borrows. General exclusivity checks remain future work. If a function needs to keep a value after returning, it must acquire ownership through a copy, retain or transfer. The exact rules for noncopyable resources such as file handles are still open.
+
+### The array test
+
+```real-lang
+let a = [1, 2]
+var b = a
+b.push(3)
+```
+
+After the push, `a` must contain `[1, 2]` and `b` must contain `[1, 2, 3]`. This is the behavior to test regardless of how storage is managed.
+
+Start with independent buffers to establish correctness. Later, copy-on-write can let both arrays share a reference-counted buffer until the first mutation. If the buffer is uniquely owned and has spare capacity, a push can update it in place. A shared buffer must detach even when it has spare capacity.
+
+Reference counting has costs. Retains and releases add work, the first write after sharing may copy every element, and strong reference cycles can leak. Restrict sharing initially to library-managed buffers. Revisit cycle handling before introducing arbitrary shared mutable objects or escaping captures.
+
+The current [Array draft](../std/array.rl) returns a new array from `push` and uses raw byte copies. The example above proposes a mutating API. A byte copy of an owning element can leave two values responsible for freeing the same allocation. Copying an array of strings must preserve each string's ownership. Moving a buffer must leave exactly one owner responsible for its contents.
+
+## First milestone — a resource that survives a return
+
+The [ownership tests](../cli/tests/ownership.rs) use a single-field resource whose destructor reports its ID to a [C fixture](../cli/tests/fixtures/ownership.c). This isolates ownership from allocation, generic specialization and multi-field layout.
+
+| Case | Expected behavior |
+| --- | --- |
+| Last statement reads a local | The read completes before cleanup |
+| Last statement creates a local | The initialized value is destroyed once at scope exit |
+| A function returns an owned local | The caller can use it and eventually destroys it once |
+| An early return exits nested scopes | Clean up all exited scopes, excluding the transferred result |
+| A local is shadowed | Each binding gets its own cleanup, even when the names match |
+| A transferred local is read again | Reject the program and identify where ownership moved |
+
+### Current implementation
+
+The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explicit conformance to `Drop` marks a unique resource for now. A method named `drop` alone does not opt in. Parameters borrow resources, while initializing another binding or returning a resource transfers ownership.
+
+Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
+
+The pass rejects moves on only some paths reaching a join, resource captures and storing resources in aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction, aggregate ownership and shared buffers remain open.
+
+Run `cargo test -p cli --test ownership` from the repository root. On Linux this includes native execution tests for the cases above.
+
+## Decisions to make before expanding the standard library
+
+1. Decide how to express copyability independently of destruction. A future reference-counted array needs cleanup even when its logical value can be copied.
+2. Choose how to request mutation of a caller's value and how to reject overlapping access. Decide whether mutation uses `var` or `let mut`.
+3. Define [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3). Check that a returned struct remains valid after the callee exits.
+4. Implement [array ownership](https://github.com/ryanm455/real-lang/issues/5) and test copying, growth, bounds checks and destruction with both scalar and owning elements. Measure allocations before adding copy-on-write.
+5. Decide which [generic constraints](https://github.com/ryanm455/real-lang/issues/4) the library actually needs. Keep decisions about classes, dynamic dispatch, public lifetime syntax and general reference counting open until there is a motivating example.
+
+For every proposed feature, write a small program that benefits from it, a misuse the compiler should reject, and an explanation of what happens at runtime. If a library can provide the same behavior with clear diagnostics, prefer the library.

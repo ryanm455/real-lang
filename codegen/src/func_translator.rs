@@ -6,7 +6,6 @@ use cranelift_module::Module;
 use cranelift_object::ObjectModule;
 use symbols::interner::Symbol;
 use syntax::ast;
-use syntax::ty;
 
 use crate::*;
 use errors::{CodegenError, FileId, Located, SimpleSpan};
@@ -69,7 +68,7 @@ impl<'a> FunctionTranslator<'a> {
             self.translate_decl(decl)?;
         }
 
-        if !matches!(func.body.last().map(|s| &s.kind), Some(ast::StmtKind::Return(_))) {
+        if !self.terminated() {
             if !self.builder.func.signature.returns.is_empty() {
                 return Err(Located::new(CodegenError::UnsupportedOperation {
                     message: format!("Missing return in {}", func.prototype.name),
@@ -364,53 +363,60 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
+    fn terminated(&self) -> bool {
+        let func = &self.builder.func;
+        self.builder.current_block()
+            .and_then(|block| func.layout.last_inst(block))
+            .is_some_and(|inst| func.dfg.insts[inst].opcode().is_terminator())
+    }
+
     fn translate_if_else(
         &mut self,
         cond: &ast::Expr,
-        then: &Vec<ast::Stmt>,
+        then: &[ast::Stmt],
         else_: &Option<ast::Stmt>,
     ) -> Result<(), Located<CodegenError>> {
         let then_bb = self.builder.create_block();
         let else_bb = self.builder.create_block();
-        let merge_bb = self.builder.create_block();
-        // self.builder.append_block_param(merge_bb, self.ptr_type); idk why this was ever here
-
         let cond = self.translate_expr(cond)?;
         self.builder.ins().brif(cond, then_bb, &[], else_bb, &[]);
-
         self.builder.seal_block(else_bb);
         self.builder.seal_block(then_bb);
 
         self.builder.switch_to_block(then_bb);
-
+        self.value_env.enter_scope();
         for decl in then {
             self.translate_decl(decl)?;
         }
-
-        self.builder.ins().jump(merge_bb, &[]);
+        self.value_env.exit_scope();
+        // If the then arm returns, the else arm can fall through directly.
+        let merge = if self.terminated() {
+            None
+        } else {
+            let block = self.builder.create_block();
+            self.builder.ins().jump(block, &[]);
+            Some(block)
+        };
 
         self.builder.switch_to_block(else_bb);
-
-        if let Some(ast::Stmt {
-            kind: ast::StmtKind::If { cond, body, r#else },
-            span,
-        }) = else_
-        {
-            self.translate_if_else(cond, body, &r#else.as_ref().map(|b| *b.clone()))?;
-        } else if let Some(ast::Stmt {
-            kind: ast::StmtKind::Else(body),
-            span,
-        }) = else_
-        {
-            for decl in body {
-                self.translate_decl(decl)?;
+        self.value_env.enter_scope();
+        if let Some(other) = else_ {
+            if let ast::StmtKind::Else(body) = &other.kind {
+                for decl in body {
+                    self.translate_decl(decl)?;
+                }
+            } else {
+                self.translate_decl(other)?;
             }
         }
-        self.builder.ins().jump(merge_bb, &[]);
-
-        self.builder.seal_block(merge_bb);
-        self.builder.switch_to_block(merge_bb);
-
+        self.value_env.exit_scope();
+        if let Some(block) = merge {
+            if !self.terminated() {
+                self.builder.ins().jump(block, &[]);
+            }
+            self.builder.seal_block(block);
+            self.builder.switch_to_block(block);
+        }
         Ok(())
     }
 
@@ -427,7 +433,7 @@ impl<'a> FunctionTranslator<'a> {
         self.builder.switch_to_block(header_bb);
 
         let cond = self.translate_expr(cond)?;
-        self.builder.ins().brif(cond, end_bb, &[], body_bb, &[]);
+        self.builder.ins().brif(cond, body_bb, &[], end_bb, &[]);
 
         self.loop_env.push(end_bb);
         self.builder.seal_block(body_bb);
@@ -437,7 +443,9 @@ impl<'a> FunctionTranslator<'a> {
             self.translate_decl(decl)?;
         }
 
-        self.builder.ins().jump(header_bb, &[]);
+        if !self.terminated() {
+            self.builder.ins().jump(header_bb, &[]);
+        }
         self.loop_env.pop();
 
         self.builder.seal_block(header_bb);
@@ -477,9 +485,10 @@ impl<'a> FunctionTranslator<'a> {
             self.translate_decl(decl)?;
         }
 
-        self.translate_expr(inc)?;
-
-        self.builder.ins().jump(header_bb, &[]);
+        if !self.terminated() {
+            self.translate_expr(inc)?;
+            self.builder.ins().jump(header_bb, &[]);
+        }
         self.loop_env.pop();
 
         self.builder.seal_block(header_bb);

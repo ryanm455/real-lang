@@ -5,7 +5,7 @@ Start with [the box example](../examples/box.rl). Run these commands from the re
 | Command | Last stage reached |
 | --- | --- |
 | `cargo run -p cli -- --parse-only examples/box.rl` | Parse the library and input into a combined syntax tree |
-| `cargo run -p cli -- --analyze-only examples/box.rl` | Analyze types and lifetimes, then print the desugared tree |
+| `cargo run -p cli -- --analyze-only examples/box.rl` | Analyze types, desugar, insert cleanup and print the resulting tree |
 | `cargo run -p cli -- --emit-ir examples/box.rl -o /tmp/real-box` | Generate Cranelift IR, write it to `/tmp/real-box.ll`, and link the executable |
 | `/tmp/real-box` | Run the program |
 
@@ -15,8 +15,8 @@ The historical `.ll` extension can be misleading. The file contains Cranelift's 
 
 1. [The CLI](../cli/src/main.rs) reads the `.rl` files under `std/` and then the input. Each parse passes the same type store on to the next file. Standard library declarations enter the combined tree before user code.
 2. [Semantic analysis](../semantic/src/analyzer.rs) registers names, populates members, checks expressions and specializes generic structs on demand. An unused template can parse successfully even when its body would fail after specialization.
-3. [Liveness](../semantic/src/liveness.rs) identifies potential drop sites. [Desugaring](../semantic/src/desugar.rs) rewrites constructors into records and operators into calls. The drop analysis is experimental. Ownership of shared or copied buffers remains an [open question](https://github.com/ryanm455/real-lang/issues/5).
-4. [Main hoisting](../semantic/src/hoisting_main.rs) moves top-level execution into a generated entry point. [Lambda lifting](../semantic/src/lambda_lift.rs) moves functions to module scope and rewrites calls. [Global shadowing](https://github.com/ryanm455/real-lang/issues/6) still causes a diagnostic at native compilation.
+3. [Desugaring](../semantic/src/desugar.rs) rewrites constructors into records and operators into calls. The [ownership pass](../semantic/src/ownership.rs) then tracks each binding through lexical scopes, checks moves and inserts destructor calls. It gives shadowed bindings distinct symbols before hoisting.
+4. [Main hoisting](../semantic/src/hoisting_main.rs) moves top-level execution into a generated entry point. [Lambda lifting](../semantic/src/lambda_lift.rs) moves functions to module scope and rewrites calls.
 5. [Code generation](../codegen/src/compiler.rs) receives the transformed syntax tree and its type store, declares symbols and compiles functions into an object file. On Linux the CLI invokes GCC to link it.
 
 ## Why the experimental IR is separate

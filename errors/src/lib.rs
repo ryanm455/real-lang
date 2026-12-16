@@ -106,6 +106,8 @@ impl IntoDiagnosticReport for Located<SyntaxError> {
 
 #[derive(Debug, Error, Clone)]
 pub enum SemanticError {
+    #[error("Use of moved value: {name}")]
+    UseAfterMove { name: String, moved_at: SimpleSpan },
     #[error("Undeclared variable: {name}")]
     UndeclaredVariable { name: String },
     #[error("Type mismatch: expected {expected}, found {found}")]
@@ -230,6 +232,13 @@ pub enum SemanticError {
 
 impl IntoDiagnosticReport for Located<SemanticError> {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
+        if let SemanticError::UseAfterMove { moved_at, .. } = &self.value {
+            return Report::build(ReportKind::Error, self.span)
+                .with_message(self.value.to_string())
+                .with_label(Label::new(*moved_at).with_message("Ownership moved here"))
+                .with_label(Label::new(self.span).with_message("Used after move"))
+                .finish();
+        }
         let message = self.value.to_string();
         Report::build(ReportKind::Error, self.span)
             .with_message(message)

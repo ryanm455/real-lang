@@ -1,0 +1,461 @@
+//! Insert deterministic cleanup after desugaring, while lexical scopes and
+//! returns are still explicit. Each local has a distinct symbol after lowering.
+use errors::{Located, SemanticError, SimpleSpan};
+use symbols::interner::Symbol;
+use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, Stmt, StmtKind};
+use syntax::ty::{Type, TypeKind};
+use syntax::type_provider::TypeStorage;
+
+type Result<T> = std::result::Result<T, Located<SemanticError>>;
+
+#[derive(Clone)]
+struct Binding {
+    source: Symbol,
+    local: Symbol,
+    ty: Type,
+    borrowed: bool,
+    mutable: bool,
+    moved: Option<SimpleSpan>,
+}
+
+struct Ownership<'a> {
+    store: &'a mut TypeStorage,
+    bindings: Vec<Binding>,
+    return_type: Option<Type>,
+    captures: usize,
+}
+
+pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
+    Ownership {
+        store,
+        bindings: vec![],
+        return_type: None,
+        captures: 0,
+    }
+    .block(ast)?;
+    Ok(())
+}
+
+fn invalid(span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
+    Located::new(
+        SemanticError::InvalidOperation {
+            message: message.into(),
+        },
+        span,
+    )
+}
+
+fn variable(name: Symbol, ty: Type, span: SimpleSpan) -> Expr {
+    Expr {
+        kind: ExprKind::Variable(name),
+        ty,
+        span,
+    }
+}
+
+// Save a result before cleanup can invalidate its operands.
+fn save(expr: &mut Expr, out: &mut Vec<Stmt>) {
+    let name = Symbol::intern("result").fresh();
+    let span = expr.span;
+    let ty = expr.ty;
+    let value = std::mem::replace(expr, variable(name, ty, span));
+    out.push(Stmt::new(
+        StmtKind::VarDecl(name, false, ty, Some(value)),
+        span,
+    ));
+}
+
+impl Ownership<'_> {
+    // Until the language has a separate copyability contract, explicit Drop
+    // conformance marks a unique owner. A method named drop alone does not.
+    fn owner_type(&self, ty: Type) -> Option<Symbol> {
+        match ty.get_kind(self.store) {
+            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
+                let def = def.borrow();
+                def.conformances
+                    .iter()
+                    .any(|p| p.borrow().name.as_str() == "Drop")
+                    .then_some(def.name)
+            }
+            _ => None,
+        }
+    }
+
+    fn owned(&self, ty: Type) -> bool {
+        self.owner_type(ty).is_some()
+    }
+
+    fn check_return(&self, result: Option<&Expr>, span: SimpleSpan) -> Result<()> {
+        let Some(expected) = self.return_type else {
+            return Ok(());
+        };
+        if self.owner_type(expected) != result.and_then(|e| self.owner_type(e.ty)) {
+            return Err(Located::new(
+                SemanticError::InvalidReturnType {
+                    expected: expected.get_kind(self.store).to_string(),
+                    found: result
+                        .map_or_else(|| "Nil".into(), |e| e.ty.get_kind(self.store).to_string()),
+                },
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, name: Symbol) -> Option<usize> {
+        self.bindings.iter().rposition(|b| b.source == name)
+    }
+
+    fn release(&mut self, index: usize, out: &mut Vec<Stmt>) -> Result<()> {
+        let b = &self.bindings[index];
+        if b.borrowed || b.moved.is_some() || !self.owned(b.ty) {
+            return Ok(());
+        }
+        self.drop_value(variable(b.local, b.ty, b.ty.span), out)
+    }
+
+    fn drop_value(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        let span = value.span;
+        let def = match value.ty.get_kind(self.store) {
+            TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d.borrow(),
+            _ => unreachable!(),
+        };
+        let name = Symbol::intern(&format!("{}_drop", def.name));
+        let method = def
+            .methods
+            .iter()
+            .find(|(n, f)| n.as_str() == "drop" && f.params.len() == 1)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| invalid(span, "Missing destructor"))?;
+        drop(def);
+        let result = method.return_type;
+        let callee_ty = Type::new(self.store.add(TypeKind::Function(method)), span);
+        let call = CallExpr {
+            callee: Box::new(variable(name, callee_ty, span)),
+            generic_args: None,
+            args: vec![value],
+        };
+        out.push(Stmt::new(
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call(call),
+                ty: result,
+                span,
+            }),
+            span,
+        ));
+        Ok(())
+    }
+
+    fn cleanup(&mut self, base: usize, out: &mut Vec<Stmt>) -> Result<()> {
+        for i in (base..self.bindings.len()).rev() {
+            self.release(i, out)?;
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
+        let owner = self.owned(expr.ty);
+        let span = expr.span;
+        if owner && !consume && matches!(expr.kind, ExprKind::Call(_) | ExprKind::Record(_)) {
+            return Err(invalid(
+                span,
+                "Bind this temporary resource to a local before borrowing it",
+            ));
+        }
+        match &mut expr.kind {
+            ExprKind::Variable(name) => {
+                let Some(i) = self.lookup(*name) else {
+                    if owner && consume {
+                        return Err(invalid(span, "Cannot move a non-local resource"));
+                    }
+                    return Ok(());
+                };
+                if owner && i < self.captures {
+                    return Err(invalid(
+                        span,
+                        "Pass the resource as a borrowed parameter instead of capturing it",
+                    ));
+                }
+                let b = &mut self.bindings[i];
+                if let Some(moved_at) = b.moved {
+                    return Err(Located::new(
+                        SemanticError::UseAfterMove {
+                            name: name.to_string(),
+                            moved_at,
+                        },
+                        span,
+                    ));
+                }
+                if owner && consume {
+                    if b.borrowed {
+                        return Err(invalid(
+                            span,
+                            format!("Cannot move borrowed parameter {name}"),
+                        ));
+                    }
+                    b.moved = Some(span);
+                }
+                *name = b.local;
+            }
+            ExprKind::Call(call) => {
+                if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store) {
+                    if f.name.as_str() == "drop" && f.parent.is_some() {
+                        return Err(invalid(span, "Destructors are called automatically"));
+                    }
+                }
+                for arg in &mut call.args {
+                    self.expr(arg, false)?;
+                }
+            }
+            ExprKind::Access(base, _) => {
+                if owner && consume {
+                    return Err(invalid(span, "Cannot move a resource out of a field"));
+                }
+                self.expr(base, false)?;
+            }
+            ExprKind::Record(fields) => {
+                for (_, field) in fields {
+                    if self.owned(field.ty) {
+                        return Err(invalid(
+                            field.span,
+                            "Stored resource fields require aggregate cleanup",
+                        ));
+                    }
+                    self.expr(field, false)?;
+                }
+            }
+            ExprKind::BinOp(op) => {
+                if matches!(op.op, BinOp::Assign) && self.owned(op.lhs.ty) {
+                    return Err(invalid(
+                        span,
+                        "Resource assignment must be a separate statement",
+                    ));
+                }
+                self.expr(&mut op.lhs, false)?;
+                self.expr(&mut op.rhs, false)?;
+            }
+            ExprKind::Index(a, b) => {
+                self.expr(a, false)?;
+                self.expr(b, false)?;
+            }
+            ExprKind::UnaryOp(op) => self.expr(&mut op.rhs, false)?,
+            ExprKind::Tuple(items) | ExprKind::Array(items) => {
+                for item in items {
+                    if self.owned(item.ty) {
+                        return Err(invalid(
+                            item.span,
+                            "Resource elements require aggregate cleanup",
+                        ));
+                    }
+                    self.expr(item, false)?;
+                }
+            }
+            ExprKind::Literal(_) => {}
+            _ => return Err(invalid(span, "Unexpected expression after desugaring")),
+        }
+        Ok(())
+    }
+
+    // Only paths that reach the join participate. Without runtime drop flags,
+    // an owner must be live on every incoming edge or moved on every edge.
+    fn merge(&self, other: &[Binding], span: SimpleSpan) -> Result<()> {
+        for (a, b) in self.bindings.iter().zip(other) {
+            if a.moved.is_some() != b.moved.is_some() {
+                return Err(invalid(
+                    span,
+                    format!("Resource {} moved on only some paths", a.source),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn branch(&mut self, stmt: &mut Stmt) -> Result<bool> {
+        let StmtKind::If { cond, body, r#else } = &mut stmt.kind else {
+            if let StmtKind::Else(body) = &mut stmt.kind {
+                return self.block(body);
+            }
+            return Err(invalid(stmt.span, "Invalid else branch"));
+        };
+        self.expr(cond, false)?;
+        let before = self.bindings.clone();
+        let then_returns = self.block(body)?;
+        let then_state = std::mem::replace(&mut self.bindings, before);
+        let else_returns = match r#else {
+            Some(other) => self.branch(other)?,
+            None => false,
+        };
+        if else_returns {
+            self.bindings = then_state;
+        } else if !then_returns {
+            self.merge(&then_state, stmt.span)?;
+        }
+        Ok(then_returns && else_returns)
+    }
+
+    fn loop_body(&mut self, cond: &mut Expr, body: &mut Vec<Stmt>, span: SimpleSpan) -> Result<()> {
+        self.expr(cond, false)?;
+        let before = self.bindings.clone();
+        if !self.block(body)? {
+            self.merge(&before, span)?;
+        }
+        self.bindings = before;
+        Ok(())
+    }
+
+    fn assignment(&mut self, lhs: &mut Expr, rhs: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        let ExprKind::Variable(name) = lhs.kind else {
+            return Err(invalid(lhs.span, "Only local resources can be reassigned"));
+        };
+        let i = self
+            .lookup(name)
+            .ok_or_else(|| invalid(lhs.span, "Cannot replace a non-local resource"))?;
+        if !self.bindings[i].mutable || self.bindings[i].borrowed {
+            return Err(Located::new(
+                SemanticError::ImmutableAssignment {
+                    name: name.to_string(),
+                },
+                lhs.span,
+            ));
+        }
+        self.expr(rhs, true)?;
+        save(rhs, out);
+        self.release(i, out)?;
+        self.bindings[i].moved = None;
+        lhs.kind = ExprKind::Variable(self.bindings[i].local);
+        Ok(())
+    }
+
+    // Returns true when no path falls through to the next statement.
+    fn block(&mut self, body: &mut Vec<Stmt>) -> Result<bool> {
+        let base = self.bindings.len();
+        let mut returns = false;
+        for mut stmt in std::mem::take(body) {
+            if returns {
+                break;
+            }
+            match &mut stmt.kind {
+                StmtKind::Fn(f) => {
+                    let mut f = f.borrow_mut();
+                    let mut bindings = self.bindings.clone();
+                    for binding in &mut bindings {
+                        binding.borrowed = true;
+                    }
+                    bindings.extend(f.prototype.args.iter().map(|&(name, ty)| Binding {
+                        source: name,
+                        local: name,
+                        ty,
+                        borrowed: true,
+                        mutable: false,
+                        moved: None,
+                    }));
+                    let return_type = f.prototype.ty;
+                    let returns = Ownership {
+                        store: self.store,
+                        bindings,
+                        captures: self.bindings.len(),
+                        return_type: Some(return_type),
+                    }
+                    .block(&mut f.body)?;
+                    if self.owned(return_type) && !returns {
+                        return Err(invalid(stmt.span, "Missing return of owned resource"));
+                    }
+                }
+                StmtKind::VarDecl(name, mutable, ty, init) => {
+                    if let Some(value) = init {
+                        self.expr(value, true)?;
+                    } else if self.owned(*ty) {
+                        return Err(invalid(stmt.span, "An owned resource needs an initializer"));
+                    }
+                    let source = *name;
+                    if self.lookup(source).is_some() {
+                        *name = source.fresh();
+                    }
+                    self.bindings.push(Binding {
+                        source,
+                        local: *name,
+                        ty: *ty,
+                        borrowed: false,
+                        mutable: *mutable,
+                        moved: None,
+                    });
+                }
+                StmtKind::Return(result) => {
+                    self.check_return(result.as_ref(), stmt.span)?;
+                    if let Some(e) = result {
+                        self.expr(e, true)?;
+                        if self
+                            .bindings
+                            .iter()
+                            .any(|b| !b.borrowed && b.moved.is_none() && self.owned(b.ty))
+                        {
+                            save(e, body);
+                        }
+                    }
+                    self.cleanup(0, body)?;
+                    returns = true;
+                }
+                StmtKind::Expr(e) => {
+                    if let ExprKind::BinOp(op) = &mut e.kind
+                        && matches!(op.op, BinOp::Assign)
+                        && self.owned(op.lhs.ty)
+                    {
+                        self.assignment(&mut op.lhs, &mut op.rhs, body)?;
+                    } else {
+                        let discarded = self.owned(e.ty)
+                            && matches!(e.kind, ExprKind::Call(_) | ExprKind::Record(_));
+                        self.expr(e, discarded)?;
+                        if discarded {
+                            let StmtKind::Expr(value) = stmt.kind else {
+                                unreachable!()
+                            };
+                            self.drop_value(value, body)?;
+                            continue;
+                        }
+                    }
+                }
+                StmtKind::If { .. } => returns = self.branch(&mut stmt)?,
+                StmtKind::While(cond, inner) => self.loop_body(cond, inner, stmt.span)?,
+                StmtKind::For {
+                    init,
+                    cond,
+                    inc,
+                    body: inner,
+                } => {
+                    let StmtKind::VarDecl(name, mutable, ty, value) = &mut init.kind else {
+                        return Err(invalid(init.span, "Expected loop binding"));
+                    };
+                    if self.owned(*ty) {
+                        return Err(invalid(
+                            init.span,
+                            "Declare an owned resource before the loop",
+                        ));
+                    }
+                    if let Some(e) = value {
+                        self.expr(e, false)?;
+                    }
+                    let source = *name;
+                    *name = source.fresh();
+                    self.bindings.push(Binding {
+                        source,
+                        local: *name,
+                        ty: *ty,
+                        borrowed: false,
+                        mutable: *mutable,
+                        moved: None,
+                    });
+                    self.expr(inc, false)?;
+                    self.loop_body(cond, inner, stmt.span)?;
+                    self.bindings.pop();
+                }
+                _ => {}
+            }
+            body.push(stmt);
+        }
+        if !returns {
+            self.cleanup(base, body)?;
+        }
+        self.bindings.truncate(base);
+        Ok(returns)
+    }
+}

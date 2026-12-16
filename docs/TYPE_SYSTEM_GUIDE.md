@@ -29,8 +29,10 @@ This matters when cloning a generic body. Reusing a mutable ID can let one speci
 
 ## Design questions
 
+See the [language design](LANGUAGE_DESIGN.md#agreed-ownership-direction) for the agreed direction for copying, mutation and cleanup.
+
 - [Type identity and inference](https://github.com/ryanm455/real-lang/issues/1) — Which parts of a type are immutable after resolution? When should an unannotated literal default if a later use supplies an expected type?
 - [Aggregate layout](https://github.com/ryanm455/real-lang/issues/3) — How should a struct containing an integer and a boolean be aligned, passed and returned? A returned value must remain valid after the callee exits.
 - [Ownership](https://github.com/ryanm455/real-lang/issues/5) — If two bindings refer to the same array buffer, which operation copies, transfers or shares storage? That decision determines when a drop is safe.
 
-Earlier proposals discussed classes, reference counting and runtime metadata. These remain possible designs. The current compiler provides no general runtime contract for them.
+Reference counting is planned for shared buffers where needed. Classes and general runtime metadata remain open questions. The current compiler provides no general runtime contract for them.

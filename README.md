@@ -4,7 +4,7 @@
 
 This project has been in development for many years (on and off) with the language it compiles to changing from LLVM IR, C++ to now Cranelift.
 
-[Syntax and examples](SYNTAX.md) · [Compiler pipeline](docs/COMPILER_DESIGN_NOTES.md) · [Type system](docs/TYPE_SYSTEM_GUIDE.md) · [Generics](docs/GENERICS_IMPLEMENTATION_PLAN.md)
+[Language design](docs/LANGUAGE_DESIGN.md) · [Syntax and examples](SYNTAX.md) · [Compiler pipeline](docs/COMPILER_DESIGN_NOTES.md) · [Type system](docs/TYPE_SYSTEM_GUIDE.md) · [Generics](docs/GENERICS_IMPLEMENTATION_PLAN.md)
 
 ## Running the compiler
 
@@ -16,21 +16,22 @@ cargo run -p cli -- --analyze-only test.rl
 cargo run -p cli -- examples/box.rl -o /tmp/real-box
 /tmp/real-box
 cargo test -p cli --test generics
+cargo test -p cli --test ownership
 ```
 
 The [box example](examples/box.rl) uses `Box<Int>` for a type and `new Box::<Int> { value: 42 }` for construction. It exits silently. The Linux integration test links a C function to verify the computed integer and boolean.
 
-The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. Multi-field layout, generic functions, and the memory operations required by `Array<T>` remain unfinished. The larger `test.rl` exercises analysis and still uses unsupported global shadowing and tuples.
+The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. Multi-field layout, generic functions, and the memory operations required by `Array<T>` remain unfinished. The larger `test.rl` passes analysis. Native compilation stops at tuple layout.
 
 Run `cargo test --workspace --exclude compiler-tests` for unit and CLI tests. The older `compiler-tests` suite uses standalone inputs and target-specific Cranelift snapshots, including Apple ARM64 calling conventions. It still needs migration to the current language and standard library.
 
-## Project Vision
+The [ownership pass](semantic/src/ownership.rs) treats structs that explicitly conform to `Drop` as unique resources. The [ownership tests](cli/tests/ownership.rs) check moves and borrowing, and use a C fixture on Linux to verify the order of reads and destructor calls.
 
-A statically-typed, compiled language combining Python-like ergonomics with modern features from Swift/Rust. Current development priorities:
+## Project vision
 
-1. Achieve C-level functionality
-2. Advance to C++-equivalent features
-3. Implement Swift-inspired capabilities
+Real aims to combine the readability of Python and TypeScript with static typing, native compilation and a Swift-inspired standard library written in Real. Everyday code should manage memory automatically without a tracing garbage collector.
+
+The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownership direction and open questions. The [syntax guide](SYNTAX.md) shows what works today.
 
 ## Open compiler work
 

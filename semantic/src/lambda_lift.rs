@@ -535,6 +535,7 @@ impl LambdaLifter {
             }
         };
 
+        let args = args.into_iter().map(|arg| self.replace_expr(arg)).collect::<Result<Vec<_>, _>>()?;
         if let Some((function, free_variables)) = self.lifted_functions.get(old_name) {
             let new_name = { function.borrow().prototype.name };
 
@@ -553,10 +554,6 @@ impl LambdaLifter {
                 });
             }
 
-            let args = args
-                .into_iter()
-                .map(|a| self.replace_expr(a))
-                .collect::<Result<Vec<_>, _>>()?;
             new_args.extend(args);
 
             Ok(ExprKind::Call(CallExpr {
