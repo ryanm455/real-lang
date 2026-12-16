@@ -1,10 +1,13 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use ordered_float::OrderedFloat;
 
 use symbols::interner::Symbol;
 
-use crate::ty::Type;
+use crate::ty::{BuiltinType, StandardLibraryType, Type, TypeKind};
+use errors::{FileId, SimpleSpan};
+use crate::type_provider::TypeStorage;
 
 #[derive(Clone, Debug)]
 pub enum BinOp {
@@ -64,7 +67,7 @@ impl fmt::Display for BinOp {
             BinOp::Le => write!(f, "<="),
             BinOp::And => write!(f, "&&"),
             BinOp::Or => write!(f, "||"),
-            BinOp::Assign => write!(f, "=="),
+            BinOp::Assign => write!(f, "="),
             BinOp::AddAssign => todo!(),
             BinOp::SubAssign => todo!(),
             BinOp::MulAssign => todo!(),
@@ -73,26 +76,35 @@ impl fmt::Display for BinOp {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Literal {
     Str(String),
     Int(i64),
-    Float(f64),
+    Float(OrderedFloat<f64>),
     Bool(bool),
-    Char(char),
     Nil,
 }
 
-impl Literal {
-    pub fn literal_type(&self) -> Type {
+impl fmt::Display for Literal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Literal::Str(_) => Type::String,
-            Literal::Int(_) => Type::Int,
-            Literal::Float(_) => Type::Float,
-            Literal::Bool(_) => Type::Bool,
-            Literal::Char(_) => Type::Char,
-            Literal::Nil => Type::Nil,
+            Literal::Str(i) => write!(f, "{}", i),
+            Literal::Int(i) => write!(f, "{}", i),
+            Literal::Float(i) => write!(f, "{}", i),
+            Literal::Bool(i) => write!(f, "{}", i),
+            Literal::Nil => write!(f, "Nil"),
         }
+    }
+}
+
+impl Literal {
+    pub fn literal_type(&self, span: SimpleSpan, type_store: &mut TypeStorage) -> Type {
+        let kind = match self {
+            Literal::Nil => TypeKind::Nil,
+            _ => TypeKind::UnresolvedLiteral(self.clone().into())
+        };
+
+        Type::new(type_store.add(kind), span)
     }
 }
 
@@ -101,33 +113,55 @@ pub enum ExprKind {
     Literal(Literal),
     Variable(Symbol),
     Array(Vec<Expr>),
+    Tuple(Vec<Expr>),
     UnaryOp(UnaryOpExpr),
     BinOp(BinOpExpr),
-    Call(Box<Expr>, Vec<Expr>),
+    Call(CallExpr),
     Index(Box<Expr>, Box<Expr>),
     Access(Box<Expr>, Symbol),
-    StructInstantiation(Symbol, Vec<(Symbol, Expr)>),
+    StructInstantiation(StructInstantiationExpr),
     Ternary {
         cond: Box<Expr>,
         then: Box<Expr>,
         r#else: Box<Expr>,
     },
     Record(Vec<(Symbol, Expr)>),
+    Coercion {
+        expr: Box<Expr>,
+        ty: Type,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct CallExpr {
+    pub callee: Box<Expr>,
+    pub generic_args: Option<Vec<Type>>,
+    pub args: Vec<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructInstantiationExpr {
+    pub name: Symbol,
+    pub generic_args: Option<Vec<Type>>,
+    pub fields: Vec<(Symbol, Expr)>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Type,
+    pub span: SimpleSpan,
 }
 
 #[derive(Clone, Debug)]
 pub struct Prototype {
     pub name: Symbol,
+    pub generic_params: Option<Vec<TypedIdentifier>>,
     pub args: Vec<TypedIdentifier>,
     pub ty: Type,
     pub is_pub: bool,
     pub is_extern: bool,
+    pub is_static: bool,
 }
 
 pub type TypedIdentifier = (Symbol, Type);
@@ -138,22 +172,21 @@ pub struct Function {
     pub body: Vec<Stmt>,
 }
 
-
 #[derive(Clone, Debug)]
-pub enum Stmt {
+pub enum StmtKind {
     If {
         cond: Expr,
-        body: Vec<Self>,
-        r#else: Option<Box<Self>>,
+        body: Vec<Stmt>,
+        r#else: Option<Box<Stmt>>,
     },
-    Else(Vec<Self>),
+    Else(Vec<Stmt>),
     Return(Option<Expr>),
-    While(Expr, Vec<Self>),
+    While(Expr, Vec<Stmt>),
     For {
-        init: Box<Self>,
+        init: Box<Stmt>,
         cond: Expr,
         inc: Expr,
-        body: Vec<Self>,
+        body: Vec<Stmt>,
     },
     Break,
     Continue,
@@ -161,18 +194,179 @@ pub enum Stmt {
     Expr(Expr),
     Fn(Rc<RefCell<Function>>),
     Prototype(Rc<RefCell<Prototype>>),
-    Struct(Rc<RefCell<CompositeType>>),
-    Type(TypedIdentifier),
+    Struct(UncompiledCompositeType),
+    Protocol(UncompiledProtocol),
+    Type(bool, TypedIdentifier),
 
-    ExternBlock(Vec<Self>),
+    ExternBlock(Vec<Stmt>),
 
     GlobalDecl(GlobalDecl), // internal
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: SimpleSpan,
+}
+
+impl Stmt {
+    pub fn new(kind: StmtKind, span: SimpleSpan) -> Self {
+        Self { kind, span }
+    }
+
+    pub fn new_dummy(kind: StmtKind, file_id: FileId) -> Self {
+        Self { kind, span: SimpleSpan::dummy(file_id) }
+    }
 }
 
 pub type GlobalDecl = (Symbol, Type);
 
 #[derive(Clone, Debug)]
-pub struct CompositeType {
+pub struct UncompiledCompositeType {
     pub name: Symbol,
+    pub generic_params: Option<Vec<TypedIdentifier>>,
     pub body: Vec<Stmt>,
+    pub conformances: Vec<Symbol>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UncompiledProtocol {
+    pub name: Symbol,
+    pub methods: Vec<Rc<RefCell<Prototype>>>,
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind)
+    }
+}
+
+impl fmt::Display for ExprKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExprKind::Literal(literal) => write!(f, "{}", literal),
+            ExprKind::Variable(symbol) => write!(f, "{}", symbol),
+            ExprKind::Array(exprs) => write!(f, "[{}]", exprs.iter().map(|e| format!("{}", e)).collect::<Vec<_>>().join(", ")),
+            ExprKind::Tuple(exprs) => write!(f, "({})", exprs.iter().map(|e| format!("{}", e)).collect::<Vec<_>>().join(", ")),
+            ExprKind::UnaryOp(unary_op_expr) => write!(f, "{}", unary_op_expr),
+            ExprKind::BinOp(bin_op_expr) => write!(f, "{}", bin_op_expr),
+            ExprKind::Call(call_expr) => write!(f, "{}", call_expr),
+            ExprKind::Index(expr, expr1) => write!(f, "{}[{}]", expr, expr1),
+            ExprKind::Access(expr, symbol) => write!(f, "{}.{}", expr, symbol),
+            ExprKind::StructInstantiation(inst_expr) => write!(f, "{}", inst_expr),
+            ExprKind::Ternary { cond, then, r#else } => write!(f, "{} ? {} : {}", cond, then, r#else),
+            ExprKind::Record(items) => write!(f, "{{ {} }}", items.iter().map(|e| format!("{}: {}", e.0, e.1)).collect::<Vec<_>>().join(", ")),
+            ExprKind::Coercion { expr, ty } => write!(f, "({} as {})", expr, ty),
+        }
+    }
+}
+
+impl fmt::Display for CallExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let generic_args = self.generic_args.as_ref().map(|g| format!("<{}>", g.iter().map(|t| format!("{}", t)).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+        let args = self.args.iter().map(|e| format!("{}", e)).collect::<Vec<_>>().join(", ");
+        write!(f, "{}{}({})", self.callee, generic_args, args)
+    }
+}
+
+impl fmt::Display for StructInstantiationExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let generic_args = self.generic_args.as_ref().map(|g| format!("<{}>", g.iter().map(|t| format!("{}", t)).collect::<Vec<_>>().join(", "))).unwrap_or_default();
+        let fields = self.fields.iter().map(|e| format!("{}: {}", e.0, e.1)).collect::<Vec<_>>().join(", ");
+        write!(f, "new {}{} {{ {} }}", self.name, generic_args, fields)
+    }
+}
+
+impl fmt::Display for UnaryOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnaryOp::Neg => write!(f, "-"),
+            UnaryOp::Not => write!(f, "!"),
+            UnaryOp::Pos => write!(f, "+"),
+        }
+    }
+}
+
+
+impl fmt::Display for UnaryOpExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.op, self.rhs)
+    }
+}
+
+impl fmt::Display for BinOpExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {}", self.lhs, self.op, self.rhs)
+    }
+}
+
+impl fmt::Display for Stmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind)
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {{\n", self.prototype)?;
+        for stmt in &self.body {
+            write!(f, "\t{}\n", format!("{}", stmt).split("\n").collect::<Vec<_>>().join("\n\t"))?;
+        }
+        write!(f, "}}")
+    }
+}
+
+impl fmt::Display for Prototype {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let args = self.args.iter().map(|a| format!("{}: {}", a.0, a.1)).collect::<Vec<_>>().join(", ");
+        write!(f, "fn {} ({}) -> {}", self.name, args, self.ty)
+    }
+}
+
+impl fmt::Display for StmtKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StmtKind::If { cond, body, r#else } => {
+                write!(f, "if {} {{\n", cond)?;
+                for stmt in body {
+                    write!(f, "\t{}\n", format!("{}", stmt).split("\n").collect::<Vec<_>>().join("\n\t"))?;
+                }
+
+                write!(f, "}}{}", r#else.as_ref().map(|s| format!(" {}", s)).unwrap_or("".to_string()))
+
+            }
+            StmtKind::Else(..) => write!(f, "Else"),
+            StmtKind::Return(expr) => write!(f, "ret {}", expr.as_ref().map(|f| format!("{}", f)).unwrap_or("Nil".to_string())),
+            StmtKind::While(..) => write!(f, "While"),
+            StmtKind::For { .. } => write!(f, "For"),
+            StmtKind::Break => write!(f, "break"),
+            StmtKind::Continue => write!(f, "continue"),
+            StmtKind::VarDecl(name, _, ty, expr) => write!(f, "let {}: {} = {}", name, ty, expr.as_ref().map(|f| format!("{}", f)).unwrap_or("Nil".to_string())),
+            StmtKind::Expr(expr) => write!(f, "({})", expr),
+            StmtKind::Fn(func) => write!(f, "{}", func.borrow()),
+            StmtKind::Prototype(proto) => write!(f, "{}", proto.borrow()),
+            StmtKind::Struct(struct_ty) => {
+                write!(f, "struct {} {{\n", struct_ty.name)?;
+                for stmt in struct_ty.body.iter() {
+                    write!(f, "{}\n", format!("{}", stmt).split("\n").collect::<Vec<_>>().join("\n\t"))?;
+                }
+                write!(f, "\n}}")
+            }
+            StmtKind::Type(..) => write!(f, "Type"),
+            StmtKind::ExternBlock(..) => write!(f, "Extern Block"),
+            StmtKind::GlobalDecl((name, ty)) => write!(f, "let {}: {}", name, ty),
+            StmtKind::Protocol(..) => write!(f, "Protocol"),
+        }
+    }
+}
+
+
+impl Expr {
+    pub fn new(kind: ExprKind, ty: Type, span: SimpleSpan) -> Self {
+        Self { kind, ty, span }
+    }
+
+    pub fn new_dummy(kind: ExprKind, ty: Type, file_id: FileId) -> Self {
+        Self { kind, ty, span: SimpleSpan::dummy(file_id) }
+    }
 }

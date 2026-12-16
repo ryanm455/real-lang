@@ -39,7 +39,8 @@ The compiler is undergoing significant architectural changes:
 
 - **Type System**  
   [ ] Advanced data structures  
-  [ ] Class implementation  
+  [ ] Class implementation
+  [ ] Tuple types
   [ ] Enum types  
   [ ] Match expressions  
   [ ] Generics implementation  

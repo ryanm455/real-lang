@@ -1,21 +1,48 @@
 #[macro_use]
 extern crate lazy_static;
 
-use ariadne::{sources, Color, Fmt, Label, Report, ReportKind};
-use chumsky::{error::SimpleReason, prelude::Simple};
+use ariadne::{Color, Label, Report, ReportKind, Source};
 use clap::Parser;
 use codegen::compiler::Compiler;
 use console::{style, Emoji};
+use errors::{IntoDiagnosticReport, Located, SyntaxError};
 use indicatif::HumanDuration;
+use ir::compile_ir;
 use semantic::semantic_processing;
 use std::{
+    collections::HashMap,
     fs::{self, read_to_string},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Mutex,
     time::Instant,
 };
-use syntax::{parse, Span};
+use syntax::{parse, type_provider::TypeStorage};
+
+type ReportTy = Report<'static, errors::SimpleSpan>;
+
+struct SourceCache<'a> {
+    sources: &'a HashMap<String, Source<String>>,
+}
+
+impl<'a> ariadne::Cache<&'static str> for SourceCache<'a> {
+    type Storage = String;
+
+    fn fetch(&mut self, id: &&'static str) -> Result<&Source<Self::Storage>, impl std::fmt::Debug> {
+        let id_str: &'static str = *id;
+        match self.sources.get(id_str) {
+            Some(source) => Ok(source),
+            None => Err(Box::new(format!(
+                "Failed to fetch source for file: {}",
+                id_str
+            ))),
+        }
+    }
+
+    fn display(&self, id: &&'static str) -> Option<impl std::fmt::Display + 'static> {
+        Some(Box::new(*id))
+    }
+}
 
 #[derive(Parser, Debug)]
 #[clap(about, version, author, bin_name = "real-lang")]
@@ -44,6 +71,9 @@ struct Args {
     #[clap(long)]
     parse_only: bool,
 
+    #[clap(long)]
+    analyze_only: bool,
+
     // Include paths for C imports
     #[clap(short = 'I', long = "include", value_parser, number_of_values = 1)]
     include_paths: Vec<PathBuf>,
@@ -62,37 +92,145 @@ lazy_static! {
     static ref C_IMPORTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 }
 
+static STD_LIB_PATH: &str = "std";
+
 fn compile_file<'a, 'c>(
     file_name: &PathBuf,
     opt_level: &String,
     verbose: bool,
     parse_only: bool,
-) -> Result<Option<Compiler>, (PathBuf, Vec<Simple<String>>)> {
-    let source = read_to_string(file_name).map_err(|_| {
-        (
-            file_name.to_path_buf(),
-            vec![Simple::custom(
-                Span::default(),
-                "Failed to read file".to_string(),
-            )],
-        )
+    analyze_only: bool,
+) -> Result<Option<Compiler>, (Vec<ReportTy>, HashMap<String, Source<String>>)> {
+    let mut type_store = TypeStorage::new();
+    let mut combined_ast = Vec::new();
+    let mut sources_map: HashMap<String, Source<String>> = HashMap::new();
+
+    // 1. Load and Parse Standard Library Files
+    if verbose {
+        println!("\n{} Loading Standard Library", FILE_OUT);
+    }
+
+    let std_lib_dir = PathBuf::from(STD_LIB_PATH);
+    let std_lib_dir_fn: &'static str =
+        Box::leak(std_lib_dir.clone().display().to_string().into_boxed_str());
+    for entry in fs::read_dir(&std_lib_dir).map_err(|err| {
+        let mut reports = Vec::new();
+        reports.push(
+            Report::build(
+                ReportKind::Error,
+                errors::SimpleSpan::new(0, 0, errors::FileId::new(std_lib_dir_fn)),
+            )
+            .with_message(format!(
+                "Failed to read standard library directory: {}",
+                err
+            ))
+            .with_label(
+                Label::new(errors::SimpleSpan::new(
+                    0,
+                    0,
+                    errors::FileId::new(std_lib_dir_fn),
+                ))
+                .with_message("Failed to read standard library directory".to_string())
+                .with_color(Color::Red),
+            )
+            .finish(),
+        );
+        (reports, sources_map.clone())
+    })? {
+        let entry = entry.map_err(|err| {
+            let mut reports = Vec::new();
+            reports.push(
+                Report::build(
+                    ReportKind::Error,
+                    errors::SimpleSpan::new(0, 0, errors::FileId::new(std_lib_dir_fn)),
+                )
+                .with_message(format!("Failed to read directory entry: {}", err))
+                .with_label(
+                    Label::new(errors::SimpleSpan::new(
+                        0,
+                        0,
+                        errors::FileId::new(std_lib_dir_fn),
+                    ))
+                    .with_message("Failed to read directory entry".to_string())
+                    .with_color(Color::Red),
+                )
+                .finish(),
+            );
+            (reports, sources_map.clone())
+        })?;
+        let path = entry.path();
+
+        if path.is_file() && path.extension().map_or(false, |ext| ext == "rl") {
+            if verbose {
+                println!("{} Parsing {}", LEXICAL, path.display());
+            }
+            let path_fn: &'static str =
+                Box::leak(path.clone().display().to_string().into_boxed_str());
+            let source = read_to_string(&path).map_err(|err| {
+                let mut reports = Vec::new();
+                reports.push(
+                    Report::build(
+                        ReportKind::Error,
+                        errors::SimpleSpan::new(0, 0, errors::FileId::new(path_fn)),
+                    )
+                    .with_message(format!("Failed to read standard library file: {}", err))
+                    .with_label(
+                        Label::new(errors::SimpleSpan::new(0, 0, errors::FileId::new(path_fn)))
+                            .with_message("Failed to read standard library file".to_string())
+                            .with_color(Color::Red),
+                    )
+                    .finish(),
+                );
+                (reports, sources_map.clone())
+            })?;
+            sources_map.insert(path_fn.to_string(), Source::from(source.clone()));
+            let (ast, new_type_store) = parse(path_fn, &source, type_store).map_err(|err: Located<SyntaxError>| {
+                let mut reports = Vec::new();
+                reports.push(err.to_diagnostic_report());
+                (reports, sources_map.clone())
+            })?;
+            type_store = new_type_store;
+            combined_ast.extend(ast);
+        }
+    }
+
+    let err_fn: &'static str = Box::leak(file_name.clone().display().to_string().into_boxed_str());
+
+    // 2. Load and Parse Main Input File
+    let source = read_to_string(file_name).map_err(|err| {
+        let mut reports = Vec::new();
+        reports.push(
+            Report::build(
+                ReportKind::Error,
+                errors::SimpleSpan::new(0, 0, errors::FileId::new(err_fn)),
+            )
+            .with_message(format!("Failed to read file: {}", err))
+            .with_label(
+                Label::new(errors::SimpleSpan::new(0, 0, errors::FileId::new(err_fn)))
+                    .with_message("Failed to read file".to_string())
+                    .with_color(Color::Red),
+            )
+            .finish(),
+        );
+        (reports, sources_map.clone())
     })?;
+    sources_map.insert(err_fn.to_string(), Source::from(source.clone()));
 
     if verbose {
-        println!("\n{} Compiling {}\n", FILE_OUT, file_name.to_str().unwrap());
         println!(
-            "{} {}Lexing & Parsing Code",
+            "{} {}Lexing & Parsing Main Code",
             style("[1/3]").bold().dim(),
             LEXICAL
         );
     }
 
-    let mut ast = parse(&source).map_err(|err| {
-        (
-            file_name.to_path_buf(),
-            vec![Simple::custom(Span::default(), err)],
-        )
+    let (ast, new_type_store) = parse(err_fn, &source, type_store).map_err(|err: Located<SyntaxError>| {
+        let mut reports = Vec::new();
+        reports.push(err.to_diagnostic_report());
+        (reports, sources_map.clone())
     })?;
+    type_store = new_type_store;
+    combined_ast.extend(ast);
 
     if verbose {
         println!(
@@ -102,10 +240,22 @@ fn compile_file<'a, 'c>(
         );
     }
 
-    semantic_processing(&mut ast).map_err(|err| (file_name.to_path_buf(), err))?;
+    type_store = semantic_processing(&mut combined_ast, errors::FileId::new(err_fn), type_store, analyze_only).map_err(|errs| {
+        let reports = errs
+            .into_iter()
+            .map(|err| err.to_diagnostic_report())
+            .collect::<Vec<_>>();
+        (reports, sources_map.clone())
+    })?;
+
+    if analyze_only {
+        return Ok(None);
+    }
 
     if parse_only {
-        println!("AST: {:?}", ast);
+        for stmt in combined_ast {
+            println!("{}", stmt);
+        }
         return Ok(None);
     }
 
@@ -113,12 +263,21 @@ fn compile_file<'a, 'c>(
         println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
     }
 
-    let mut compiler = Compiler::new(opt_level, verbose);
-    compiler.compile(ast).map_err(|err| {
-        (
-            file_name.to_path_buf(),
-            vec![Simple::custom(Span::default(), format!("{:?}", err))],
-        )
+    compile_ir(&mut combined_ast, errors::FileId::new(err_fn), type_store).map_err(|errs| {
+        let reports = errs
+            .into_iter()
+            .map(|err| {
+                err.to_diagnostic_report()
+            })
+            .collect::<Vec<_>>();
+        (reports, sources_map.clone())
+    })?;
+
+    let mut compiler = Compiler::new(opt_level, verbose, errors::FileId::new(err_fn));
+    compiler.compile(combined_ast).map_err(|err| {
+        let mut reports = Vec::new();
+        reports.push(err.to_diagnostic_report());
+        (reports, sources_map.clone())
     })?;
 
     Ok(Some(compiler))
@@ -177,76 +336,17 @@ fn package_file(compiler: Compiler, output_path: &Path, verbose: bool) -> std::i
     Ok(output)
 }
 
-fn output_errs(file_name: &String, errs: &[Simple<String>]) {
-    let mut report = Report::build(
-        ReportKind::Error,
-        file_name,
-        errs.first().unwrap().span().start,
-    );
-    for e in errs.iter() {
-        report = match e.reason() {
-            SimpleReason::Unexpected => report
-                .with_message(format!(
-                    "{}, expected {}",
-                    e.found()
-                        .and(Some("Unexpected token"))
-                        .or(Some("Unexpected EOI"))
-                        .unwrap(),
-                    e.expected()
-                        .peekable()
-                        .peek()
-                        .and(Some("something else".to_string()))
-                        .unwrap_or(
-                            e.expected()
-                                .map(|exp| exp.clone().unwrap_or("EOI".to_string()))
-                                .collect::<Vec<String>>()
-                                .join(", ")
-                        )
-                ))
-                .with_label(
-                    Label::new((file_name.clone(), e.span()))
-                        .with_message(format!(
-                            "Unexpected token {}",
-                            e.found().unwrap_or(&"EOF".to_string()).fg(Color::Red)
-                        ))
-                        .with_color(Color::Red),
-                ),
-            SimpleReason::Unclosed { span, delimiter } => report
-                .with_message(format!(
-                    "Unclosed delimiter {}",
-                    delimiter.fg(Color::Yellow)
-                ))
-                .with_label(
-                    Label::new((file_name.clone(), span.clone()))
-                        .with_message(format!(
-                            "Unclosed delimiter {}",
-                            delimiter.fg(Color::Yellow)
-                        ))
-                        .with_color(Color::Yellow),
-                )
-                .with_label(
-                    Label::new((file_name.clone(), span.clone()))
-                        .with_message(format!(
-                            "Must be closed before {}",
-                            e.found().unwrap_or(&"EOF".to_string()).fg(Color::Red)
-                        ))
-                        .with_color(Color::Red),
-                ),
-            SimpleReason::Custom(msg) => report.with_message(msg).with_label(
-                Label::new((file_name.clone(), e.span()))
-                    .with_message(msg.fg(Color::Red).to_string())
-                    .with_color(Color::Red),
-            ),
-        };
-    }
+fn output_errs(
+    sources_map: HashMap<String, Source<String>>,
+    reports: Vec<Report<'static, errors::SimpleSpan>>,
+) {
+    let mut cache = SourceCache {
+        sources: &sources_map,
+    };
 
-    report
-        .finish()
-        .print(sources(vec![(
-            file_name.clone(),
-            fs::read_to_string(file_name).unwrap(),
-        )]))
-        .unwrap();
+    for report in reports {
+        report.eprint(&mut cache).unwrap();
+    }
 }
 
 fn main() {
@@ -268,13 +368,12 @@ fn main() {
     });
 
     if args.verbose {
-        println!("Input file: {:?}", args.input);
-        println!("Output file: {:?}", output_path);
-        println!("Optimization level: {}", args.opt_level);
-        println!("Emit IR: {}", args.emit_ir);
+        println!("Input file: {}", args.input.display());
+        println!("Output file: {}", output_path.display());
+        println!("Optimization level: {}", args.emit_ir);
     }
 
-    match compile_file(&args.input,  &args.opt_level, args.verbose, args.parse_only) {
+    match compile_file(&args.input, &args.opt_level, args.verbose, args.parse_only, args.analyze_only) {
         Ok(Some(compiler)) => {
             if args.emit_ir {
                 // Emit IR
@@ -295,7 +394,7 @@ fn main() {
                 Err(e) => eprintln!("Error during packaging: {}", e),
             }
         }
-        Err((file_name, errs)) => output_errs(&String::from(file_name.to_str().unwrap()), &errs),
+        Err((errs, sources_map)) => output_errs(sources_map, errs),
         _ => {}
     };
 

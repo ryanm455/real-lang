@@ -1,2 +1,2 @@
-pub mod table;
 pub mod interner;
+pub mod table;

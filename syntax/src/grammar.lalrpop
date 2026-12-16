@@ -1,10 +1,82 @@
-use std::str::FromStr;
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::collections::HashMap;
 use symbols::interner::Symbol;
 use crate::ast::*;
-use crate::ty::Type;
+use crate::ty::{BuiltinType, StandardLibraryType, Type, TypeId, TypeKind};
+use errors::{FileId, SimpleSpan};
+use crate::lexer::Token;
+use crate::type_provider::TypeStorage;
+use ordered_float::OrderedFloat;
 
-grammar;
+grammar(file_id: FileId, type_store: &mut TypeStorage);
+
+extern {
+    type Location = usize;
+    type Error = errors::LexerError;
+
+    enum Token {
+        // Keywords
+        "fn" => Token::Fn,
+        "extern" => Token::Extern,
+        "let" => Token::Let,
+        "mut" => Token::Mut,
+        "if" => Token::If,
+        "else" => Token::Else,
+        "while" => Token::While,
+        "for" => Token::For,
+        "ret" => Token::Ret,
+        "struct" => Token::Struct,
+        "new" => Token::New,
+        "type" => Token::Type,
+        "Nil" => Token::Nil,
+        "pub" => Token::Pub,
+        "static" => Token::Static,
+        "protocol" => Token::Protocol,
+
+        // Punctuation
+        "->" => Token::Arrow,
+        "{" => Token::LBrace,
+        "}" => Token::RBrace,
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "[" => Token::LBracket,
+        "]" => Token::RBracket,
+        "," => Token::Comma,
+        ";" => Token::Semicolon,
+        "::" => Token::DoubleColon,
+        ":" => Token::Colon,
+        "." => Token::Dot,
+
+        // Operators
+        "||" => Token::Or,
+        "&&" => Token::And,
+        "==" => Token::Eq,
+        "=" => Token::Assign,
+        "!=" => Token::Ne,
+        ">=" => Token::Ge,
+        "<=" => Token::Le,
+        ">" => Token::Gt,
+        "<" => Token::Lt,
+        "+" => Token::Add,
+        "-" => Token::Sub,
+        "*" => Token::Mul,
+        "/" => Token::Div,
+        "%" => Token::Mod,
+        "+=" => Token::AddAssign,
+        "-=" => Token::SubAssign,
+        "*=" => Token::MulAssign,
+        "/=" => Token::DivAssign,
+        "!" => Token::Not,
+
+        // Literals and Identifiers
+        "Ident" => Token::Ident(<String>),
+        "Float" => Token::Float(<f64>),
+        "Int" => Token::Int(<i64>),
+        "Bool" => Token::Bool(<bool>),
+        "String" => Token::String(<String>),
+    }
+}
 
 pub Program: Vec<Stmt> = {
     <stmts:TopLevelStmt*> => stmts,
@@ -12,6 +84,7 @@ pub Program: Vec<Stmt> = {
 
 TopLevelStmt: Stmt = {
     StructStmt,
+    ProtocolStmt,
     ExternBlock,
     TopLevelFnStmt,
     TopLevelPrototypeStmt,
@@ -37,76 +110,179 @@ Stmt: Stmt = {
 };
 
 StructStmt: Stmt = {
-    "struct" <name: Ident> "{" <body: StructBody*> "}" => {
+    <start:@L> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+
         let composite_body = body.into_iter().collect();
-        Stmt::Struct(RefCell::new(CompositeType {
-            name,
-            body: composite_body,
-        }).into())
+        Stmt {
+            kind: StmtKind::Struct(UncompiledCompositeType {
+                name,
+                generic_params,
+                body: composite_body,
+                conformances: conformances.unwrap_or_default(),
+            }),
+            span,
+        }
+    }
+};
+
+ProtocolStmt: Stmt = {
+    <start:@L> "protocol" <name: Ident> "{" <body: ProtocolBody*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+
+        let protocol_body = body.into_iter().collect();
+        Stmt {
+            kind: StmtKind::Protocol(UncompiledProtocol {
+                name,
+                methods: protocol_body,
+            }),
+            span,
+        }
+    }
+};
+
+ProtocolBody: Rc<RefCell<Prototype>> = {
+    <proto:LocalPrototypeStmt> => {
+        if let StmtKind::Prototype(p) = proto.kind {
+            p
+        } else {
+            unreachable!()
+        }
     }
 };
 
 StructBody: Stmt = {
     TypeStmt,
     VarDecl,
-    LocalFnStmt,
+    MethodStmt, // New rule for methods within structs
 };
 
 ExternBlock: Stmt = {
-    "extern" "{" <extern_fns: LocalPrototypeStmt*> "}" => Stmt::ExternBlock(extern_fns)
+    <start:@L> "extern" "{" <extern_fns: LocalPrototypeStmt*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+
+        Stmt::new(StmtKind::ExternBlock(extern_fns), span)
+    }
 };
 
 TopLevelFnStmt: Stmt = {
-    <vis: ("pub")?> <linkage: ("extern")?> "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> "{" <body: Stmt*> "}" => {
-        Stmt::Fn(RefCell::new(Function {
-            prototype: Prototype {
-                name,
-                args,
-                ty: ret_type.unwrap_or(Type::Nil),
-                is_pub: vis.is_some(),
-                is_extern: linkage.is_some(),
-            },
-            body,
-        }).into())
+    <start:@L> <vis: ("pub")?> <linkage: ("extern")?> "fn" <name: Ident> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > "{" <body: Stmt*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
+        Stmt {
+            kind: StmtKind::Fn(RefCell::new(Function {
+                prototype: Prototype {
+                    name,
+                    args,
+                    generic_params,
+                    ty: ret_type.unwrap_or(Type::new(type_store.add(TypeKind::Nil), nil_span)),
+                    is_pub: vis.is_some(),
+                    is_extern: linkage.is_some(),
+                    is_static: false,
+                },
+                body,
+            }).into()),
+            span
+        }
     }
 };
 
 LocalFnStmt: Stmt = {
-    "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> "{" <body: Stmt*> "}" => {
-        Stmt::Fn(RefCell::new(Function {
-            prototype: Prototype {
-                name,
-                args,
-                ty: ret_type.unwrap_or(Type::Nil),
-                is_pub: false,
-                is_extern: false,
-            },
-            body,
-        }).into())
+    <start:@L> "fn" <name: Ident> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > "{" <body: Stmt*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
+        Stmt {
+            kind: StmtKind::Fn(RefCell::new(Function {
+                prototype: Prototype {
+                    name,
+                    args,
+                    generic_params,
+                    ty: ret_type.unwrap_or(Type::new(type_store.add(TypeKind::Nil), nil_span)),
+                    is_pub: false,
+                    is_extern: false,
+                    is_static: false,
+                },
+                body,
+            }).into()),
+            span
+        }
+    }
+};
+
+MethodName: Symbol = {
+    <id: Ident>        => id,
+    <_plus: "+">       => Symbol::intern("+"),
+    <_minus: "-">      => Symbol::intern("-"),
+    <_star: "*">       => Symbol::intern("*"),
+    <_slash: "/">      => Symbol::intern("/"),
+    <_mod: "%">        => Symbol::intern("%"),
+    <_ne: "!=">        => Symbol::intern("!="),
+    <_gt: ">">         => Symbol::intern(">"),
+    <_lt: "<">         => Symbol::intern("<"),
+    <_ge: ">=">        => Symbol::intern(">="),
+    <_le: "<=">        => Symbol::intern("<="),
+    <_and: "&&">       => Symbol::intern("&&"),
+    <_or: "||">        => Symbol::intern("||"),
+    <_eq: "==">        => Symbol::intern("=="),
+};
+
+MethodStmt: Stmt = {
+    <start:@L> <vis: ("pub")?> <stat: ("static")?> "fn" <name: MethodName> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > "{" <body: Stmt*> <end:@R> "}" => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
+        Stmt {
+            kind: StmtKind::Fn(RefCell::new(Function {
+                prototype: Prototype {
+                    name,
+                    args,
+                    generic_params,
+                    ty: ret_type.unwrap_or(Type::new(type_store.add(TypeKind::Nil), nil_span)),
+                    is_pub: vis.is_some(),
+                    is_extern: false,
+                    is_static: stat.is_some()
+                },
+                body,
+            }).into()),
+            span
+        }
     }
 };
 
 TopLevelPrototypeStmt: Stmt = {
-    <linkage: ("extern")?> "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> ";" => {
-        Stmt::Prototype(RefCell::new(Prototype {
-            name,
-            args,
-            ty: ret_type.unwrap_or(Type::Nil),
-            is_pub: false,
-            is_extern: linkage.is_some(),
-        }).into())
+    <start:@L> <linkage: ("extern")?> "fn" <name: Ident> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > ";" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
+        Stmt {
+            kind: StmtKind::Prototype(RefCell::new(Prototype {
+                name,
+                args,
+                generic_params,
+                ty: ret_type.unwrap_or(Type::new(type_store.add(TypeKind::Nil), nil_span)),
+                is_pub: false,
+                is_extern: linkage.is_some(),
+                is_static: false,
+            }).into()),
+            span
+        }
     }
 };
 
 LocalPrototypeStmt: Stmt = {
-    "fn" <name: Ident> "(" <args: Comma<Param>> ")" <ret_type: ("->" <Type>)?> ";" => {
-        Stmt::Prototype(RefCell::new(Prototype {
-            name,
-            args,
-            ty: ret_type.unwrap_or(Type::Nil),
-            is_pub: false,
-            is_extern: false,
-        }).into())
+    <start:@L> "fn" <name: Ident> <generic_params: OptGenericParams> "(" <args: Comma<Param>> <r_paren:@L> ")" <ret_type: ("->" <Type>)? > ";" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
+        Stmt {
+            kind: StmtKind::Prototype(RefCell::new(Prototype {
+                name,
+                args,
+                generic_params,
+                ty: ret_type.unwrap_or(Type::new(type_store.add(TypeKind::Nil), nil_span)),
+                is_pub: false,
+                is_extern: false,
+                is_static: false,
+            }).into()),
+            span
+        }
     }
 };
 
@@ -115,67 +291,95 @@ Param: TypedIdentifier = {
 };
 
 TypeStmt: Stmt = {
-    "type" <name:Ident> "=" <ty:Type> ";" => {
-        Stmt::Type((name, ty))
+    <start:@L> <vis: ("pub")?> "type" <name:Ident> "=" <ty:Type> ";" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Stmt {
+            kind: StmtKind::Type(vis.is_some(), (name, ty)),
+            span
+        }
     }
 };
 
 VarDecl: Stmt = {
-    "let" <r#mut:"mut"?>  <name:Ident> <ty:(":" <Type>)?> "=" <expr:Expr> ";" => {
-        Stmt::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::Unknown), Some(expr))
+    <start:@L> "let" <r#mut:"mut"?> <name_start:@L> <name:Ident> <name_end:@R> <ty:( ":" <Type>)? > "=" <expr:Expr> ";" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let name_span = SimpleSpan::new(name_start, name_end, file_id);
+        Stmt {
+            kind: StmtKind::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::new(type_store.add(TypeKind::Unknown), name_span)), Some(expr)),
+            span
+        }
     },
 
-    "let" <r#mut: "mut"?> <name: Ident> <ty: (":" <Type>)?> ";" => {
-        Stmt::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::Unknown), None)
+    <start:@L> "let" <r#mut: "mut"?> <name_start:@L> <name:Ident> <name_end:@R> <ty: ( ":" <Type>)? > ";" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let name_span = SimpleSpan::new(name_start, name_end, file_id);
+        Stmt {
+            kind: StmtKind::VarDecl(name, r#mut.is_some(), ty.unwrap_or(Type::new(type_store.add(TypeKind::Unknown), name_span)), None),
+            span
+        }
     }
 };
 
 ReturnStmt: Stmt = {
-    "ret" <expr:Expr?> ";" => Stmt::Return(expr),
+    <start:@L> "ret" <expr:Expr?> ";" <end:@R> => Stmt { kind: StmtKind::Return(expr), span: SimpleSpan::new(start, end, file_id) },
 };
 
 WhileStmt: Stmt = {
-    "while" <cond:Expr> "{" <body:Stmt*> "}" => {
-        Stmt::While(cond, body)
+    <start:@L> "while" <cond:Expr> "{" <body: Stmt*> "}" <end:@R> => {
+       Stmt { kind: StmtKind::While(cond, body), span: SimpleSpan::new(start, end, file_id) }
     }
 };
 
 ForStmt: Stmt = {
-    "for" <init:VarDecl> <cond:Expr> ";" <inc:Expr> "{" <body:Stmt*> "}" => {
-        Stmt::For {
-            init: Box::new(init),
-            cond,
-            inc,
-            body,
+    <start:@L> "for" <init:VarDecl> <cond:Expr> ";" <inc:Expr> "{" <body: Stmt*> "}" <end:@R> => {
+        Stmt {
+            kind: StmtKind::For {
+                init: Box::new(init),
+                cond,
+                inc,
+                body,
+            },
+            span: SimpleSpan::new(start, end, file_id)
         }
     }
 };
 
 IfStmt: Stmt = {
-    "if" <cond: Expr> "{" <then_body: Stmt*> "}" <r#else: ElseBlock?> => {
-        Stmt::If {
-            cond,
-            body: then_body,
-            r#else: r#else.map(Box::new),
+    <start:@L> "if" <cond: Expr> "{" <then_body: Stmt*> "}" <r_brace:@L> <r#else: ElseBlock?> => {
+        let end = r#else.as_ref().map_or(r_brace, |e| e.span.end);
+        Stmt {
+            kind: StmtKind::If {
+                cond,
+                body: then_body,
+                r#else: r#else.map(Box::new),
+            },
+            span: SimpleSpan::new(start, end, file_id),
         }
     }
 };
 
 ElseBlock: Stmt = {
-    "else" "if" <cond: Expr> "{" <body: Stmt*> "}" <r#else: ElseBlock?> => {
-        Stmt::If {
-            cond,
-            body,
-            r#else: r#else.map(Box::new),
+    <start:@L> "else" "if" <cond: Expr> "{" <body: Stmt*> "}" <r_brace:@L> <r#else: ElseBlock?> => {
+        let end = r#else.as_ref().map_or(r_brace, |e| e.span.end);
+        Stmt {
+            kind: StmtKind::If {
+                cond,
+                body,
+                r#else: r#else.map(Box::new),
+            },
+            span: SimpleSpan::new(start, end, file_id),
         }
     },
-    "else" "{" <body: Stmt*> "}" => {
-        Stmt::Else(body)
+    <start:@L> "else" "{" <body: Stmt*> "}" <end:@R> => {
+        Stmt {
+            kind: StmtKind::Else(body),
+            span: SimpleSpan::new(start, end, file_id),
+        }
     }
 };
 
 ExprStmt: Stmt = {
-    <expr:Expr> ";" => Stmt::Expr(expr),
+    <expr:Expr> ";" <end:@R> => Stmt { kind: StmtKind::Expr(expr.clone()), span: SimpleSpan::new(expr.span.start, end, file_id) },
 };
 
 Expr: Expr = {
@@ -183,96 +387,128 @@ Expr: Expr = {
 };
 
 AssignExpr: Expr = {
-    <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     OrExpr,
 };
 
 OrExpr: Expr = {
-    <lhs:OrExpr> "||" <rhs:AndExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op: BinOp::Or,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:OrExpr> "||" <rhs:AndExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op: BinOp::Or,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     AndExpr,
 };
 
 AndExpr: Expr = {
-    <lhs:AndExpr> "&&" <rhs:EqualityExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op: BinOp::And,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:AndExpr> "&&" <rhs:EqualityExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op: BinOp::And,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     EqualityExpr,
 };
 
 EqualityExpr: Expr = {
-    <lhs:EqualityExpr> <op:EqualityOp> <rhs:RelationalExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:EqualityExpr> <op:EqualityOp> <rhs:RelationalExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     RelationalExpr,
 };
 
 RelationalExpr: Expr = {
-    <lhs:RelationalExpr> <op:RelationalOp> <rhs:AdditiveExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:RelationalExpr> <op:RelationalOp> <rhs:AdditiveExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     AdditiveExpr,
 };
 
 AdditiveExpr: Expr = {
-    <lhs:AdditiveExpr> <op:AdditiveOp> <rhs:MultiplicativeExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:AdditiveExpr> <op:AdditiveOp> <rhs:MultiplicativeExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     MultiplicativeExpr,
 };
 
 MultiplicativeExpr: Expr = {
-    <lhs:MultiplicativeExpr> <op:MultiplicativeOp> <rhs:UnaryExpr> => Expr {
-        kind: ExprKind::BinOp(BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <lhs:MultiplicativeExpr> <op:MultiplicativeOp> <rhs:UnaryExpr> => {
+        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     UnaryExpr,
 };
 
 UnaryExpr: Expr = {
-    <op:UnaryOp> <rhs:UnaryExpr> => Expr {
-        kind: ExprKind::UnaryOp(UnaryOpExpr {
-            op,
-            rhs: Box::new(rhs),
-        }),
-        ty: Type::Unknown,
+    <start:@L> <op:UnaryOp> <rhs:UnaryExpr> => {
+        let span = SimpleSpan::new(start, rhs.span.end, file_id);
+        Expr {
+            kind: ExprKind::UnaryOp(UnaryOpExpr {
+                op,
+                rhs: Box::new(rhs),
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
     PrimaryExpr,
 };
@@ -281,6 +517,7 @@ PrimaryExpr: Expr = {
     Literal,
     VariableExpr,
     GroupedExpr,
+    TupleExpr,
     CallExpr,
     AccessExpr,
     StructExpr,
@@ -288,38 +525,127 @@ PrimaryExpr: Expr = {
 };
 
 Literal: Expr = {
-    <i:Int> => Expr { kind: ExprKind::Literal(Literal::Int(i)), ty: Type::Int },
-    <f:Float> => Expr { kind: ExprKind::Literal(Literal::Float(f)), ty: Type::Float },
-    <b:Bool> => Expr { kind: ExprKind::Literal(Literal::Bool(b)), ty: Type::Bool },
-    <s:String> => Expr { kind: ExprKind::Literal(Literal::Str(s)), ty: Type::String },
+    <start:@L> <i:"Int"> <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr { kind: ExprKind::Literal(Literal::Int(i)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Int(64))), span), span }
+    },
+    <start:@L> <f:"Float"> <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr { kind: ExprKind::Literal(Literal::Float(OrderedFloat(f))), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Float(64))), span), span }
+    },
+    <start:@L> <b:"Bool"> <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr { kind: ExprKind::Literal(Literal::Bool(b)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Bool)), span), span }
+    },
+    <start:@L> <s:"String"> <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr { kind: ExprKind::Literal(Literal::Str(s)), ty: Type::new(type_store.add(TypeKind::StandardLibrary(StandardLibraryType::String)), span), span }
+    },
 };
 
 VariableExpr: Expr = {
-    <i:Ident> => Expr { kind: ExprKind::Variable(i), ty: Type::Unknown },
+    <start:@L> <i:Ident> <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr { kind: ExprKind::Variable(i), ty: Type::new(type_store.add(TypeKind::Unknown), span), span }
+    },
 };
 
 GroupedExpr: Expr = {
     "(" <e:Expr> ")" => e,
 };
 
-CallExpr: Expr = {
-    <func:PrimaryExpr> "(" <args:Comma<Expr>> ")" => Expr {
-        kind: ExprKind::Call(Box::new(func), args),
-        ty: Type::Unknown,
+TupleExpr: Expr = {
+    // One-element tuple
+    <start:@L> "(" <e:Expr> "," ")" <end:@R> => {
+        let exprs = vec![e];
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr {
+            kind: ExprKind::Tuple(exprs),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
+    },
+
+    // Multi-element tuple
+    <start:@L> "(" <e1:Expr> "," <e2:Expr> <others:("," <Expr>)*> ")" <end:@R> => {
+        let mut exprs = vec![e1, e2];
+        exprs.extend(others.into_iter()); // ✅ collect directly
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr {
+            kind: ExprKind::Tuple(exprs),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
 };
 
+CallExpr: Expr = {
+    <func:PrimaryExpr> "::" <generic_args: OptGenericArgs> "(" <args:Comma<Expr>> ")" <end:@R> => {
+        let span = SimpleSpan::new(func.span.start, end, file_id);
+        Expr {
+            kind: ExprKind::Call(CallExpr {
+                callee: Box::new(func),
+                generic_args,
+                args,
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
+    },
+    <func:PrimaryExpr> "(" <args:Comma<Expr>> ")" <end:@R> => {
+        let span = SimpleSpan::new(func.span.start, end, file_id);
+        Expr {
+            kind: ExprKind::Call(CallExpr {
+                callee: Box::new(func),
+                generic_args: None,
+                args,
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
+    },
+};
+
+AccessField: Symbol = {
+    <id:Ident> => id,
+    <num:"Int"> => Symbol::intern(&num.to_string()),
+};
+
 AccessExpr: Expr = {
-    <obj:PrimaryExpr> "." <field:Ident> => Expr {
-        kind: ExprKind::Access(Box::new(obj), field),
-        ty: Type::Unknown,
+    <obj:PrimaryExpr> "." <field_start:@L> <field:AccessField> <field_end:@R> => {
+        let span = SimpleSpan::new(obj.span.start, field_end, file_id);
+        Expr {
+            kind: ExprKind::Access(Box::new(obj), field),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
 };
 
 StructExpr: Expr = {
-    "new" <name:Ident> "{" <fields:Comma<StructField>> "}" => Expr {
-        kind: ExprKind::StructInstantiation(name, fields),
-        ty: Type::Unknown,
+    <start:@L> "new" <name:Ident> "::" <generic_args: OptGenericArgs> "{" <fields:Comma<StructField>> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr {
+            kind: ExprKind::StructInstantiation(StructInstantiationExpr{
+                name,
+                generic_args,
+                fields,
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
+    },
+    <start:@L> "new" <name:Ident> "{" <fields:Comma<StructField>> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr {
+            kind: ExprKind::StructInstantiation(StructInstantiationExpr{
+                name,
+                generic_args: None,
+                fields,
+            }),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     },
 };
 
@@ -328,11 +654,15 @@ StructField: (Symbol, Expr) = {
 };
 
 IndexExpr: Expr = {
-    <lhs:PrimaryExpr> "[" <idx:PrimaryExpr> "]" => Expr {
-        kind: ExprKind::Index(Box::new(lhs), Box::new(idx)),
-        ty: Type::Unknown,
+    <lhs:PrimaryExpr> "[" <idx:PrimaryExpr> "]" <end:@R> => {
+        let span = SimpleSpan::new(lhs.span.start, end, file_id);
+        Expr {
+            kind: ExprKind::Index(Box::new(lhs), Box::new(idx)),
+            ty: Type::new(type_store.add(TypeKind::Unknown), span),
+            span,
+        }
     }
-}
+};
 
 AssignmentOp: BinOp = {
     "=" => BinOp::Assign,
@@ -371,38 +701,59 @@ UnaryOp: UnaryOp = {
 };
 
 Type: Type = {
-    "int" => Type::Int,
-    "float" => Type::Float,
-    "bool" => Type::Bool,
-    "string" => Type::String,
-    "char" => Type::Char,
-    "nil" => Type::Nil,
-    <i:Ident> => Type::Named(i),
+    <base: TypePath> <args: OptGenericArgs> => {
+        if let Some(args) = args {
+            let span = SimpleSpan::new(base.span.start, base.span.end, file_id);
+            Type::new(type_store.add(TypeKind::GenericInstance(base.get_id(), args.into_iter().map(|t| t.get_id()).collect())), span)
+        } else {
+            base
+        }
+    },
+
+    <start:@L> "Nil" <end:@R> => 
+        Type::new(type_store.add(TypeKind::Nil), SimpleSpan::new(start, end, file_id)),
+
+    // One-element tuple type
+    <start:@L> "(" <t:Type> "," ")" <end:@R> => {
+        let types = vec![t];
+        Type::new(
+            type_store.add(TypeKind::Tuple(types.into_iter().map(|t| t.get_id()).collect())),
+            SimpleSpan::new(start, end, file_id)
+        )
+    },
+
+    // Multi-element tuple type
+    <start:@L> "(" <t1:Type> "," <t2:Type> <others:("," <Type>)*> ")" <end:@R> => {
+        let mut types = vec![t1, t2];
+        types.extend(others.into_iter()); // ✅ append all
+        Type::new(
+            type_store.add(TypeKind::Tuple(types.into_iter().map(|t| t.get_id()).collect())),
+            SimpleSpan::new(start, end, file_id)
+        )
+    },
 };
 
-#[inline]
-Float: f64 = {
-    <s:r"-?[0-9]+\.[0-9]+"> => f64::from_str(s).unwrap(),
-};
 
-#[inline]
-Int: i64 = {
-    <s:r"-?[0-9]+"> => i64::from_str(s).unwrap(),
-};
-
-Bool: bool = {
-    "true" => true,
-    "false" => false,
-};
-
-#[inline]
-String: String = {
-    <s:r#""[^"]*""#> => s[1..s.len()-1].to_string(),
+TypePath: Type = {
+    <start:@L> <first:Ident> <end:@R> => Type::new(type_store.add(TypeKind::Named(first)), SimpleSpan::new(start, end, file_id)),
+    <path:TypePath> "." <next_start:@L> <next:Ident> <next_end:@R> => Type::new(type_store.add(TypeKind::Access(path.get_id(), next)), SimpleSpan::new(path.span.start, next_end, file_id)),
 };
 
 #[inline]
 Ident: Symbol = {
-    <s:r"[a-zA-Z_][a-zA-Z0-9_]*"> => Symbol::intern(s),
+    <s:"Ident"> => Symbol::intern(&s),
+};
+
+#[inline]
+OptGenericParams: Option<Vec<TypedIdentifier>> = {
+    "<" <p:Comma<Param>> ">" => Some(p),
+    => None,
+};
+
+#[inline]
+OptGenericArgs: Option<Vec<Type>> = {
+    "<" <a:Comma<Type>> ">" => Some(a),
+    => None,
 };
 
 #[inline]

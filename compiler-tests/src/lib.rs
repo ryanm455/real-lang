@@ -1,25 +1,56 @@
 #[cfg(test)]
 mod tests {
+    use ariadne::{Color, Label, Report, ReportKind, Source};
     use codegen::compiler::Compiler;
     use semantic::semantic_processing;
     use std::{
         fs,
         path::{Path, PathBuf},
     };
-    use syntax::parse;
+    use syntax::{parse, type_provider::TypeStorage};
 
-    fn compile_file(file_path: &Path) -> Result<String, String> {
-        let source =
-            fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    type ReportTy = Report<'static, (&'static str, std::ops::Range<usize>)>;
 
-        let mut ast = parse(&source).map_err(|e| format!("Parsing error: {e}"))?;
+    fn compile_file(file_path: &Path) -> Result<String, (Source<String>, Vec<ReportTy>)> {
+        let file_path_fn: &'static str =
+            Box::leak(file_path.display().to_string().into_boxed_str());
+        let source = fs::read_to_string(file_path).map_err(|e| {
+            (
+                Source::from("".to_string()),
+                vec![Report::build(ReportKind::Error, (file_path_fn, 0..0))
+                    .with_message("Failed to read file")
+                    .with_label(
+                        Label::new((file_path_fn, 0..0))
+                            .with_message(e.to_string())
+                            .with_color(Color::Red),
+                    )
+                    .finish()],
+            )
+        })?;
 
-        semantic_processing(&mut ast).map_err(|e| format!("Semantic error: {e:?}"))?;
+        let mut type_storage = TypeStorage::new();
 
-        let mut compiler = Compiler::new(&"none".to_string(), false);
-        compiler
-            .compile(ast)
-            .map_err(|e| format!("Compilation error: {e:?}"))?;
+        let (mut ast, new_ty_store) =
+            parse(file_path_fn, &source, type_storage).map_err(|r| (Source::from(source.clone()), vec![r]))?;
+        type_storage = new_ty_store;
+
+        type_storage = semantic_processing(&mut ast, file_id, type_storage)
+            .map_err(|r| (Source::from(source.clone()), r))?;
+
+        let mut compiler = Compiler::new(&"none".to_string(), false, file_id);
+        compiler.compile(ast).map_err(|e| {
+            (
+                Source::from(source),
+                vec![Report::build(ReportKind::Error, (file_path_fn, 0..0))
+                    .with_message("Failed to read file")
+                    .with_label(
+                        Label::new((file_path_fn, 0..0))
+                            .with_message(format!("Compilation error: {:?}", e))
+                            .with_color(Color::Red),
+                    )
+                    .finish()],
+            )
+        })?;
 
         Ok(compiler.emit_ir())
     }
@@ -43,8 +74,13 @@ mod tests {
         let test_name = test_path.file_stem().unwrap().to_str().unwrap();
         let clif_path = test_path.with_extension("clif");
 
-        let ir = compile_file(test_path)
-            .unwrap_or_else(|e| panic!("Test '{test_name}' failed unexpectedly: {e}"));
+        let ir = compile_file(test_path).unwrap_or_else(|e| {
+            for err in e.1 {
+                err.eprint((test_path.display().to_string().as_str(), e.0.clone()))
+                    .unwrap();
+            }
+            panic!("Test '{test_name}' failed unexpectedly!")
+        });
 
         if update_expected || !clif_path.exists() {
             fs::write(&clif_path, &ir).unwrap();
@@ -65,10 +101,14 @@ mod tests {
             "Test '{test_name}' was expected to fail, but passed"
         );
 
-        println!(
-            "Test '{test_name}' failed as expected with error: {}",
-            result.unwrap_err()
-        );
+        let (src, reps) = result.unwrap_err();
+
+        for err in reps {
+            err.eprint((test_path.display().to_string().as_str(), src.clone()))
+                .unwrap();
+        }
+
+        println!("Test '{test_name}' failed as expected with errors",);
     }
 
     #[test]

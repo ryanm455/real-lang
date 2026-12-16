@@ -1,34 +1,47 @@
-#![feature(box_into_inner)]
-use chumsky::error::Simple;
-use desugar::desugar;
-use hoisting_main::hoist_main;
-use lambda_lift::lambda_lift;
-use name_resolution::resolve_names;
-use syntax::ast::{self, Stmt};
-use type_checker::check_types;
+use ariadne::{Color, Label, Report, ReportKind, Source};
+use errors::{FileId, Located, SemanticError, SimpleSpan};
+use syntax::{ast::Stmt, type_provider::TypeStorage};
 
-mod desugar;
-mod hoisting_main;
-mod lambda_lift;
-mod name_resolution;
-mod type_checker;
+pub mod analyzer;
+pub mod desugar;
+pub mod hoisting_main;
+pub mod lambda_lift;
+pub mod liveness;
 
-pub fn semantic_processing(ast: &mut Vec<Stmt>) -> Result<(), Vec<Simple<String>>> {
-    resolve_names(ast)?;
-    check_types(ast)?;
-    desugar(ast)?;
+pub use analyzer::Analyzer;
 
-    // these two are interchangeable pretty sure
-    lambda_lift(ast);
-    hoist_main(ast)?;
+pub fn semantic_processing(
+    ast: &mut Vec<Stmt>,
+    file_id: FileId,
+    type_store: TypeStorage,
+    analyze_only: bool,
+) -> Result<TypeStorage, Vec<Located<SemanticError>>> {
+    // 1. Semantic Analysis (must run first to build symbol table)
+    let type_store = analyzer::analysis(ast, file_id.clone(), type_store)?;
 
-    *ast = ast
-        .drain(..)
-        .filter(|d| match &d {
-            ast::Stmt::Fn(_) | ast::Stmt::GlobalDecl(_) | ast::Stmt::Prototype(_) => true,
-            i => panic!("Desugar not completed properly. Found: {:?}", i),
-        })
-        .collect::<Vec<Stmt>>();
+    
 
-    Ok(())
+    // 2. Liveness Analysis
+    let drop_map = liveness::LivenessAnalyzer::new(&type_store, file_id.clone()).analyze(ast);
+
+    // 3. Desugaring
+    let type_store = desugar::desugar(ast, file_id.clone(), type_store, &drop_map).map_err(|e| vec![e])?;
+
+if analyze_only {
+        for stmt in ast {
+            println!("{}", stmt);
+        }
+        return Ok(type_store);
+    }
+
+    // 4. Hoisting Main
+    let type_store =
+        hoisting_main::hoist_main(ast, file_id.clone(), type_store).map_err(|e| vec![e])?;
+
+
+
+    // 5. Lambda Lifting
+    lambda_lift::lambda_lift(ast, file_id).map_err(|e| vec![e])?;
+
+    Ok(type_store)
 }

@@ -1,7 +1,7 @@
 struct Int {
-    let value: int = 0;
+    let value: RawInt = 0;
 }
-fn main() -> int {
+fn main() -> RawInt {
    let count: Int = new Int { };
    while count.value <= 3 {
        count.value = count.value + 1;

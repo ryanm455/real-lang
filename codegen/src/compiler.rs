@@ -12,6 +12,7 @@ use syntax::ty;
 use target_lexicon::Triple;
 
 use crate::*;
+use errors::{CodegenError, FileId, Located, SimpleSpan};
 
 pub struct Compiler {
     module: ObjectModule,
@@ -22,10 +23,11 @@ pub struct Compiler {
     global_vars: GlobalVars,
     function_ir: HashMap<FuncId, String>,
     pub verbose: bool,
+    file_id: FileId,
 }
 
 impl Compiler {
-    pub fn new(opt_level: &String, verbose: bool) -> Self {
+    pub fn new(opt_level: &String, verbose: bool, file_id: FileId) -> Self {
         let module = Self::init_module(&opt_level).expect("Failed to initialize module");
 
         if verbose {
@@ -46,11 +48,13 @@ impl Compiler {
             function_ir: HashMap::new(),
 
             verbose,
+            file_id,
         }
     }
 
     pub fn emit_ir(&self) -> String {
-        let mut result = String::from("Thanks cranelift for making such a good method to output the IR 😀\n");
+        let mut result =
+            String::from("Thanks cranelift for making such a good method to output the IR 😀\n");
 
         for (func_id, func) in self.module.declarations().get_functions() {
             if let Some(ir) = self.function_ir.get(&func_id) {
@@ -58,14 +62,17 @@ impl Compiler {
                 result.push_str(ir);
                 result.push_str("\n\n");
             } else {
-                result.push_str(&format!("Function {} (IR not available)\n\n", func.name.clone().unwrap()));
+                result.push_str(&format!(
+                    "Function {} (IR not available)\n\n",
+                    func.name.clone().unwrap()
+                ));
             }
         }
 
         result
     }
 
-    fn init_module(opt_level: &String) -> Result<ObjectModule, CompileError> {
+    fn init_module(opt_level: &String) -> Result<ObjectModule, Located<CodegenError>> {
         let triple = Triple::host();
 
         let mut flag_builder = settings::builder();
@@ -83,7 +90,10 @@ impl Compiler {
         Ok(ObjectModule::new(builder))
     }
 
-    pub fn register_prototypes(&mut self, protos: &[ast::Prototype]) -> Result<(), CompileError> {
+    pub fn register_prototypes(
+        &mut self,
+        protos: &[ast::Prototype],
+    ) -> Result<(), Located<CodegenError>> {
         for proto in protos {
             let linkage = if proto.is_extern {
                 Linkage::Import
@@ -96,16 +106,19 @@ impl Compiler {
         Ok(())
     }
 
-    pub fn register_globals(&mut self, globals: &[ast::GlobalDecl]) -> Result<(), CompileError> {
+    pub fn register_globals(
+        &mut self,
+        globals: &[ast::GlobalDecl],
+    ) -> Result<(), Located<CodegenError>> {
         for (name, ty) in globals {
-            let ty = translate_ty(ty, &self.module)?.unwrap();
+            let ty = translate_ty(ty, &self.module, self.file_id)?.unwrap();
             let data_id = self
                 .module
                 .declare_data(
                     &format!(".Lvar_{}", name.as_str()),
                     Linkage::Local,
                     true,
-                    false
+                    false,
                 )
                 .unwrap();
 
@@ -129,19 +142,19 @@ impl Compiler {
     ) {
         ast.into_iter()
             .fold((vec![], vec![], vec![]), |(mut p, mut f, mut g), stmt| {
-                match stmt {
-                    ast::Stmt::Prototype(proto) => {
+                match stmt.kind {
+                    ast::StmtKind::Prototype(proto) => {
                         p.push(Rc::try_unwrap(proto).unwrap().into_inner())
                     }
-                    ast::Stmt::Fn(func) => f.push(Rc::try_unwrap(func).unwrap().into_inner()),
-                    ast::Stmt::GlobalDecl(global) => g.push(global),
-                    _ => unreachable!()
+                    ast::StmtKind::Fn(func) => f.push(Rc::try_unwrap(func).unwrap().into_inner()),
+                    ast::StmtKind::GlobalDecl(global) => g.push(global),
+                    _ => unreachable!(),
                 }
                 (p, f, g)
             })
     }
 
-    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), CompileError> {
+    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), Located<CodegenError>> {
         let (prototypes, funcs, globals) = self.extract_declarations(ast);
 
         self.register_prototypes(&prototypes)?;
@@ -173,16 +186,23 @@ impl Compiler {
         Ok(())
     }
 
-    pub fn output(self) -> Result<Vec<u8>, CompileError> {
+    pub fn output(self) -> Result<Vec<u8>, Located<CodegenError>> {
         let finished_object = self.module.finish();
-        finished_object.emit().map_err(CompileError::EmissionError)
+        finished_object.emit().map_err(|e| {
+            Located::new(
+                CodegenError::EmissionError {
+                    message: e.to_string(),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )
+        })
     }
 
     fn declare_function(
         &mut self,
         prototype: &ast::Prototype,
         linkage: Linkage,
-    ) -> Result<Signature, CompileError> {
+    ) -> Result<Signature, Located<CodegenError>> {
         let sig = self.translate_signature(&prototype.args, &prototype.ty)?;
 
         let func_id = self
@@ -199,7 +219,7 @@ impl Compiler {
         &mut self,
         func: &ast::Function,
         sig: Signature,
-    ) -> Result<(), CompileError> {
+    ) -> Result<(), Located<CodegenError>> {
         self.fn_ctx.func.signature = sig;
 
         let builder = FunctionBuilder::new(&mut self.fn_ctx.func, &mut self.builder_ctx);
@@ -209,10 +229,18 @@ impl Compiler {
             &self.fn_env,
             &mut self.global_env,
             &self.global_vars,
+            self.file_id,
         );
         translator.translate_func(&func)?;
 
-        let func_id = self.fn_env.get(&func.prototype.name).unwrap();
+        let func_id = self.fn_env.get(&func.prototype.name).ok_or_else(|| {
+            Located::new(
+                CodegenError::UndefinedFunction {
+                    name: func.prototype.name.to_string(),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )
+        })?;
 
         let ir = self.fn_ctx.func.display().to_string();
         self.function_ir.insert(*func_id, ir);
@@ -229,15 +257,16 @@ impl Compiler {
         &mut self,
         args: &[ast::TypedIdentifier],
         ret_ty: &ty::Type,
-    ) -> Result<Signature, CompileError> {
+    ) -> Result<Signature, Located<CodegenError>> {
         let mut sig = self.module.make_signature();
 
         for arg in args {
-            let abi_param = AbiParam::new(translate_ty(&arg.1, &self.module)?.unwrap());
+            let abi_param =
+                AbiParam::new(translate_ty(&arg.1, &self.module, self.file_id)?.unwrap());
             sig.params.push(abi_param);
         }
 
-        if let Some(ty) = translate_ty(ret_ty, &self.module)? {
+        if let Some(ty) = translate_ty(ret_ty, &self.module, self.file_id)? {
             sig.returns.push(AbiParam::new(ty));
         }
 

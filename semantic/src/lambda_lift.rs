@@ -1,309 +1,645 @@
+use errors::{FileId, Located, SemanticError, SimpleSpan};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use symbols::interner::Symbol;
-use syntax::ast::{Expr, ExprKind, Function, Prototype, Stmt};
-
-/*TODO! Still need to implement capturing used variables!*/
+use symbols::table::SymbolTable;
+use syntax::ast::{
+    CallExpr, Expr, ExprKind, Function, Prototype, Stmt, StmtKind, StructInstantiationExpr,
+    TypedIdentifier,
+};
+use syntax::ty::Type;
 
 pub struct LambdaLifter {
-    lifted_functions: HashMap<Symbol, Rc<RefCell<Function>>>,
+    lifted_functions: HashMap<Symbol, (Rc<RefCell<Function>>, Vec<TypedIdentifier>)>,
     counter: usize,
+    symbol_table: SymbolTable<Type>,
+    file_id: FileId,
 }
 impl LambdaLifter {
-    pub fn new() -> Self {
+    pub fn new(file_id: FileId) -> Self {
         LambdaLifter {
             lifted_functions: HashMap::new(),
             counter: 0,
+            symbol_table: SymbolTable::new(),
+            file_id,
         }
     }
 
-    pub fn lift_ast(&mut self, ast: &mut Vec<Stmt>) {
+    pub fn lift_ast(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+        self.symbol_table.enter_scope();
         let mut lifted_ast = Vec::new();
         for stmt in ast.drain(..) {
-            lifted_ast.extend(self.lift_stmt(stmt));
+            lifted_ast.extend(self.lift_stmt(stmt)?);
         }
 
         let mut replaced_ast = Vec::new();
 
         for stmt in lifted_ast.drain(..) {
-            replaced_ast.extend(self.replace_stmt(stmt));
+            replaced_ast.extend(self.replace_stmt(stmt)?);
         }
 
         for (_, func) in self.lifted_functions.iter() {
-            self.replace_function(func);
+            self.replace_function(func)?;
         }
 
         *ast = replaced_ast;
 
-        ast.extend(self.lifted_functions.drain().map(|f| Stmt::Fn(f.1)));
+        ast.extend(self.lifted_functions.drain().map(|f| Stmt {
+            kind: StmtKind::Fn(f.1.0),
+            span: SimpleSpan::new(0, 0, self.file_id),
+        }));
+        self.symbol_table.exit_scope();
+        Ok(())
     }
 
-    fn lift_stmt(&mut self, stmt: Stmt) -> Vec<Stmt> {
-        match stmt {
-            Stmt::If {
+    fn lift_stmt(&mut self, stmt: Stmt) -> Result<Vec<Stmt>, Located<SemanticError>> {
+        match stmt.kind {
+            StmtKind::If {
                 cond,
                 mut body,
                 r#else,
             } => {
-                let lifted_cond = self.lift_expr(cond);
-                let lifted_body = self.lift_stmts(&mut body);
-                let lifted_else = r#else.map(|e| Box::new(self.lift_stmt(*e).pop().unwrap()));
-                vec![Stmt::If {
-                    cond: lifted_cond,
-                    body: lifted_body,
-                    r#else: lifted_else,
-                }]
+                let lifted_cond = self.lift_expr(cond)?;
+                self.symbol_table.enter_scope();
+                let lifted_body = self.lift_stmts(&mut body)?;
+                self.symbol_table.exit_scope();
+                let lifted_else = r#else.map_or(Ok(None), |e| {
+                    self.symbol_table.enter_scope();
+                    let lifted = self.lift_stmt(*e)?.pop().unwrap();
+                    self.symbol_table.exit_scope();
+                    Ok(Some(Box::new(lifted)))
+                })?;
+                Ok(vec![Stmt {
+                    kind: StmtKind::If {
+                        cond: lifted_cond,
+                        body: lifted_body,
+                        r#else: lifted_else,
+                    },
+                    span: stmt.span,
+                }])
             }
-            Stmt::Else(mut stmts) => {
-                vec![Stmt::Else(self.lift_stmts(&mut stmts))]
+            StmtKind::Else(mut stmts) => {
+                self.symbol_table.enter_scope();
+                let lifted_stmts = self.lift_stmts(&mut stmts)?;
+                self.symbol_table.exit_scope();
+                Ok(vec![Stmt {
+                    kind: StmtKind::Else(lifted_stmts),
+                    span: stmt.span,
+                }])
             }
-            Stmt::Return(expr) => {
-                vec![Stmt::Return(expr.map(|e| self.lift_expr(e)))]
+            StmtKind::Return(expr) => Ok(vec![Stmt {
+                kind: StmtKind::Return(expr.map(|e| self.lift_expr(e)).transpose()?),
+                span: stmt.span,
+            }]),
+            StmtKind::While(cond, mut body) => {
+                let lifted_cond = self.lift_expr(cond)?;
+                self.symbol_table.enter_scope();
+                let lifted_body = self.lift_stmts(&mut body)?;
+                self.symbol_table.exit_scope();
+                Ok(vec![Stmt {
+                    kind: StmtKind::While(lifted_cond, lifted_body),
+                    span: stmt.span,
+                }])
             }
-            Stmt::While(cond, mut body) => {
-                let lifted_cond = self.lift_expr(cond);
-                let lifted_body = self.lift_stmts(&mut body);
-                vec![Stmt::While(lifted_cond, lifted_body)]
-            }
-            Stmt::For {
+            StmtKind::For {
                 init,
                 cond,
                 inc,
                 mut body,
             } => {
-                let lifted_init = Box::new(self.lift_stmt(*init).pop().unwrap());
-                let lifted_cond = self.lift_expr(cond);
-                let lifted_inc = self.lift_expr(inc);
-                let lifted_body = self.lift_stmts(&mut body);
-                vec![Stmt::For {
-                    init: lifted_init,
-                    cond: lifted_cond,
-                    inc: lifted_inc,
-                    body: lifted_body,
-                }]
+                self.symbol_table.enter_scope();
+                let lifted_init = Box::new(self.lift_stmt(*init)?.pop().unwrap());
+                let lifted_cond = self.lift_expr(cond)?;
+                let lifted_inc = self.lift_expr(inc)?;
+                let lifted_body = self.lift_stmts(&mut body)?;
+                self.symbol_table.exit_scope();
+                Ok(vec![Stmt {
+                    kind: StmtKind::For {
+                        init: lifted_init,
+                        cond: lifted_cond,
+                        inc: lifted_inc,
+                        body: lifted_body,
+                    },
+                    span: stmt.span,
+                }])
             }
-            Stmt::Break | Stmt::Continue => vec![stmt],
-            Stmt::VarDecl(name, mutable, ty, expr) => {
-                vec![Stmt::VarDecl(
-                    name,
-                    mutable,
-                    ty,
-                    expr.map(|e| self.lift_expr(e)),
-                )]
+            StmtKind::Break | StmtKind::Continue => Ok(vec![stmt]),
+            StmtKind::VarDecl(name, mutable, ty, expr) => {
+                self.symbol_table.add_symbol(name, ty.clone());
+                Ok(vec![Stmt {
+                    kind: StmtKind::VarDecl(
+                        name,
+                        mutable,
+                        ty,
+                        expr.map(|e| self.lift_expr(e)).transpose()?,
+                    ),
+                    span: stmt.span,
+                }])
             }
-            Stmt::Expr(expr) => vec![Stmt::Expr(self.lift_expr(expr))],
-            Stmt::Fn(f) => self.lift_function(f),
-            Stmt::Prototype(p) => self.lift_prototype(p),
-            _ => unreachable!(),
+            StmtKind::Expr(expr) => Ok(vec![Stmt {
+                kind: StmtKind::Expr(self.lift_expr(expr)?),
+                span: stmt.span,
+            }]),
+            StmtKind::Fn(f) => Ok(self.lift_function(f)?),
+            StmtKind::Prototype(p) => Ok(self.lift_prototype(p, stmt.span)?),
+            StmtKind::Struct(_)
+            | StmtKind::Type(..)
+            | StmtKind::ExternBlock(_)
+            | StmtKind::GlobalDecl(_) => Ok(vec![stmt]),
+            i => Err(Located::new(
+                SemanticError::InvalidStatement {
+                    message: format!("Invalid statement during lambda lifting: {}", i),
+                },
+                stmt.span,
+            )),
         }
     }
-    fn lift_stmts(&mut self, stmts: &mut Vec<Stmt>) -> Vec<Stmt> {
+    fn lift_stmts(&mut self, stmts: &mut Vec<Stmt>) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut new_stmts = Vec::new();
         for stmt in stmts.drain(..) {
-            new_stmts.extend(self.lift_stmt(stmt));
+            new_stmts.extend(self.lift_stmt(stmt)?);
         }
-        new_stmts
+        Ok(new_stmts)
     }
-    fn lift_expr(&mut self, expr: Expr) -> Expr {
+    fn lift_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
-            ExprKind::Array(exprs) => {
-                ExprKind::Array(exprs.into_iter().map(|e| self.lift_expr(e)).collect())
-            }
+            ExprKind::Array(exprs) => ExprKind::Array(
+                exprs
+                    .into_iter()
+                    .map(|e| self.lift_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
             ExprKind::UnaryOp(mut op) => {
-                op.rhs = Box::new(self.lift_expr(*op.rhs));
+                op.rhs = Box::new(self.lift_expr(*op.rhs)?);
                 ExprKind::UnaryOp(op)
             }
             ExprKind::BinOp(mut op) => {
-                op.lhs = Box::new(self.lift_expr(*op.lhs));
-                op.rhs = Box::new(self.lift_expr(*op.rhs));
+                op.lhs = Box::new(self.lift_expr(*op.lhs)?);
+                op.rhs = Box::new(self.lift_expr(*op.rhs)?);
                 ExprKind::BinOp(op)
             }
-            ExprKind::Call(func, args) => ExprKind::Call(
-                Box::new(self.lift_expr(*func)),
-                args.into_iter().map(|e| self.lift_expr(e)).collect(),
-            ),
+            ExprKind::Call(call_expr) => ExprKind::Call(CallExpr {
+                callee: Box::new(self.lift_expr(*call_expr.callee)?),
+                args: call_expr
+                    .args
+                    .into_iter()
+                    .map(|e| self.lift_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+                generic_args: call_expr.generic_args,
+            }),
             ExprKind::Index(arr, idx) => ExprKind::Index(
-                Box::new(self.lift_expr(*arr)),
-                Box::new(self.lift_expr(*idx)),
+                Box::new(self.lift_expr(*arr)?),
+                Box::new(self.lift_expr(*idx)?),
             ),
             ExprKind::Access(expr, field) => {
-                ExprKind::Access(Box::new(self.lift_expr(*expr)), field)
+                ExprKind::Access(Box::new(self.lift_expr(*expr)?), field)
             }
             ExprKind::Ternary { cond, then, r#else } => ExprKind::Ternary {
-                cond: Box::new(self.lift_expr(*cond)),
-                then: Box::new(self.lift_expr(*then)),
-                r#else: Box::new(self.lift_expr(*r#else)),
+                cond: Box::new(self.lift_expr(*cond)?),
+                then: Box::new(self.lift_expr(*then)?),
+                r#else: Box::new(self.lift_expr(*r#else)?),
             },
             ExprKind::Record(fields) => ExprKind::Record(
                 fields
                     .into_iter()
-                    .map(|(n, e)| (n, self.lift_expr(e)))
-                    .collect(),
+                    .map(|(n, e)| Ok((n, self.lift_expr(e)?)))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
-            _ => unreachable!(),
+            ExprKind::StructInstantiation(struct_inst_expr) => {
+                ExprKind::StructInstantiation(StructInstantiationExpr {
+                    name: struct_inst_expr.name,
+                    fields: struct_inst_expr
+                        .fields
+                        .into_iter()
+                        .map(|(n, e)| Ok((n, self.lift_expr(e)?)))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    generic_args: struct_inst_expr.generic_args,
+                })
+            }
+            ExprKind::Tuple(fields) => ExprKind::Tuple(
+                fields
+                    .into_iter()
+                    .map(|e| Ok(self.lift_expr(e)?))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            i => {
+                return Err(Located::new(
+                    SemanticError::InvalidExpressionStatement {
+                        message: format!("Invalid expression during lambda lifting: {}", i),
+                    },
+                    expr.span,
+                ));
+            }
         };
-        Expr {
+        Ok(Expr {
             kind: new_kind,
             ty: expr.ty,
-        }
+            span: expr.span,
+        })
     }
 
-    fn lift_prototype(&mut self, p: Rc<RefCell<Prototype>>) -> Vec<Stmt> {
+    fn lift_prototype(
+        &mut self,
+        p: Rc<RefCell<Prototype>>,
+        span: SimpleSpan,
+    ) -> Result<Vec<Stmt>, Located<SemanticError>> {
         // TODO! if not on top level, if function is defined later will be problems! - name will not be the same more checks are required
-        vec![Stmt::Prototype(p)]
+        Ok(vec![Stmt {
+            kind: StmtKind::Prototype(p),
+            span,
+        }])
     }
 
-    fn lift_function(&mut self, f: Rc<RefCell<Function>>) -> Vec<Stmt> {
+    fn lift_function(
+        &mut self,
+        f: Rc<RefCell<Function>>,
+    ) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut func = f.borrow_mut();
         let old_name = func.prototype.name.clone();
         let new_name = self.generate_unique_name(&func.prototype.name);
 
-        let lifted_body = self.lift_stmts(&mut func.body);
+        let free_variables = self.find_free_variables(&func);
+
+        self.symbol_table.enter_scope();
+        for (name, ty) in &func.prototype.args {
+            self.symbol_table.add_symbol(*name, ty.clone());
+        }
+        let lifted_body = self.lift_stmts(&mut func.body)?;
+        self.symbol_table.exit_scope();
 
         func.body = lifted_body;
         func.prototype.name = new_name;
 
-        self.lifted_functions
-            .insert(old_name, Rc::new(RefCell::new(func.clone())));
-        Vec::new()
+        self.add_captured_variables_to_prototype(&mut func.prototype, &free_variables);
+
+        self.lifted_functions.insert(
+            old_name,
+            (Rc::new(RefCell::new(func.clone())), free_variables),
+        );
+        Ok(Vec::new())
     }
 
-    fn replace_function(&self, function: &Rc<RefCell<Function>>) {
-        let mut function = function.borrow_mut();
-        function.body = self.replace_stmts(&mut function.body);
+    fn find_free_variables(&self, function: &Function) -> Vec<TypedIdentifier> {
+        let mut free_vars = HashSet::new();
+        let mut defined_vars = HashSet::new();
+
+        for (name, _) in &function.prototype.args {
+            defined_vars.insert(*name);
+        }
+
+        self.find_free_variables_in_stmts(&function.body, &mut free_vars, &mut defined_vars);
+
+        free_vars.into_iter().collect()
     }
 
-    fn replace_stmt(&self, stmt: Stmt) -> Vec<Stmt> {
-        match stmt {
-            Stmt::If {
+    fn find_free_variables_in_stmts(
+        &self,
+        stmts: &[Stmt],
+        free_vars: &mut HashSet<TypedIdentifier>,
+        defined_vars: &mut HashSet<Symbol>,
+    ) {
+        for stmt in stmts {
+            self.find_free_variables_in_stmt(stmt, free_vars, defined_vars);
+        }
+    }
+
+    fn find_free_variables_in_stmt(
+        &self,
+        stmt: &Stmt,
+        free_vars: &mut HashSet<TypedIdentifier>,
+        defined_vars: &mut HashSet<Symbol>,
+    ) {
+        match &stmt.kind {
+            StmtKind::VarDecl(name, _, _, expr) => {
+                if let Some(expr) = expr {
+                    self.find_free_variables_in_expr(expr, free_vars, defined_vars);
+                }
+                defined_vars.insert(*name);
+            }
+            StmtKind::Expr(expr) => self.find_free_variables_in_expr(expr, free_vars, defined_vars),
+            StmtKind::If { cond, body, r#else } => {
+                self.find_free_variables_in_expr(cond, free_vars, defined_vars);
+                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+                if let Some(r#else) = r#else {
+                    self.find_free_variables_in_stmt(r#else, free_vars, defined_vars);
+                }
+            }
+            StmtKind::While(cond, body) => {
+                self.find_free_variables_in_expr(cond, free_vars, defined_vars);
+                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                inc,
+                body,
+            } => {
+                self.find_free_variables_in_stmt(init, free_vars, defined_vars);
+                self.find_free_variables_in_expr(cond, free_vars, defined_vars);
+                self.find_free_variables_in_expr(inc, free_vars, defined_vars);
+                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+            }
+            StmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    self.find_free_variables_in_expr(expr, free_vars, defined_vars);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn find_free_variables_in_expr(
+        &self,
+        expr: &Expr,
+        free_vars: &mut HashSet<TypedIdentifier>,
+        defined_vars: &mut HashSet<Symbol>,
+    ) {
+        match &expr.kind {
+            ExprKind::Variable(name) => {
+                if !defined_vars.contains(name) {
+                    if let Some(ty) = self.symbol_table.lookup(name) {
+                        free_vars.insert((*name, ty.clone()));
+                    }
+                }
+            }
+            ExprKind::BinOp(op) => {
+                self.find_free_variables_in_expr(&op.lhs, free_vars, defined_vars);
+                self.find_free_variables_in_expr(&op.rhs, free_vars, defined_vars);
+            }
+            ExprKind::UnaryOp(op) => {
+                self.find_free_variables_in_expr(&op.rhs, free_vars, defined_vars);
+            }
+            ExprKind::Call(call_expr) => {
+                self.find_free_variables_in_expr(&call_expr.callee, free_vars, defined_vars);
+                for arg in call_expr.args.iter() {
+                    self.find_free_variables_in_expr(arg, free_vars, defined_vars);
+                }
+            }
+            ExprKind::Index(array, index) => {
+                self.find_free_variables_in_expr(array, free_vars, defined_vars);
+                self.find_free_variables_in_expr(index, free_vars, defined_vars);
+            }
+            ExprKind::Ternary { cond, then, r#else } => {
+                self.find_free_variables_in_expr(cond, free_vars, defined_vars);
+                self.find_free_variables_in_expr(then, free_vars, defined_vars);
+                self.find_free_variables_in_expr(r#else, free_vars, defined_vars);
+            }
+            ExprKind::StructInstantiation(struct_inst_expr) => {
+                for (_, value) in struct_inst_expr.fields.iter() {
+                    self.find_free_variables_in_expr(value, free_vars, defined_vars);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn add_captured_variables_to_prototype(
+        &self,
+        prototype: &mut Prototype,
+        free_variables: &[(Symbol, Type)],
+    ) {
+        for (name, ty) in free_variables {
+            prototype.args.insert(0, (*name, ty.clone()));
+        }
+    }
+
+    fn replace_function(
+        &self,
+        function: &(Rc<RefCell<Function>>, Vec<TypedIdentifier>),
+    ) -> Result<(), Located<SemanticError>> {
+        let mut function = function.0.borrow_mut();
+        function.body = self.replace_stmts(&mut function.body)?;
+        Ok(())
+    }
+
+    fn replace_stmt(&self, stmt: Stmt) -> Result<Vec<Stmt>, Located<SemanticError>> {
+        match stmt.kind {
+            StmtKind::If {
                 cond,
                 mut body,
                 r#else,
             } => {
-                let replaced_cond = self.replace_expr(cond);
-                let replaced_body = self.replace_stmts(&mut body);
-                let replaced_else = r#else.map(|e| Box::new(self.replace_stmt(*e).pop().unwrap()));
-                vec![Stmt::If {
-                    cond: replaced_cond,
-                    body: replaced_body,
-                    r#else: replaced_else,
-                }]
+                let replaced_cond = self.replace_expr(cond)?;
+                let replaced_body = self.replace_stmts(&mut body)?;
+                let replaced_else = r#else.map_or(Ok(None), |e| {
+                    Ok(Some(Box::new(self.replace_stmt(*e)?.pop().unwrap())))
+                })?;
+                Ok(vec![Stmt {
+                    kind: StmtKind::If {
+                        cond: replaced_cond,
+                        body: replaced_body,
+                        r#else: replaced_else,
+                    },
+                    span: stmt.span,
+                }])
             }
-            Stmt::Else(mut stmts) => {
-                vec![Stmt::Else(self.replace_stmts(&mut stmts))]
+            StmtKind::Else(mut stmts) => Ok(vec![Stmt {
+                kind: StmtKind::Else(self.replace_stmts(&mut stmts)?),
+                span: stmt.span,
+            }]),
+            StmtKind::Return(expr) => Ok(vec![Stmt {
+                kind: StmtKind::Return(expr.map(|e| self.replace_expr(e)).transpose()?),
+                span: stmt.span,
+            }]),
+            StmtKind::While(cond, mut body) => {
+                let replaced_cond = self.replace_expr(cond)?;
+                let replaced_body = self.replace_stmts(&mut body)?;
+                Ok(vec![Stmt {
+                    kind: StmtKind::While(replaced_cond, replaced_body),
+                    span: stmt.span,
+                }])
             }
-            Stmt::Return(expr) => {
-                vec![Stmt::Return(expr.map(|e| self.replace_expr(e)))]
-            }
-            Stmt::While(cond, mut body) => {
-                let replaced_cond = self.replace_expr(cond);
-                let replaced_body = self.replace_stmts(&mut body);
-                vec![Stmt::While(replaced_cond, replaced_body)]
-            }
-            Stmt::For {
+            StmtKind::For {
                 init,
                 cond,
                 inc,
                 mut body,
             } => {
-                let replaced_init = Box::new(self.replace_stmt(*init).pop().unwrap());
-                let replaced_cond = self.replace_expr(cond);
-                let replaced_inc = self.replace_expr(inc);
-                let replaced_body = self.replace_stmts(&mut body);
-                vec![Stmt::For {
-                    init: replaced_init,
-                    cond: replaced_cond,
-                    inc: replaced_inc,
-                    body: replaced_body,
-                }]
+                let replaced_init = Box::new(self.replace_stmt(*init)?.pop().unwrap());
+                let replaced_cond = self.replace_expr(cond)?;
+                let replaced_inc = self.replace_expr(inc)?;
+                let replaced_body = self.replace_stmts(&mut body)?;
+                Ok(vec![Stmt {
+                    kind: StmtKind::For {
+                        init: replaced_init,
+                        cond: replaced_cond,
+                        inc: replaced_inc,
+                        body: replaced_body,
+                    },
+                    span: stmt.span,
+                }])
             }
-            Stmt::Break | Stmt::Continue => vec![stmt],
-            Stmt::VarDecl(name, mutable, ty, expr) => {
-                vec![Stmt::VarDecl(
+            StmtKind::Break | StmtKind::Continue => Ok(vec![stmt]),
+            StmtKind::VarDecl(name, mutable, ty, expr) => Ok(vec![Stmt {
+                kind: StmtKind::VarDecl(
                     name,
                     mutable,
                     ty,
-                    expr.map(|e| self.replace_expr(e)),
-                )]
-            }
-            Stmt::Expr(expr) => vec![Stmt::Expr(self.replace_expr(expr))],
-            Stmt::Prototype(_) => vec![stmt],
-            _ => unreachable!(),
+                    expr.map(|e| self.replace_expr(e)).transpose()?,
+                ),
+                span: stmt.span,
+            }]),
+            StmtKind::Expr(expr) => Ok(vec![Stmt {
+                kind: StmtKind::Expr(self.replace_expr(expr)?),
+                span: stmt.span,
+            }]),
+            StmtKind::Fn(_)
+            | StmtKind::Prototype(_)
+            | StmtKind::Struct(_)
+            | StmtKind::Type(..)
+            | StmtKind::ExternBlock(_)
+            | StmtKind::GlobalDecl(_) => Ok(vec![stmt]),
+            _ => Err(Located::new(
+                SemanticError::InvalidStatement {
+                    message: "Invalid statement during lambda lifting replacement".to_string(),
+                },
+                stmt.span,
+            )),
         }
     }
-    fn replace_stmts(&self, stmts: &mut Vec<Stmt>) -> Vec<Stmt> {
+    fn replace_stmts(&self, stmts: &mut Vec<Stmt>) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut new_stmts = Vec::new();
         for stmt in stmts.drain(..) {
-            new_stmts.extend(self.replace_stmt(stmt));
+            new_stmts.extend(self.replace_stmt(stmt)?);
         }
-        new_stmts
+        Ok(new_stmts)
     }
 
-    fn replace_call(&self, func: Box<Expr>, args: Vec<Expr>) -> ExprKind {
+    fn replace_call(
+        &self,
+        func: Box<Expr>,
+        args: Vec<Expr>,
+        generic_args: Option<Vec<Type>>,
+    ) -> Result<ExprKind, Located<SemanticError>> {
         let old_name = match &func.kind {
             ExprKind::Variable(n) => n,
-            _ => unreachable!(),
+            ExprKind::Access(composite, _) => {
+                // If it's an access, we need to replace the composite part
+                // and then use the method name as the 'old_name' for lookup.
+                // The actual lifting will happen for the function itself.
+                return self.replace_call(composite.clone(), args, generic_args);
+            }
+            _ => {
+                return Err(Located::new(
+                    SemanticError::InvalidCallExpression {
+                        message: "Invalid callee in replace_call".to_string(),
+                    },
+                    SimpleSpan::new(0, 0, self.file_id),
+                ));
+            }
         };
 
-        if let Some(function) = self.lifted_functions.get(old_name) {
+        if let Some((function, free_variables)) = self.lifted_functions.get(old_name) {
             let new_name = { function.borrow().prototype.name };
 
             let new_callee = Expr {
                 kind: ExprKind::Variable(new_name),
-                ty: func.ty,
+                ty: func.ty.clone(),
+                span: func.span,
             };
 
-            let args = args.into_iter().map(|a| self.replace_expr(a)).collect();
+            let mut new_args = Vec::new();
+            for (name, ty) in free_variables {
+                new_args.push(Expr {
+                    kind: ExprKind::Variable(*name),
+                    ty: ty.clone(),
+                    span: func.span,
+                });
+            }
 
-            ExprKind::Call(Box::new(new_callee), args)
+            let args = args
+                .into_iter()
+                .map(|a| self.replace_expr(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            new_args.extend(args);
+
+            Ok(ExprKind::Call(CallExpr {
+                callee: Box::new(new_callee),
+                args: new_args,
+                generic_args,
+            }))
         } else {
             // must be an external function or something
-            ExprKind::Call(func, args)
+            Ok(ExprKind::Call(CallExpr {
+                callee: func,
+                args,
+                generic_args,
+            }))
         }
     }
 
-    fn replace_expr(&self, expr: Expr) -> Expr {
+    fn replace_expr(&self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
-            ExprKind::Array(exprs) => {
-                ExprKind::Array(exprs.into_iter().map(|e| self.replace_expr(e)).collect())
-            }
+            ExprKind::Array(exprs) => ExprKind::Array(
+                exprs
+                    .into_iter()
+                    .map(|e| self.replace_expr(e))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
             ExprKind::UnaryOp(mut op) => {
-                op.rhs = Box::new(self.replace_expr(*op.rhs));
+                op.rhs = Box::new(self.replace_expr(*op.rhs)?);
                 ExprKind::UnaryOp(op)
             }
             ExprKind::BinOp(mut op) => {
-                op.lhs = Box::new(self.replace_expr(*op.lhs));
-                op.rhs = Box::new(self.replace_expr(*op.rhs));
+                op.lhs = Box::new(self.replace_expr(*op.lhs)?);
+                op.rhs = Box::new(self.replace_expr(*op.rhs)?);
                 ExprKind::BinOp(op)
             }
-            ExprKind::Call(func, args) => self.replace_call(func, args),
+            ExprKind::Call(call_expr) => {
+                self.replace_call(call_expr.callee, call_expr.args, call_expr.generic_args)?
+            }
             ExprKind::Index(arr, idx) => ExprKind::Index(
-                Box::new(self.replace_expr(*arr)),
-                Box::new(self.replace_expr(*idx)),
+                Box::new(self.replace_expr(*arr)?),
+                Box::new(self.replace_expr(*idx)?),
             ),
             ExprKind::Access(expr, field) => {
-                ExprKind::Access(Box::new(self.replace_expr(*expr)), field)
+                ExprKind::Access(Box::new(self.replace_expr(*expr)?), field)
             }
             ExprKind::Ternary { cond, then, r#else } => ExprKind::Ternary {
-                cond: Box::new(self.replace_expr(*cond)),
-                then: Box::new(self.replace_expr(*then)),
-                r#else: Box::new(self.replace_expr(*r#else)),
+                cond: Box::new(self.replace_expr(*cond)?),
+                then: Box::new(self.replace_expr(*then)?),
+                r#else: Box::new(self.replace_expr(*r#else)?),
             },
             ExprKind::Record(fields) => ExprKind::Record(
                 fields
                     .into_iter()
-                    .map(|(n, e)| (n, self.replace_expr(e)))
-                    .collect(),
+                    .map(|(n, e)| Ok((n, self.replace_expr(e)?)))
+                    .collect::<Result<Vec<_>, _>>()?,
             ),
-            _ => unreachable!(),
+            ExprKind::StructInstantiation(struct_inst_expr) => {
+                ExprKind::StructInstantiation(StructInstantiationExpr {
+                    name: struct_inst_expr.name,
+                    fields: struct_inst_expr
+                        .fields
+                        .into_iter()
+                        .map(|(n, e)| Ok((n, self.replace_expr(e)?)))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    generic_args: struct_inst_expr.generic_args,
+                })
+            }
+            ExprKind::Tuple(fields) => ExprKind::Tuple(
+                fields
+                    .into_iter()
+                    .map(|e| Ok(self.replace_expr(e)?))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => {
+                return Err(Located::new(
+                    SemanticError::InvalidExpressionStatement {
+                        message: "Invalid expression during lambda lifting replacement".to_string(),
+                    },
+                    SimpleSpan::new(0, 0, self.file_id),
+                ));
+            }
         };
-        Expr {
+        Ok(Expr {
             kind: new_kind,
             ty: expr.ty,
-        }
+            span: expr.span,
+        })
     }
 
     fn generate_unique_name(&mut self, base_name: &Symbol) -> Symbol {
@@ -312,7 +648,7 @@ impl LambdaLifter {
         Symbol::intern(&new_name)
     }
 }
-pub fn lambda_lift(ast: &mut Vec<Stmt>) {
-    let mut lifter = LambdaLifter::new();
-    lifter.lift_ast(ast);
+pub fn lambda_lift(ast: &mut Vec<Stmt>, file_id: FileId) -> Result<(), Located<SemanticError>> {
+    let mut lifter = LambdaLifter::new(file_id);
+    lifter.lift_ast(ast)
 }

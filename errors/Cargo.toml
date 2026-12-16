@@ -1,0 +1,8 @@
+[package]
+name = "errors"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ariadne = { version = "0.5.1", features = ["auto-color"] }
+thiserror = "1.0.63"

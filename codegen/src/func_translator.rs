@@ -9,6 +9,7 @@ use syntax::ast;
 use syntax::ty;
 
 use crate::*;
+use errors::{CodegenError, FileId, Located, SimpleSpan};
 
 pub(crate) struct FunctionTranslator<'a> {
     module: &'a mut ObjectModule,
@@ -20,6 +21,7 @@ pub(crate) struct FunctionTranslator<'a> {
     global_vars: &'a GlobalVars,
     ptr_type: Type,
     variable_id: usize,
+    file_id: FileId,
 }
 
 impl<'a> FunctionTranslator<'a> {
@@ -29,6 +31,7 @@ impl<'a> FunctionTranslator<'a> {
         fn_env: &'a FuncEnv,
         global_env: &'a mut GlobalEnv,
         global_vars: &'a GlobalVars,
+        file_id: FileId,
     ) -> Self {
         let ptr_type = module.target_config().pointer_type();
         Self {
@@ -41,10 +44,11 @@ impl<'a> FunctionTranslator<'a> {
             global_vars,
             ptr_type,
             variable_id: 0,
+            file_id,
         }
     }
 
-    pub fn translate_func(mut self, func: &ast::Function) -> Result<(), CompileError> {
+    pub fn translate_func(mut self, func: &ast::Function) -> Result<(), Located<CodegenError>> {
         let func_entry = self.builder.create_block();
 
         self.builder
@@ -66,39 +70,63 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_decl(&mut self, decl: &ast::Stmt) -> Result<(), CompileError> {
-        match &decl {
-            ast::Stmt::If { cond, body, r#else } => {
+    fn translate_decl(&mut self, decl: &ast::Stmt) -> Result<(), Located<CodegenError>> {
+        match &decl.kind {
+            ast::StmtKind::If { cond, body, r#else } => {
                 self.translate_if_else(cond, body, &r#else.as_ref().map(|b| *b.clone()))
             }
-            ast::Stmt::Return(expr) => self.translate_return(expr),
-            ast::Stmt::While(cond, body) => self.translate_while(cond, body),
-            ast::Stmt::For {
+            ast::StmtKind::Return(expr) => self.translate_return(expr),
+            ast::StmtKind::While(cond, body) => self.translate_while(cond, body),
+            ast::StmtKind::For {
                 init,
                 cond,
                 inc,
                 body,
             } => self.translate_for(init, cond, inc, body),
-            ast::Stmt::Break => self.translate_break(),
-            ast::Stmt::Continue => todo!(),
-            ast::Stmt::VarDecl(var_name, _, _, value) => {
-                self.translate_let(var_name, value.as_ref().unwrap())
+            ast::StmtKind::Break => self.translate_break(),
+            ast::StmtKind::Continue => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: "Continue statement not supported".to_string(),
+                    },
+                    decl.span,
+                ))
             }
-            ast::Stmt::Expr(expr) => {
+            ast::StmtKind::VarDecl(var_name, _, _, value) => self.translate_let(
+                var_name,
+                value.as_ref().ok_or_else(|| {
+                    Located::new(
+                        CodegenError::UnsupportedOperation {
+                            message: "Variable declaration without value not supported".to_string(),
+                        },
+                        decl.span,
+                    )
+                })?,
+            ),
+            ast::StmtKind::Expr(expr) => {
                 self.translate_expr(expr)?;
                 Ok(())
             }
-            i => unreachable!("Should not reach codegen in this state! Found: {:?}", i),
+            i => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Unsupported statement: {:?}", i),
+                    },
+                    decl.span,
+                ))
+            }
         }
     }
 
-    fn translate_expr(&mut self, expr: &ast::Expr) -> Result<Value, CompileError> {
-        if !expr.ty.is_complete() {
-            return Err(CompileError::SemanticProcessingFailure(format!(
-                "Expr, {:?}, should not reach codegen in this state!",
-                expr
-            )));
-        }
+    fn translate_expr(&mut self, expr: &ast::Expr) -> Result<Value, Located<CodegenError>> {
+        // if !expr.ty.is_complete() {
+        //     return Err(Located::new(
+        //         CodegenError::SemanticProcessingFailure {
+        //             message: format!("Expr, {:?}, should not reach codegen in this state!", expr),
+        //         },
+        //         expr.span,
+        //     ));
+        // }
 
         match &expr.kind {
             ast::ExprKind::BinOp(binop) => self.translate_binop(binop),
@@ -111,28 +139,53 @@ impl<'a> FunctionTranslator<'a> {
                 if self.global_vars.contains_key(var) {
                     let value = self.get_global_value_ptr(var, &expr.ty)?;
                     Ok(self.builder.ins().load(
-                        translate_ty(&expr.ty, self.module)?.unwrap(),
+                        translate_ty(&expr.ty, self.module, self.file_id)?.unwrap(),
                         MemFlags::new(),
                         value,
                         0,
                     ))
                 } else {
-                    let var = self.value_env.lookup(var).unwrap();
+                    let var = self.value_env.lookup(var).ok_or_else(|| {
+                        Located::new(
+                            CodegenError::UndefinedVariable {
+                                name: var.to_string(),
+                            },
+                            expr.span,
+                        )
+                    })?;
                     Ok(self.builder.use_var(*var))
                 }
             }
             ast::ExprKind::Access(lvalue, field) => self.translate_field_access(lvalue, field),
             ast::ExprKind::Index(lvalue, index) => self.translate_index(lvalue, index),
-            ast::ExprKind::Array(..) => todo!("Will use std implemented vector in future."),
-            ast::ExprKind::Ternary { .. } => todo!(),
-            i => Err(CompileError::SemanticProcessingFailure(format!(
-                "Expr, {:?}, should not reach codegen in this state!",
-                i
-            ))),
+            ast::ExprKind::Array(..) => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: "Array expressions not supported".to_string(),
+                    },
+                    expr.span,
+                ))
+            }
+            ast::ExprKind::Ternary { .. } => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: "Ternary expressions not supported".to_string(),
+                    },
+                    expr.span,
+                ))
+            }
+            i => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Unsupported expression: {:?}", i),
+                    },
+                    expr.span,
+                ))
+            }
         }
     }
 
-    fn translate_binop(&mut self, binop: &ast::BinOpExpr) -> Result<Value, CompileError> {
+    fn translate_binop(&mut self, binop: &ast::BinOpExpr) -> Result<Value, Located<CodegenError>> {
         match binop.op {
             ast::BinOp::Add
             | ast::BinOp::Sub
@@ -149,7 +202,14 @@ impl<'a> FunctionTranslator<'a> {
                     ast::BinOp::Mul => Ok(self.builder.ins().imul(lhs_value, rhs_value)),
                     ast::BinOp::Div => Ok(self.builder.ins().sdiv(lhs_value, rhs_value)),
                     ast::BinOp::Mod => Ok(self.builder.ins().srem(lhs_value, rhs_value)),
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: "Unsupported binary operation".to_string(),
+                            },
+                            SimpleSpan::new(0, 0, self.file_id),
+                        ))
+                    }
                 }
             }
 
@@ -170,7 +230,14 @@ impl<'a> FunctionTranslator<'a> {
                     ast::BinOp::Le => IntCC::SignedLessThanOrEqual,
                     ast::BinOp::Gt => IntCC::SignedGreaterThan,
                     ast::BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: "Unsupported comparison operation".to_string(),
+                            },
+                            SimpleSpan::new(0, 0, self.file_id),
+                        ))
+                    }
                 };
 
                 Ok(self.builder.ins().icmp(cmp_flag, lhs_value, rhs_value))
@@ -187,7 +254,10 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    fn translate_unop(&mut self, unaryop: &ast::UnaryOpExpr) -> Result<Value, CompileError> {
+    fn translate_unop(
+        &mut self,
+        unaryop: &ast::UnaryOpExpr,
+    ) -> Result<Value, Located<CodegenError>> {
         let rhs = self.translate_expr(&unaryop.rhs)?;
         match unaryop.op {
             ast::UnaryOp::Neg => Ok(self.builder.ins().ineg(rhs)),
@@ -199,10 +269,10 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    fn translate_literal(&mut self, lit: &ast::Literal) -> Result<Value, CompileError> {
+    fn translate_literal(&mut self, lit: &ast::Literal) -> Result<Value, Located<CodegenError>> {
         Ok(match lit {
             ast::Literal::Int(i) => self.builder.ins().iconst(self.ptr_type, *i),
-            ast::Literal::Float(i) => self.builder.ins().f64const(*i),
+            ast::Literal::Float(i) => self.builder.ins().f64const(i.into_inner()),
             ast::Literal::Nil => self.null(),
             ast::Literal::Str(s) => {
                 let str_ptr = self.global_env.entry(Symbol::intern(s)).or_insert_with(|| {
@@ -219,7 +289,7 @@ impl<'a> FunctionTranslator<'a> {
                 self.builder.ins().global_value(self.ptr_type, *str_ptr)
             }
             ast::Literal::Bool(b) => self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
-            ast::Literal::Char(c) => self.builder.ins().iconst(types::I8, *c as i64),
+            // ast::Literal::Char(c) => self.builder.ins().iconst(types::I8, *c as i64),
         })
     }
 
@@ -227,7 +297,7 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         callee: &ast::Expr,
         args: &[ast::Expr],
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let mut arg_values = Vec::new();
         for arg in args {
             arg_values.push(self.translate_expr(arg)?);
@@ -235,15 +305,24 @@ impl<'a> FunctionTranslator<'a> {
 
         let func_name = match &callee.kind {
             ast::ExprKind::Variable(v) => v,
-            i => panic!("Found: {:?}", i),
+            i => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Unsupported callee: {:?}", i),
+                    },
+                    SimpleSpan::new(0, 0, self.file_id),
+                ))
+            }
         };
 
-        let func_id = self
-            .fn_env
-            .get(func_name)
-            .expect(
-                &format!("Could not find function with name in codegen, function name {}. Fault: semantic processing stage.", func_name.as_str())
-            );
+        let func_id = self.fn_env.get(func_name).ok_or_else(|| {
+            Located::new(
+                CodegenError::UndefinedFunction {
+                    name: func_name.to_string(),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )
+        })?;
         let func_ref = self
             .module
             .declare_func_in_func(*func_id, &mut self.builder.func);
@@ -255,7 +334,10 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    fn translate_record(&mut self, fields: &[(Symbol, ast::Expr)]) -> Result<Value, CompileError> {
+    fn translate_record(
+        &mut self,
+        fields: &[(Symbol, ast::Expr)],
+    ) -> Result<Value, Located<CodegenError>> {
         let size = (fields.len() * self.ptr_type.bytes() as usize) as i64;
 
         let align_bytes = self.ptr_type.bytes();
@@ -285,7 +367,7 @@ impl<'a> FunctionTranslator<'a> {
         cond: &ast::Expr,
         then: &Vec<ast::Stmt>,
         else_: &Option<ast::Stmt>,
-    ) -> Result<(), CompileError> {
+    ) -> Result<(), Located<CodegenError>> {
         let then_bb = self.builder.create_block();
         let else_bb = self.builder.create_block();
         let merge_bb = self.builder.create_block();
@@ -307,9 +389,17 @@ impl<'a> FunctionTranslator<'a> {
 
         self.builder.switch_to_block(else_bb);
 
-        if let Some(ast::Stmt::If { cond, body, r#else }) = else_ {
+        if let Some(ast::Stmt {
+            kind: ast::StmtKind::If { cond, body, r#else },
+            span,
+        }) = else_
+        {
             self.translate_if_else(cond, body, &r#else.as_ref().map(|b| *b.clone()))?;
-        } else if let Some(ast::Stmt::Else(body)) = else_ {
+        } else if let Some(ast::Stmt {
+            kind: ast::StmtKind::Else(body),
+            span,
+        }) = else_
+        {
             for decl in body {
                 self.translate_decl(decl)?;
             }
@@ -326,7 +416,7 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         cond: &ast::Expr,
         body: &Vec<ast::Stmt>,
-    ) -> Result<(), CompileError> {
+    ) -> Result<(), Located<CodegenError>> {
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
         let end_bb = self.builder.create_block();
@@ -361,7 +451,7 @@ impl<'a> FunctionTranslator<'a> {
         cond: &ast::Expr,
         inc: &ast::Expr,
         body: &Vec<ast::Stmt>,
-    ) -> Result<(), CompileError> {
+    ) -> Result<(), Located<CodegenError>> {
         self.value_env.enter_scope();
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
@@ -398,7 +488,11 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_let(&mut self, var_name: &Symbol, value: &ast::Expr) -> Result<(), CompileError> {
+    fn translate_let(
+        &mut self,
+        var_name: &Symbol,
+        value: &ast::Expr,
+    ) -> Result<(), Located<CodegenError>> {
         self.value_env.enter_scope();
         let var = self.new_variable(*var_name);
         let val = self.translate_expr(&value)?;
@@ -409,8 +503,15 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_break(&mut self) -> Result<(), CompileError> {
-        let end_bb = self.loop_env.last().unwrap();
+    fn translate_break(&mut self) -> Result<(), Located<CodegenError>> {
+        let end_bb = self.loop_env.last().ok_or_else(|| {
+            Located::new(
+                CodegenError::UnsupportedOperation {
+                    message: "Break statement outside of loop".to_string(),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )
+        })?;
         self.builder.ins().jump(*end_bb, &[]);
 
         let new_bb = self.builder.create_block();
@@ -425,7 +526,7 @@ impl<'a> FunctionTranslator<'a> {
         lhs: &ast::Expr,
         rhs: &ast::Expr,
         is_and: bool,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let b1 = self.builder.create_block();
         let merge_bb = self.builder.create_block();
 
@@ -460,9 +561,9 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         lvalue: &ast::Expr,
         field: &Symbol,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let p = self.translate_expr(lvalue)?;
-        let offset = self.offset_of_record(lvalue, field);
+        let offset = self.offset_of_record(lvalue, field)?;
         Ok(self
             .builder
             .ins()
@@ -473,7 +574,7 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         lvalue: &ast::Expr,
         index: &ast::Expr,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let p = self.pointer_of_indexed_array(lvalue, index)?;
         Ok(self
             .builder
@@ -486,12 +587,19 @@ impl<'a> FunctionTranslator<'a> {
         lhs: &ast::Expr,
         op: &ast::BinOp,
         rhs: &ast::Expr,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let rhs = self.translate_expr(rhs)?;
 
         match &op {
             ast::BinOp::Assign => {}
-            _ => todo!("Do the different assignment types"),
+            _ => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Unsupported assignment operation: {:?}", op),
+                    },
+                    SimpleSpan::new(0, 0, self.file_id),
+                ))
+            }
         };
 
         match &lhs.kind {
@@ -500,13 +608,20 @@ impl<'a> FunctionTranslator<'a> {
                     let value = self.get_global_value_ptr(name, &lhs.ty)?;
                     self.builder.ins().store(MemFlags::new(), rhs, value, 0);
                 } else {
-                    let var = self.value_env.lookup(name).unwrap();
+                    let var = self.value_env.lookup(name).ok_or_else(|| {
+                        Located::new(
+                            CodegenError::UndefinedVariable {
+                                name: name.to_string(),
+                            },
+                            SimpleSpan::new(0, 0, self.file_id),
+                        )
+                    })?;
                     self.builder.def_var(*var, rhs);
                 }
             }
             ast::ExprKind::Access(lvalue, field) => {
                 let p = self.translate_expr(lvalue)?;
-                let offset = self.offset_of_record(lvalue, field);
+                let offset = self.offset_of_record(lvalue, field)?;
                 self.builder.ins().store(MemFlags::new(), rhs, p, offset);
             }
             ast::ExprKind::Index(lvalue, index) => {
@@ -514,12 +629,19 @@ impl<'a> FunctionTranslator<'a> {
                 self.builder.ins().store(MemFlags::new(), rhs, p, 0);
             }
 
-            _ => unreachable!(),
+            i => {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Unsupported assignment target: {:?}", i),
+                    },
+                    SimpleSpan::new(0, 0, self.file_id),
+                ))
+            }
         }
         Ok(rhs)
     }
 
-    fn translate_return(&mut self, expr: &Option<ast::Expr>) -> Result<(), CompileError> {
+    fn translate_return(&mut self, expr: &Option<ast::Expr>) -> Result<(), Located<CodegenError>> {
         let value = if let Some(expr) = expr {
             vec![self.translate_expr(expr)?]
         } else {
@@ -535,23 +657,30 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         symbol: &Symbol,
         ty: &ty::Type,
-    ) -> Result<Value, CompileError> {
-        let var_memory = self.global_vars.get(symbol).unwrap();
+    ) -> Result<Value, Located<CodegenError>> {
+        let var_memory = self.global_vars.get(symbol).ok_or_else(|| {
+            Located::new(
+                CodegenError::UndefinedVariable {
+                    name: symbol.to_string(),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )
+        })?;
 
         let global_ptr = self
             .module
             .declare_data_in_func(*var_memory, self.builder.func);
-        Ok(self
-            .builder
-            .ins()
-            .global_value(translate_ty(ty, self.module)?.unwrap(), global_ptr))
+        Ok(self.builder.ins().global_value(
+            translate_ty(ty, self.module, self.file_id)?.unwrap(),
+            global_ptr,
+        ))
     }
 
     fn pointer_of_indexed_array(
         &mut self,
         arr: &ast::Expr,
         index: &ast::Expr,
-    ) -> Result<Value, CompileError> {
+    ) -> Result<Value, Located<CodegenError>> {
         let lvalue = self.translate_expr(arr)?;
         let index = self.translate_expr(index)?;
         let offset = self
@@ -561,13 +690,26 @@ impl<'a> FunctionTranslator<'a> {
         Ok(self.builder.ins().iadd(lvalue, offset))
     }
 
-    fn offset_of_record(&self, lvalue: &ast::Expr, field: &Symbol) -> i32 {
-        let record_field = &lvalue.ty.composite_field_unchecked();
-        let offset = record_field
-            .iter()
-            .position(|(name, _, _)| *name == *field)
-            .unwrap();
-        (offset * self.ptr_type.bytes() as usize) as i32
+    fn offset_of_record(
+        &self,
+        lvalue: &ast::Expr,
+        field: &Symbol,
+    ) -> Result<i32, Located<CodegenError>> {
+        todo!()
+        // let record_field = &lvalue.ty.composite_field_unchecked();
+        // let offset = record_field
+        //     .iter()
+        //     .position(|(name, _, _)| *name == *field)
+        //     .ok_or_else(|| {
+        //         Located::new(
+        //             CodegenError::FieldNotFound {
+        //                 struct_name: lvalue.ty.to_string(),
+        //                 field_name: field.to_string(),
+        //             },
+        //             SimpleSpan::new(0, 0, self.file_id),
+        //         )
+        //     })?;
+        // Ok((offset * self.ptr_type.bytes() as usize) as i32)
     }
 
     fn new_variable(&mut self, name: Symbol) -> Variable {
