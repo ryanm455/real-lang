@@ -72,6 +72,52 @@ The compiler checks the body even if nobody calls the function. Replacing `value
 
 Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only examples/read.rl`. Remove `: Read` from the struct declaration to see the constraint error.
 
+## Generic instance methods
+
+A method can use the struct’s type parameter and introduce another one of its own. `Self` refers to the enclosing specialization.
+
+```real-lang
+struct Box<T> {
+    let item: T;
+
+    pub fn replace<U>(self: Self, value: U) -> Box<U> {
+        ret new Box { item: value };
+    }
+}
+
+let number = new Box { item: 43 };
+let flag = number.replace(true);
+let again = flag.replace::<Int>(43);
+```
+
+The receiver determines `T`. The argument determines `U` in the first call. The second call supplies `U` explicitly. A method can declare a bound such as `U: Read`.
+
+## Associated types and subscripts
+
+The standard [Collection protocol](std/protocol.rl) requires `type Element;` and a method named `[]`. This [constant collection](examples/collection.rl) returns the same value at every index.
+
+```real-lang
+struct Constant<T>: Collection {
+    let value: T;
+    type Element = T;
+
+    pub fn [](self: Constant<T>, index: Int) -> Element {
+        ret self.value;
+    }
+}
+
+fn first<C: Collection>(items: C) -> C.Element {
+    ret items[0];
+}
+
+let numbers = new Constant { value: 43 };
+let flags = new Constant { value: true };
+let number = first(numbers);
+let flag = first(flags);
+```
+
+Inside the struct, `Element` and `Self.Element` name the same type. In `first`, the result depends on the caller’s collection. `Constant<Int>.Element` resolves to `Int` and `Constant<Bool>.Element` resolves to `Bool`. Each implementation defines which indices are valid.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.

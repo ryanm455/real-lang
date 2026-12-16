@@ -426,3 +426,170 @@ check(c.n, flag());
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn collection_subscript_returns_the_specialized_element() {
+    let source = include_str!("../../examples/collection.rl");
+    check(
+        &format!(
+            r#"{source}
+extern fn check(n: Int, b: Bool);
+let n: Constant<Int>.Element = number;
+let b: Constant<Bool>.Element = flags[1];
+check(n, b);
+check(numbers[0], flag);
+"#
+        ),
+        None,
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn method_type_arguments_extend_the_receiver_arguments() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+struct Box<T> {
+    let item: T;
+    type Element = T;
+    pub fn replace<U>(self: Self, value: U) -> Box<U> {
+        ret new Box { item: value };
+    }
+    pub fn keep<U: ExpressibleByBooleanLiteral>(self: Box<T>, flag: U) -> Element {
+        ret self.item;
+    }
+}
+let x = new Box { item: 43 };
+let y = x.replace(true);
+let z = y.replace::<Int>(43);
+check(z.keep(true), y.item);
+check(x.keep::<Bool>(false), x.replace(true).item);
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn checks_unused_generic_struct_methods_and_their_bounds() {
+    for (member, error) in [
+        (
+            "fn f(self: Self) -> Int { ret self.x; }",
+            "Invalid return type",
+        ),
+        (
+            "fn f(self: Self) -> T { if true { ret self.x; } }",
+            "Missing return",
+        ),
+        (
+            "fn f(self: Self) -> T { ret self.x + self.x; }",
+            "no declared requirement",
+        ),
+        (
+            "fn f<U>(self: Self, y: U) -> T { ret y; }",
+            "Invalid return type",
+        ),
+        ("fn f(self: Int) {}", "Receiver type must match"),
+        ("fn f<U>(self: Int, y: U) {}", "Receiver type must match"),
+    ] {
+        check(
+            &format!("struct Box<T> {{ let x: T; {member} }}"),
+            Some(error),
+            false,
+        );
+    }
+    check(
+        r#"
+protocol Read { fn read(self: Self) -> Int; }
+struct Box<T: Read> {
+    let value: T;
+    pub fn get(self: Self) -> Int { ret self.value.read(); }
+}
+"#,
+        None,
+        false,
+    );
+}
+
+#[test]
+fn enforces_method_bounds_at_the_call_site() {
+    let source = r#"
+struct Box<T> {
+    let value: T;
+    pub fn keep<U: ExpressibleByBooleanLiteral>(self: Self, flag: U) -> T { ret self.value; }
+}
+let x = new Box { value: 43 };
+"#;
+    for call in ["x.keep(1);", "x.keep::<Int>(1);"] {
+        check(
+            &format!("{source} {call}"),
+            Some("does not conform to protocol ExpressibleByBooleanLiteral"),
+            false,
+        );
+    }
+}
+
+#[test]
+fn associated_types_are_required_unique_and_scoped_to_the_receiver() {
+    for (source, error) in [
+        (
+            "struct S<T>: Collection { let item: T; pub fn [](self: Self, i: Int) -> T { ret self.item; } }",
+            "missing associated type Element",
+        ),
+        (
+            "struct S<T>: Collection { type Element = Bool; let item: T; pub fn [](self: Self, i: Int) -> T { ret self.item; } }",
+            "Type mismatch",
+        ),
+        (
+            "protocol P { type Item; type Item; }",
+            "Duplicate associated type",
+        ),
+        (
+            "struct S { type Item = Int; type Item = Bool; }",
+            "Duplicate associated type",
+        ),
+        (
+            "struct S { type X = Y; type Y = X; }",
+            "Cyclic type definition",
+        ),
+        (
+            "fn f<C: Collection>(x: C) -> Int { ret x[0]; }",
+            "Invalid return type",
+        ),
+        (
+            "fn f<C: Collection, D: Collection>(x: C, y: D) -> C.Element { ret y[0]; }",
+            "Invalid return type",
+        ),
+        (
+            "fn f<C: Collection>(x: C) -> C.Element { ret x[true]; }",
+            "Type mismatch",
+        ),
+        (
+            "fn f<C: Collection>(x: C) -> C.Unknown { ret x[0]; }",
+            "C.Unknown",
+        ),
+    ] {
+        check(source, Some(error), false);
+    }
+}
+
+#[test]
+fn associated_types_resolve_before_method_bodies_and_signatures() {
+    check(
+        r#"
+protocol Source { type Item; fn get(self: Self) -> Self.Item; }
+fn take(x: Example) -> Example.Item { ret x.get(); }
+struct Example: Source {
+    pub fn get(self: Self) -> Item { let a: Self.Item = self.x; ret a; }
+    let x: Item;
+    type Item = Int;
+}
+let n: Int = take(new Example { x: 43 });
+"#,
+        None,
+        false,
+    );
+}

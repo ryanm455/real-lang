@@ -33,6 +33,8 @@ An unannotated binding gets its type from its initializer. Integer and boolean l
 | Binary operator | Resolve the operator method on the left operand and use its parameter and return types. A literal on the left can take its type from the right operand |
 | Tuple literal | Check length and convert each element against its corresponding expected type |
 | Generic function call | Use explicit type arguments, then a result context that determines every parameter, otherwise infer from arguments. Check bounds and coerce values against the specialized signature |
+| Generic instance method | The receiver supplies the enclosing arguments. Infer method parameters from the arguments or specify them after `::` |
+| Associated type | Resolve `C.Element` through the type chosen by `C`. During declaration checking, two independent collection parameters have distinct element types |
 | Generic constructor | Use explicit arguments first, then the expected specialization, then infer from fields typed directly as a parameter |
 
 The compiler accepts a literal when its target implements the matching literal protocol or expects the exact raw builtin representation. It rejects implicit conversions between already typed `Int` and `Bool` values. Unary minus currently expects `Int`, and logical negation expects `Bool`. General casts and ranking several overloads with the same name remain open work.

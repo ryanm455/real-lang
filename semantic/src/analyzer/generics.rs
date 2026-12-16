@@ -16,7 +16,7 @@ fn definitely_returns(stmt: &Stmt) -> bool {
 impl Analyzer {
     // Use an isolated type store: resolving a signature redirects occurrence IDs,
     // and calls in a template may request specializations that must never be emitted.
-    pub(super) fn check_function_declarations(&self) -> Result<(), Vec<Located<SemanticError>>> {
+    pub(super) fn check_generic_declarations(&self) -> Result<(), Vec<Located<SemanticError>>> {
         let mut checker = Analyzer::new(self.file_id, self.type_store.clone());
         checker.symbol_table = self.symbol_table.clone();
         checker.function_templates = self.function_templates.clone();
@@ -25,42 +25,56 @@ impl Analyzer {
         // Nested blocks belong to the declaration, not an outer emission pass.
         checker.analysis_depth = 1;
 
-        let mut templates: Vec<_> = self.function_templates.values().collect();
+        let mut templates: Vec<_> = self
+            .function_templates
+            .values()
+            .chain(&self.struct_templates)
+            .collect();
         templates.sort_by_key(|stmt| stmt.span.start);
         for template in templates {
-            let StmtKind::Fn(f) = &template.kind else {
-                unreachable!()
+            let (name, params) = match &template.kind {
+                StmtKind::Struct(def) => (def.name, def.generic_params.clone()),
+                StmtKind::Fn(f) => {
+                    let proto = &f.borrow().prototype;
+                    (proto.name, proto.generic_params.clone())
+                }
+                _ => unreachable!(),
             };
-            let proto = &f.borrow().prototype;
+            let params = params.unwrap();
             let mut resolving = HashSet::new();
-            let mut arguments = HashMap::new();
-            for &(parameter, bound) in proto.generic_params.as_ref().unwrap() {
-                let ty = checker.abstract_parameter(proto.name, parameter, bound, &mut resolving);
-                arguments.insert(parameter, ty);
-            }
-            let substitutions = arguments.iter().map(|(&name, ty)| (name, ty)).collect();
-            let mut declaration = checker.substitute_stmt(template, &substitutions);
+            let args: Vec<_> = params
+                .iter()
+                .map(|&(param, bound)| {
+                    checker.abstract_parameter(name, param, bound, &mut resolving)
+                })
+                .collect();
+            let mut declaration = match &template.kind {
+                StmtKind::Struct(def) => {
+                    let keys = checker
+                        .resolve_arguments(&params, &args, template.span)
+                        .map_err(|e| vec![e])?;
+                    checker.build_struct(def, &args, keys, template.span).1
+                }
+                _ => {
+                    let substitutions = params.iter().map(|(name, _)| *name).zip(&args).collect();
+                    checker.substitute_stmt(template, &substitutions)
+                }
+            };
             let result = checker.analyze_stmt(&mut declaration, &mut resolving);
             // Break the temporary method -> receiver reference cycles.
-            for ty in arguments.values() {
+            for ty in args {
                 if let TypeKind::CompositeDefinition(def) = ty.get_kind(&checker.type_store) {
                     def.borrow_mut().methods.clear();
                 }
             }
             result?;
-            let StmtKind::Fn(f) = &declaration.kind else {
-                unreachable!()
-            };
-            let f = f.borrow();
-            if !matches!(f.prototype.ty.get_kind(&checker.type_store), TypeKind::Nil)
-                && !f.body.iter().any(definitely_returns)
-            {
-                checker.errors.push(Located::new(
-                    SemanticError::InvalidOperation {
-                        message: "Missing return on a reachable path".into(),
-                    },
-                    template.span,
-                ));
+            match &declaration.kind {
+                StmtKind::Struct(def) => {
+                    for member in &def.body {
+                        checker.check_return_paths(member);
+                    }
+                }
+                _ => checker.check_return_paths(&declaration),
             }
         }
         if checker.errors.is_empty() {
@@ -70,16 +84,26 @@ impl Analyzer {
         }
     }
 
-    // A parameter has a unique nominal identity, no fields, and exactly the
-    // requirements of its bound. Resolve Self separately for every parameter.
-    fn abstract_parameter(
+    fn check_return_paths(&mut self, stmt: &Stmt) {
+        let StmtKind::Fn(f) = &stmt.kind else { return };
+        let f = f.borrow();
+        if !matches!(f.prototype.ty.get_kind(&self.type_store), TypeKind::Nil)
+            && !f.body.iter().any(definitely_returns)
+        {
+            self.errors.push(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Missing return on a reachable path".into(),
+                },
+                stmt.span,
+            ));
+        }
+    }
+
+    fn opaque_type(
         &mut self,
-        function: Symbol,
-        parameter: Symbol,
-        bound: Type,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Type {
-        let name = Symbol::intern(&format!("{function}.{parameter}"));
+        name: Symbol,
+        span: SimpleSpan,
+    ) -> (Type, Rc<RefCell<SyntaxCompositeType>>) {
         self.abstract_parameters.insert(name);
         let def = Rc::new(RefCell::new(SyntaxCompositeType {
             name,
@@ -93,10 +117,29 @@ impl Analyzer {
         let ty = Type::new(
             self.type_store
                 .add(TypeKind::CompositeDefinition(def.clone())),
-            bound.span,
+            span,
         );
+        (ty, def)
+    }
+
+    // A parameter has a unique nominal identity, no fields, and exactly the
+    // requirements of its bound. Resolve Self separately for every parameter.
+    fn abstract_parameter(
+        &mut self,
+        function: Symbol,
+        parameter: Symbol,
+        bound: Type,
+        resolving: &mut HashSet<Symbol>,
+    ) -> Type {
+        let name = Symbol::intern(&format!("{function}.{parameter}"));
+        let (ty, def) = self.opaque_type(name, bound.span);
         if let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() {
             def.borrow_mut().conformances.push(protocol.clone());
+            for &associated in &protocol.borrow().associated_types {
+                let qualified = Symbol::intern(&format!("{name}.{associated}"));
+                let (member, _) = self.opaque_type(qualified, bound.span);
+                def.borrow_mut().types.insert(associated, member);
+            }
             for requirement in &protocol.borrow().methods {
                 let mut method = (**requirement).clone();
                 for (_, arg) in &mut method.params {
@@ -177,7 +220,12 @@ impl Analyzer {
 
     pub(super) fn register_template(&mut self, stmt: &Stmt) -> bool {
         let params = match &stmt.kind {
-            StmtKind::Struct(def) => def.generic_params.clone(),
+            StmtKind::Struct(def) => {
+                if def.generic_params.is_some() {
+                    self.struct_templates.push(stmt.clone());
+                }
+                def.generic_params.clone()
+            }
             StmtKind::Fn(f) => {
                 let f = f.borrow();
                 if f.prototype.generic_params.is_some() {
@@ -212,7 +260,7 @@ impl Analyzer {
                 ));
             }
             let error = match bound.get_kind(&self.type_store) {
-                TypeKind::Generic(_) => continue,
+                TypeKind::Generic(_) | TypeKind::Protocol(_) => continue,
                 TypeKind::Named(name) => match self.symbol_table.lookup(name) {
                     Some(ty) if matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) => {
                         self.type_store.set(bound.get_id(), ty.get_id());
@@ -266,6 +314,116 @@ impl Analyzer {
         }
     }
 
+    // Represent an instance method with its own parameters as a function
+    // template. Its first argument fixes the enclosing struct parameters.
+    pub(super) fn extract_generic_methods(&mut self, ast: &mut Vec<Stmt>) {
+        let mut methods = Vec::new();
+        for stmt in ast.iter_mut() {
+            let StmtKind::Struct(def) = &mut stmt.kind else {
+                continue;
+            };
+            let mut aliases = HashMap::new();
+            for member in &def.body {
+                if let StmtKind::Type(_, (name, ty)) = &member.kind {
+                    aliases.insert(*name, *ty);
+                }
+            }
+            for member in std::mem::take(&mut def.body) {
+                if matches!(&member.kind, StmtKind::Fn(f) if f.borrow().prototype.generic_params.is_some())
+                {
+                    match self.method_template(def, &member, &aliases) {
+                        Ok(method) => methods.push(method),
+                        Err(error) => self.errors.push(error),
+                    }
+                } else {
+                    def.body.push(member);
+                }
+            }
+        }
+        ast.extend(methods);
+    }
+
+    fn method_template(
+        &mut self,
+        def: &UncompiledCompositeType,
+        member: &Stmt,
+        aliases: &HashMap<Symbol, Type>,
+    ) -> Result<Stmt, Located<SemanticError>> {
+        let StmtKind::Fn(f) = &member.kind else {
+            unreachable!()
+        };
+        let proto = &f.borrow().prototype;
+        let outer = def.generic_params.as_deref().unwrap_or_default();
+        let inner = proto.generic_params.as_ref().unwrap();
+        if proto.is_static || !matches!(proto.args.first(), Some((name,_)) if name.as_str()=="self")
+        {
+            return Err(Located::new(
+                SemanticError::InvalidTypeDeclaration {
+                    message: "A generic instance method requires a self parameter".into(),
+                },
+                member.span,
+            ));
+        }
+        let receiver_ty = proto.args[0].1;
+        let valid = match receiver_ty.get_kind(&self.type_store) {
+            TypeKind::Named(name) => name.as_str() == "Self" || (outer.is_empty() && *name == def.name),
+            TypeKind::GenericInstance(base, args) => {
+                matches!(self.type_store.get(*base), TypeKind::Named(n) if *n == def.name)
+                    && args.len() == outer.len()
+                    && args.iter().zip(outer).all(|(id,(param,_))|
+                        matches!(self.type_store.get(*id), TypeKind::Named(name) if name == param))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(Located::new(
+                SemanticError::InvalidTypeDeclaration {
+                    message: "Receiver type must match the enclosing struct".into(),
+                },
+                receiver_ty.span,
+            ));
+        }
+        let base = self.type_store.add(TypeKind::Named(def.name));
+        let receiver = if outer.is_empty() {
+            base
+        } else {
+            let args = outer
+                .iter()
+                .map(|(name, _)| self.type_store.add(TypeKind::Named(*name)))
+                .collect();
+            self.type_store.add(TypeKind::GenericInstance(base, args))
+        };
+        let receiver = Type::new(receiver, member.span);
+        let mut substitutions: HashMap<_, _> =
+            aliases.iter().map(|(&name, ty)| (name, ty)).collect();
+        substitutions.insert(Symbol::intern("Self"), &receiver);
+        let method = self.substitute_stmt(member, &substitutions);
+        let StmtKind::Fn(f) = &method.kind else {
+            unreachable!()
+        };
+        {
+            let mut f = f.borrow_mut();
+            f.prototype.name = Symbol::intern(&format!("{}.{}", def.name, proto.name));
+            f.prototype.generic_params = Some(outer.iter().chain(inner).copied().collect());
+        }
+        Ok(method)
+    }
+
+    fn generic_method(&self, receiver: Type, member: Symbol) -> Option<(Symbol, Vec<Type>)> {
+        let TypeKind::CompositeInstance(def) = receiver.get_kind(&self.type_store) else {
+            return None;
+        };
+        let name = def.borrow().name;
+        let (owner, args) = self
+            .specializations
+            .get(&name)
+            .cloned()
+            .unwrap_or((name, Vec::new()));
+        let qualified = Symbol::intern(&format!("{owner}.{member}"));
+        self.symbol_table.lookup(&qualified)?;
+        Some((qualified, args))
+    }
+
     fn call_template(&self, call: &CallExpr) -> Option<(TypeId, Stmt)> {
         let ExprKind::Variable(name) = call.callee.kind else {
             return None;
@@ -315,6 +473,24 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
     ) -> Result<HashSet<usize>, Located<SemanticError>> {
         let mut analyzed = HashSet::new();
+        if let ExprKind::Access(receiver, member) = &mut call.callee.kind {
+            self.analyze_expr(receiver, resolving);
+            let Some((name, mut outer)) = self.generic_method(receiver.ty, *member) else {
+                self.resolve_access(&mut call.callee, resolving);
+                return Ok(analyzed);
+            };
+            if let Some(args) = &mut call.generic_args {
+                outer.append(args);
+                *args = outer;
+            }
+            let ExprKind::Access(receiver, _) =
+                std::mem::replace(&mut call.callee.kind, ExprKind::Variable(name))
+            else {
+                unreachable!()
+            };
+            call.args.insert(0, *receiver);
+            analyzed.insert(0);
+        }
         let Some((id, template)) = self.call_template(call) else {
             self.analyze_expr(&mut call.callee, resolving);
             return Ok(analyzed);
@@ -324,11 +500,20 @@ impl Analyzer {
         };
         let proto = &f.borrow().prototype;
         let params = proto.generic_params.as_ref().unwrap();
+        let receiver_count = analyzed.len();
+        if receiver_count > 0 && !proto.is_pub {
+            return Err(Located::new(
+                SemanticError::InvalidAccessExpression {
+                    message: "Cannot access a non public method".into(),
+                },
+                span,
+            ));
+        }
         if proto.args.len() != call.args.len() {
             return Err(Located::new(
                 SemanticError::MismatchedArgumentCount {
-                    expected: proto.args.len(),
-                    found: call.args.len(),
+                    expected: proto.args.len() - receiver_count,
+                    found: call.args.len() - receiver_count,
                 },
                 span,
             ));
@@ -342,8 +527,9 @@ impl Analyzer {
                 if !self.mentions_parameter(pattern.get_id(), params) {
                     continue;
                 }
-                analyzed.insert(index);
-                self.analyze_expr(arg, resolving);
+                if analyzed.insert(index) {
+                    self.analyze_expr(arg, resolving);
+                }
                 if !matches!(
                     arg.ty.get_kind(&self.type_store),
                     TypeKind::UnresolvedLiteral(_)

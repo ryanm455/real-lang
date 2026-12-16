@@ -1,6 +1,6 @@
 # Generic specialization
 
-The current approach is monomorphization. A use of a generic struct or top-level function requests a concrete version of its declaration. The native backend receives concrete types. The working baseline is [Box with Int and Bool](../examples/box.rl).
+The current approach is monomorphization. A use of a generic struct, instance method or top-level function requests a concrete version of its declaration. The native backend receives concrete types. The working baseline is [Box with Int and Bool](../examples/box.rl).
 
 ## Trace one specialization
 
@@ -52,23 +52,28 @@ Explicit type arguments take priority. An expected result can supply all type ar
 
 A parameter can carry one named protocol bound. The compiler resolves the protocol when registering the template, checks declared conformance at each specialization and checks method signatures on the conforming struct. This uses static dispatch. A matching method alone cannot satisfy a bound.
 
-Generic struct bodies are still checked when specialized. Generic methods, passing an unspecialized function as a value and combining multiple bounds on one parameter remain open. The analyzer stops after 64 rounds of queued specializations to catch expanding recursion.
+Generic static methods, passing an unspecialized function as a value and combining multiple bounds on one parameter remain open. The analyzer stops after 64 rounds of queued specializations to catch expanding recursion.
 
 Run `cargo test -p cli --test inference` for [native calls and diagnostics](../cli/tests/inference.rs).
+
+## Methods and associated types
+
+The declaration checker instantiates a generic struct with distinct abstract arguments, then checks its fields, methods, return paths and protocol conformance. A method declaring its own parameters becomes a function template with the receiver as its first argument. For `Box<Int>.replace<Bool>`, the specialization key includes both `Int` and `Bool`.
+
+The analyzer registers nested type names before resolving member signatures. A conforming struct must define each required associated type once. Its method signatures must agree with that definition. During declaration checking, `C.Element` has a distinct identity for each collection parameter. Once a caller supplies a concrete collection, its alias determines the result type.
+
+Run `cargo run -p cli -- --analyze-only examples/collection.rl` to inspect the two concrete versions of `first`. Each call to `items[0]` becomes a call to the receiver’s `[]` method. The [native test](../cli/tests/inference.rs) checks both results in one executable.
 
 ## Next experiments
 
 | Experiment | What it would establish |
 | --- | --- |
-| Check methods of generic structs at declaration time | Method bodies can rely on the bounds of the enclosing struct ([#4](https://github.com/ryanm455/real-lang/issues/4)) |
+| Constrain an associated type | A collection algorithm can require a specific operation on its elements ([#4](https://github.com/ryanm455/real-lang/issues/4)) |
 | Return a two-field generic pair from a function | Layout and lifetime rules work across a call boundary ([#3](https://github.com/ryanm455/real-lang/issues/3)) |
 | Instantiate `Array<Int>` and read an element | Associated types, bounds checks and storage operations work together ([#5](https://github.com/ryanm455/real-lang/issues/5)) |
 
 ## Reproducing the array blocker
 
-```sh
-printf 'let a: Array<Int>;\n' > /tmp/real-array.rl
-cargo run -p cli -- --analyze-only /tmp/real-array.rl
-```
+The CLI loads every top-level source in `std/`. The [Array draft](../std/drafts/array.rl) lives in a subdirectory because its methods now receive declaration-time checks even when a program never uses arrays. Check the draft explicitly with `cargo run -p cli -- --analyze-only std/drafts/array.rl`.
 
-Expect diagnostics. [Array](../std/array.rl) declares `type Element = T;`, refers to an undeclared array literal protocol, and calls memory builtins that the compiler does not yet provide. Resolve the associated type in isolation first. That gives a smaller test than debugging collection protocols, allocation and generic methods in one program.
+Expect diagnostics for the missing array literal protocol, operators and memory builtins. The [constant collection](../examples/collection.rl) exercises the same associated type and indexing rules without requiring storage allocation.

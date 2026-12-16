@@ -30,6 +30,7 @@ pub struct Analyzer {
     type_store: TypeStorage,
     instantiation_cache: HashMap<(Symbol, Vec<ResolvedType>), TypeId>,
     specializations: HashMap<Symbol, (Symbol, Vec<Type>)>,
+    struct_templates: Vec<Stmt>,
     function_templates: HashMap<TypeId, Stmt>,
     abstract_parameters: HashSet<Symbol>,
     function_cache: HashMap<(TypeId, Vec<ResolvedType>), (Symbol, Type)>,
@@ -99,6 +100,7 @@ impl Analyzer {
             type_store,
             instantiation_cache: HashMap::new(),
             specializations: HashMap::new(),
+            struct_templates: Vec::new(),
             function_templates: HashMap::new(),
             abstract_parameters: HashSet::new(),
             function_cache: HashMap::new(),
@@ -303,13 +305,14 @@ impl Analyzer {
         self.symbol_table.enter_scope();
 
         self.analysis_depth += 1;
+        self.extract_generic_methods(ast);
         // Pass 1: Register all top-level declarations (names only)
         for stmt in ast.iter() {
             self.register_names(stmt);
         }
         ast.retain(|stmt| !self.register_template(stmt));
         for stmt in ast.iter() {
-            self.register_conformances(stmt);
+            self.register_struct_types(stmt);
         }
 
         // Pass 2: Populate struct members
@@ -323,8 +326,10 @@ impl Analyzer {
         }
 
         if self.analysis_depth == 1 {
-            if self.errors.is_empty() && !self.function_templates.is_empty() {
-                self.check_function_declarations()?;
+            if self.errors.is_empty()
+                && (!self.function_templates.is_empty() || !self.struct_templates.is_empty())
+            {
+                self.check_generic_declarations()?;
             }
             let mut rounds = 0;
             while !self.pending_stmts.is_empty() {
@@ -390,6 +395,17 @@ impl Analyzer {
                 );
             }
             StmtKind::Protocol(uncomp_protocol) => {
+                let mut seen = HashSet::new();
+                for name in &uncomp_protocol.associated_types {
+                    if !seen.insert(name) {
+                        self.errors.push(Located::new(
+                            SemanticError::InvalidTypeDeclaration {
+                                message: format!("Duplicate associated type {name}"),
+                            },
+                            stmt.span,
+                        ));
+                    }
+                }
                 let protocol_def: Rc<RefCell<ProtocolType>> =
                     Rc::new(RefCell::new(uncomp_protocol.clone().into()));
 
@@ -413,7 +429,7 @@ impl Analyzer {
         self.resolve_type(&prototype.ty, &None, resolving);
     }
 
-    fn register_conformances(&mut self, stmt: &Stmt) {
+    fn register_struct_types(&mut self, stmt: &Stmt) {
         let StmtKind::Struct(uncomp_ty) = &stmt.kind else {
             return;
         };
@@ -421,6 +437,19 @@ impl Analyzer {
         let TypeKind::CompositeDefinition(cp) = ty.get_kind(&self.type_store) else {
             return;
         };
+        // Register witnesses before resolving signatures, including forward references.
+        for member in &uncomp_ty.body {
+            if let StmtKind::Type(_, (name, ty)) = &member.kind
+                && cp.borrow_mut().types.insert(*name, *ty).is_some()
+            {
+                self.errors.push(Located::new(
+                    SemanticError::InvalidTypeDeclaration {
+                        message: format!("Duplicate associated type {name}"),
+                    },
+                    member.span,
+                ));
+            }
+        }
         for conformance in &uncomp_ty.conformances {
             if let Some(proto_ty) = self.symbol_table.lookup(conformance) {
                 if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store).clone() {
@@ -469,6 +498,18 @@ impl Analyzer {
                             for (_, param) in &method.prototype.args {
                                 self.resolve_type(param, &Some(cp.clone()), resolving);
                             }
+                            if let Some((name, ty)) = method.prototype.args.first()
+                                && name.as_str() == "self"
+                                && !matches!(ty.get_kind(&self.type_store), TypeKind::CompositeDefinition(owner) if Rc::ptr_eq(owner,&cp))
+                            {
+                                self.errors.push(Located::new(
+                                    SemanticError::InvalidTypeDeclaration {
+                                        message: "Receiver type must match the enclosing struct"
+                                            .into(),
+                                    },
+                                    ty.span,
+                                ));
+                            }
                             self.resolve_type(&method.prototype.ty, &Some(cp.clone()), resolving);
 
                             let fn_ty = Rc::new(f.borrow().function_type(Some(cp.clone())));
@@ -484,9 +525,8 @@ impl Analyzer {
 
                             cp.borrow_mut().methods.push((f.borrow().name, fn_ty));
                         }
-                        StmtKind::Type(_is_pub, (type_name, type_def)) => {
-                            self.resolve_type(type_def, &Some(cp.clone()), resolving);
-                            cp.borrow_mut().types.insert(*type_name, *type_def);
+                        StmtKind::Type(_, (name, _)) => {
+                            self.resolve_member_type(&cp, *name, resolving);
                         }
                         i => unreachable!("{}", i),
                     }
@@ -524,6 +564,25 @@ impl Analyzer {
             .collect::<Vec<_>>();
 
         for protocol in &protocols {
+            let mut missing = false;
+            for name in &protocol.borrow().associated_types {
+                if !cp.borrow().types.contains_key(name) {
+                    missing = true;
+                    self.errors.push(Located::new(
+                        SemanticError::InvalidTypeDeclaration {
+                            message: format!(
+                                "{} is missing associated type {name} required by {}",
+                                cp.borrow().name,
+                                protocol.borrow().name
+                            ),
+                        },
+                        span,
+                    ));
+                }
+            }
+            if missing {
+                continue;
+            }
             for required_method in &protocol.borrow().methods {
                 let mut found = false;
                 for provided_method in &cp
@@ -742,32 +801,6 @@ impl Analyzer {
         cond
     }
 
-    fn convert_integer_index<'e>(&mut self, idx: &'e mut Expr) -> &'e mut Expr {
-        let target_ty = self
-            .symbol_table
-            .lookup(&Symbol::intern("Int"))
-            .unwrap()
-            .clone();
-        let target_ty = self.convert_definition_to_instance(&target_ty);
-
-        let is_valid_int = match idx.ty.get_kind(&self.type_store) {
-            TypeKind::CompositeInstance(inst) => inst
-                .borrow()
-                .conformances
-                .iter()
-                .map(|c| c.borrow().name)
-                .find(|n| n.as_str() == Symbol::intern("ExpressibleByIntegerLiteral").as_str())
-                .is_some(),
-            _ => false,
-        };
-
-        if !is_valid_int {
-            self.coerce_expr_error(idx, &target_ty);
-        }
-
-        idx
-    }
-
     fn analyze_stmt(
         &mut self,
         stmt: &mut Stmt,
@@ -903,7 +936,7 @@ impl Analyzer {
                 }
 
                 for stmt in f.borrow().body.iter() {
-                    self.register_conformances(stmt);
+                    self.register_struct_types(stmt);
                     self.populate_members(stmt, resolving);
                 }
 
@@ -918,12 +951,6 @@ impl Analyzer {
                 self.symbol_table.exit_scope();
             }
             StmtKind::Struct(uncomp_composite_ty) => {
-                self.symbol_table.enter_scope();
-                for stmt in &mut uncomp_composite_ty.body {
-                    self.analyze_stmt(stmt, resolving)?;
-                }
-                self.symbol_table.exit_scope();
-
                 let cp = match self
                     .symbol_table
                     .lookup(&uncomp_composite_ty.name)
@@ -936,6 +963,18 @@ impl Analyzer {
                     },
                 };
 
+                self.symbol_table.enter_scope();
+                let owner = *self.symbol_table.lookup(&uncomp_composite_ty.name).unwrap();
+                self.symbol_table.add_symbol(Symbol::intern("Self"), owner);
+                for (&name, &ty) in &cp.borrow().types {
+                    self.symbol_table.add_symbol(name, ty);
+                }
+                for member in &mut uncomp_composite_ty.body {
+                    if !matches!(member.kind, StmtKind::Type(..)) {
+                        self.analyze_stmt(member, resolving)?;
+                    }
+                }
+                self.symbol_table.exit_scope();
                 self.check_conformance(&cp, resolving, stmt.span)?;
             }
             StmtKind::Expr(expr) => {
@@ -1147,25 +1186,23 @@ impl Analyzer {
                 let result = self.convert_definition_to_instance(&function.return_type);
                 self.type_store.set(expr.ty.get_id(), result.get_id());
             }
-            ExprKind::Index(array, index) => {
-                let array_ty = self.analyze_expr(array, resolving);
-                self.analyze_expr(index, resolving);
-
-                self.convert_integer_index(index);
-
-                if let TypeKind::Array(elem_ty_id) = self.type_store.get(array_ty.get_id()) {
-                    self.type_store.set(expr.ty.get_id(), *elem_ty_id);
-                } else {
-                    self.report_error_and_set_invalid(
-                        SemanticError::InvalidArrayIndexing {
-                            message: format!(
-                                "not an array: `{}`",
-                                array_ty.get_kind(&self.type_store)
-                            ),
-                        },
-                        expr,
-                    );
-                }
+            ExprKind::Index(..) => {
+                // Subscripts use the same receiver, visibility and argument checks as methods.
+                let ExprKind::Index(receiver, index) =
+                    std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil))
+                else {
+                    unreachable!()
+                };
+                expr.kind = ExprKind::Call(CallExpr {
+                    callee: Box::new(Expr {
+                        span: receiver.span,
+                        ty: Type::new(self.type_store.add(TypeKind::Unknown), receiver.span),
+                        kind: ExprKind::Access(receiver, Symbol::intern("[]")),
+                    }),
+                    args: vec![*index],
+                    generic_args: None,
+                });
+                return self.analyze_expr(expr, resolving);
             }
             ExprKind::Ternary { cond, then, r#else } => {
                 self.analyze_expr(cond, resolving);
@@ -1201,146 +1238,9 @@ impl Analyzer {
                     Err(err) => self.report_error_and_set_invalid(err.value, expr),
                 }
             }
-            ExprKind::Access(lhs, field_name) => {
-                let lhs_ty = self.analyze_expr(lhs, resolving);
-                match self.type_store.get(lhs_ty.get_id()).clone() {
-                    TypeKind::CompositeInstance(composite_type) => {
-                        if let Some((_, field_ty, _)) = composite_type
-                            .borrow()
-                            .fields
-                            .iter()
-                            .find(|(name, _, _)| name == field_name)
-                        {
-                            self.resolve_type(field_ty, &None, resolving);
-                            let value_ty = self.convert_definition_to_instance(field_ty);
-                            self.type_store.set(expr.ty.get_id(), value_ty.get_id());
-                        } else if let Some((_, method_ty)) = composite_type
-                            .borrow()
-                            .methods
-                            .iter()
-                            .find(|f| f.0 == *field_name)
-                        {
-                            if !method_ty.is_pub {
-                                self.report_error_and_set_invalid(
-                                    SemanticError::InvalidAccessExpression {
-                                        message: "Cannot access a non public field".to_string(),
-                                    },
-                                    expr,
-                                );
-                            } else {
-                                let fn_ty =
-                                    self.type_store.add(TypeKind::Function(method_ty.clone()));
-                                self.type_store.set(expr.ty.get_id(), fn_ty);
-                            }
-                        } else {
-                            let name = composite_type.borrow().name;
-                            let error = if self.abstract_parameters.contains(&name) {
-                                SemanticError::MissingRequirement {
-                                    parameter: name.to_string(),
-                                    member: field_name.to_string(),
-                                }
-                            } else {
-                                SemanticError::FieldNotFound {
-                                    struct_name: name.to_string(),
-                                    field_name: field_name.to_string(),
-                                }
-                            };
-                            self.report_error_and_set_invalid(error, expr);
-                        }
-                    }
-                    TypeKind::CompositeDefinition(composite_def) => {
-                        if let Some(_) = composite_def
-                            .borrow()
-                            .fields
-                            .iter()
-                            .find(|f| f.0 == *field_name)
-                        {
-                            self.report_error_and_set_invalid(
-                                SemanticError::InvalidAccessExpression {
-                                    message: "Cannot access a non static field".to_string(),
-                                },
-                                expr,
-                            );
-                        } else if let Some((_, method_ty)) = composite_def
-                            .borrow()
-                            .methods
-                            .iter()
-                            .find(|f| f.0 == *field_name)
-                        {
-                            if !method_ty.is_static {
-                                self.report_error_and_set_invalid(
-                                    SemanticError::InvalidAccessExpression {
-                                        message: "Cannot access a non static field".to_string(),
-                                    },
-                                    expr,
-                                );
-                            } else {
-                                let fn_ty =
-                                    self.type_store.add(TypeKind::Function(method_ty.clone()));
-                                self.type_store.set(expr.ty.get_id(), fn_ty);
-                            }
-                        } else if let Some((_, ty)) = composite_def
-                            .borrow()
-                            .types
-                            .iter()
-                            .find(|f| f.0 == field_name)
-                        {
-                            self.resolve_type(&ty.clone(), &None, resolving);
-                            self.type_store.set(expr.ty.get_id(), ty.get_id());
-                        } else {
-                            self.report_error_and_set_invalid(
-                                SemanticError::FieldNotFound {
-                                    struct_name: composite_def.borrow().name.to_string(),
-                                    field_name: field_name.to_string(),
-                                },
-                                expr,
-                            );
-                        }
-                    }
-                    TypeKind::Tuple(values) => {
-                        let field_idx = match field_name.as_str().parse::<usize>() {
-                            Ok(idx) => idx,
-                            Err(_) => {
-                                self.report_error_and_set_invalid(
-                                    SemanticError::InvalidAccessExpression {
-                                        message: "Cannot index a tuple type with a non-integer"
-                                            .to_string(),
-                                    },
-                                    expr,
-                                );
-                                return &expr.ty;
-                            }
-                        };
-
-                        let ret_ty = match values.get(field_idx) {
-                            Some(ty) => ty,
-                            None => {
-                                self.report_error_and_set_invalid(
-                                    SemanticError::InvalidAccessExpression {
-                                        message: "Index does not exist on tuple".to_string(),
-                                    },
-                                    expr,
-                                );
-                                return &expr.ty;
-                            }
-                        };
-
-                        self.type_store.set(expr.ty.get_id(), *ret_ty);
-                    }
-
-                    i => {
-                        self.report_error_and_set_invalid(
-                            SemanticError::InvalidAccessExpression {
-                                message: format!(
-                                    "cannot access type member on `{}` saw LHS `{}`",
-                                    lhs_ty.get_kind(&self.type_store),
-                                    i
-                                ),
-                            },
-                            expr,
-                        );
-                    }
-                }
+            ExprKind::Access(lhs, _) => {
+                self.analyze_expr(lhs, resolving);
+                self.resolve_access(expr, resolving);
             }
             _ => {
                 let new_extern_id = self.type_store.add(TypeKind::Nil);
@@ -1358,6 +1258,148 @@ impl Analyzer {
         }
 
         &expr.ty
+    }
+
+    fn resolve_access(&mut self, expr: &mut Expr, resolving: &mut HashSet<Symbol>) {
+        let ExprKind::Access(lhs, field_name) = &mut expr.kind else {
+            unreachable!()
+        };
+        let lhs_ty = lhs.ty;
+        match self.type_store.get(lhs_ty.get_id()).clone() {
+            TypeKind::CompositeInstance(composite_type) => {
+                if let Some((_, field_ty, _)) = composite_type
+                    .borrow()
+                    .fields
+                    .iter()
+                    .find(|(name, _, _)| name == field_name)
+                {
+                    self.resolve_type(field_ty, &None, resolving);
+                    let value_ty = self.convert_definition_to_instance(field_ty);
+                    self.type_store.set(expr.ty.get_id(), value_ty.get_id());
+                } else if let Some((_, method_ty)) = composite_type
+                    .borrow()
+                    .methods
+                    .iter()
+                    .find(|f| f.0 == *field_name)
+                {
+                    if !method_ty.is_pub {
+                        self.report_error_and_set_invalid(
+                            SemanticError::InvalidAccessExpression {
+                                message: "Cannot access a non public field".to_string(),
+                            },
+                            expr,
+                        );
+                    } else {
+                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty.clone()));
+                        self.type_store.set(expr.ty.get_id(), fn_ty);
+                    }
+                } else {
+                    let name = composite_type.borrow().name;
+                    let error = if self.abstract_parameters.contains(&name) {
+                        SemanticError::MissingRequirement {
+                            parameter: name.to_string(),
+                            member: field_name.to_string(),
+                        }
+                    } else {
+                        SemanticError::FieldNotFound {
+                            struct_name: name.to_string(),
+                            field_name: field_name.to_string(),
+                        }
+                    };
+                    self.report_error_and_set_invalid(error, expr);
+                }
+            }
+            TypeKind::CompositeDefinition(composite_def) => {
+                if let Some(_) = composite_def
+                    .borrow()
+                    .fields
+                    .iter()
+                    .find(|f| f.0 == *field_name)
+                {
+                    self.report_error_and_set_invalid(
+                        SemanticError::InvalidAccessExpression {
+                            message: "Cannot access a non static field".to_string(),
+                        },
+                        expr,
+                    );
+                } else if let Some((_, method_ty)) = composite_def
+                    .borrow()
+                    .methods
+                    .iter()
+                    .find(|f| f.0 == *field_name)
+                {
+                    if !method_ty.is_static {
+                        self.report_error_and_set_invalid(
+                            SemanticError::InvalidAccessExpression {
+                                message: "Cannot access a non static field".to_string(),
+                            },
+                            expr,
+                        );
+                    } else {
+                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty.clone()));
+                        self.type_store.set(expr.ty.get_id(), fn_ty);
+                    }
+                } else if let Some((_, ty)) = composite_def
+                    .borrow()
+                    .types
+                    .iter()
+                    .find(|f| f.0 == field_name)
+                {
+                    self.resolve_type(&ty.clone(), &None, resolving);
+                    self.type_store.set(expr.ty.get_id(), ty.get_id());
+                } else {
+                    self.report_error_and_set_invalid(
+                        SemanticError::FieldNotFound {
+                            struct_name: composite_def.borrow().name.to_string(),
+                            field_name: field_name.to_string(),
+                        },
+                        expr,
+                    );
+                }
+            }
+            TypeKind::Tuple(values) => {
+                let field_idx = match field_name.as_str().parse::<usize>() {
+                    Ok(idx) => idx,
+                    Err(_) => {
+                        self.report_error_and_set_invalid(
+                            SemanticError::InvalidAccessExpression {
+                                message: "Cannot index a tuple type with a non-integer".to_string(),
+                            },
+                            expr,
+                        );
+                        return;
+                    }
+                };
+
+                let ret_ty = match values.get(field_idx) {
+                    Some(ty) => ty,
+                    None => {
+                        self.report_error_and_set_invalid(
+                            SemanticError::InvalidAccessExpression {
+                                message: "Index does not exist on tuple".to_string(),
+                            },
+                            expr,
+                        );
+                        return;
+                    }
+                };
+
+                self.type_store.set(expr.ty.get_id(), *ret_ty);
+            }
+
+            i => {
+                self.report_error_and_set_invalid(
+                    SemanticError::InvalidAccessExpression {
+                        message: format!(
+                            "cannot access type member on `{}` saw LHS `{}`",
+                            lhs_ty.get_kind(&self.type_store),
+                            i
+                        ),
+                    },
+                    expr,
+                );
+            }
+        }
     }
 
     fn analyze_expected(&mut self, expr: &mut Expr, target: Type, resolving: &mut HashSet<Symbol>) {
@@ -1550,6 +1592,20 @@ impl Analyzer {
             return Ok(Type::new(*id, span));
         }
 
+        let (concrete, stmt) = self.build_struct(template, generic_args, cache_key.1, span);
+        self.pending_stmts.push((stmt, Some(concrete)));
+        Ok(concrete)
+    }
+
+    fn build_struct(
+        &mut self,
+        template: &UncompiledCompositeType,
+        generic_args: &[Type],
+        keys: Vec<ResolvedType>,
+        span: SimpleSpan,
+    ) -> (Type, Stmt) {
+        let name = template.name;
+        let generic_params = template.generic_params.as_ref().unwrap();
         let substitution_map: HashMap<Symbol, &Type> = generic_params
             .iter()
             .map(|(name, _)| *name)
@@ -1576,11 +1632,10 @@ impl Analyzer {
         self.specializations
             .insert(new_name, (name, generic_args.to_vec()));
         self.instantiation_cache
-            .insert(cache_key, concrete.get_id());
-        self.register_conformances(&new_struct_stmt);
+            .insert((name, keys), concrete.get_id());
+        self.register_struct_types(&new_struct_stmt);
         self.populate_members(&new_struct_stmt, &mut HashSet::new());
-        self.pending_stmts.push((new_struct_stmt, Some(concrete)));
-        Ok(concrete)
+        (concrete, new_struct_stmt)
     }
 
     fn substitute_type(&mut self, ty: &Type, substitution_map: &HashMap<Symbol, &Type>) -> Type {
@@ -1818,6 +1873,30 @@ impl Analyzer {
         new_expr
     }
 
+    fn resolve_member_type(
+        &mut self,
+        owner: &Rc<RefCell<SyntaxCompositeType>>,
+        name: Symbol,
+        resolving: &mut HashSet<Symbol>,
+    ) -> Option<Type> {
+        let ty = owner.borrow().types.get(&name).copied()?;
+        let key = Symbol::intern(&format!("{}.{name}", owner.borrow().name));
+        if !resolving.insert(key) {
+            self.errors.push(Located::new(
+                SemanticError::CyclicTypeDefinition {
+                    name: key.to_string(),
+                },
+                ty.span,
+            ));
+            let invalid = self.type_store.add(TypeKind::Invalid);
+            self.type_store.set(ty.get_id(), invalid);
+        } else {
+            self.resolve_type(&ty, &Some(owner.clone()), resolving);
+            resolving.remove(&key);
+        }
+        Some(ty)
+    }
+
     fn resolve_type<'a>(
         &mut self,
         ty: &'a Type,
@@ -1835,6 +1914,9 @@ impl Analyzer {
                             .add(TypeKind::CompositeDefinition(ct.clone()));
                         self.type_store.set(ty.get_id(), external_id);
                         return ty;
+                    } else if let Some(owner) = self.symbol_table.lookup(&name) {
+                        self.type_store.set(ty.get_id(), owner.get_id());
+                        return ty;
                     } else {
                         self.errors.push(Located::new(
                             SemanticError::InvalidTypeDeclaration {
@@ -1846,6 +1928,13 @@ impl Analyzer {
                         self.type_store.set(ty.get_id(), invalid_id);
                         return ty;
                     }
+                }
+
+                if let Some(owner) = self_struct_def
+                    && let Some(member) = self.resolve_member_type(owner, name, resolving)
+                {
+                    self.type_store.set(ty.get_id(), member.get_id());
+                    return ty;
                 }
 
                 if resolving.contains(&name) {
@@ -1924,34 +2013,20 @@ impl Analyzer {
                 let resolved_obj_type =
                     self.resolve_type(&resolved_obj_type, self_struct_def, resolving);
                 match self.type_store.get(resolved_obj_type.get_id()).clone() {
-                    TypeKind::CompositeDefinition(composite_type_rc) => {
-                        if let Some(nested_type) = composite_type_rc.borrow().types.get(&field) {
-                            self.resolve_type(nested_type, self_struct_def, resolving);
+                    TypeKind::CompositeDefinition(owner) | TypeKind::CompositeInstance(owner) => {
+                        if let Some(nested_type) =
+                            self.resolve_member_type(&owner, field, resolving)
+                        {
                             self.type_store.set(ty.get_id(), nested_type.get_id());
                         } else {
                             self.errors.push(Located::new(
                                 SemanticError::TypeNotFound {
-                                    name: field.to_string(),
+                                    name: format!("{}.{field}", owner.borrow().name),
                                 },
                                 ty.span,
                             ));
-                            let invalid_id = self.type_store.add(TypeKind::Invalid);
-                            self.type_store.set(ty.get_id(), invalid_id);
-                        }
-                    }
-                    TypeKind::CompositeInstance(composite_type_rc) => {
-                        if let Some(nested_type) = composite_type_rc.borrow().types.get(&field) {
-                            self.resolve_type(nested_type, self_struct_def, resolving);
-                            self.type_store.set(ty.get_id(), nested_type.get_id());
-                        } else {
-                            self.errors.push(Located::new(
-                                SemanticError::TypeNotFound {
-                                    name: field.to_string(),
-                                },
-                                ty.span,
-                            ));
-                            let invalid_id = self.type_store.add(TypeKind::Invalid);
-                            self.type_store.set(ty.get_id(), invalid_id);
+                            let invalid = self.type_store.add(TypeKind::Invalid);
+                            self.type_store.set(ty.get_id(), invalid);
                         }
                     }
                     i => {

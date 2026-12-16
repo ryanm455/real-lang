@@ -703,13 +703,14 @@ UnaryOp: UnaryOp = {
 };
 
 Type: Type = {
-    <base: TypePath> <args: OptGenericArgs> => {
-        if let Some(args) = args {
-            let span = SimpleSpan::new(base.span.start, base.span.end, file_id);
-            Type::new(type_store.add(TypeKind::GenericInstance(base.get_id(), args.into_iter().map(|t| t.get_id()).collect())), span)
-        } else {
-            base
+    TypePath,
+    <start:@L> <name:Ident> "<" <args:Comma<Type>> ">" <members:("." <Ident>)*> <last:@R> => {
+        let base = type_store.add(TypeKind::Named(name));
+        let mut id = type_store.add(TypeKind::GenericInstance(base, args.into_iter().map(|t| t.get_id()).collect()));
+        for member in members {
+            id = type_store.add(TypeKind::Access(id, member));
         }
+        Type::new(id, SimpleSpan::new(start, last, file_id))
     },
 
     <start:@L> "Nil" <end:@R> => 

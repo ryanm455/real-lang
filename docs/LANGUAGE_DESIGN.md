@@ -54,7 +54,7 @@ fn display<T: Describable>(item: T) {
 
 Start with compile-time constraints and specialize generic code for concrete types. A function accepting a mixture of unrelated conforming types at runtime needs a separate representation and dispatch decision. Leave that for a concrete use case.
 
-For collections, compare `Collection<T>` with the existing `Collection` protocol's associated `Element` type. The deciding question is whether a given collection should have exactly one element type. Try writing an indexing operation and a generic algorithm both ways before committing to the syntax.
+A collection chooses one element type through `type Element`. The [first element example](../examples/collection.rl) uses `C.Element` to express how the return type depends on the collection. Callers supply only the collection.
 
 ### The boundary around unsafe operations
 
@@ -90,7 +90,7 @@ Start with independent buffers to establish correctness. Later, copy-on-write ca
 
 Reference counting has costs. Retains and releases add work, the first write after sharing may copy every element, and strong reference cycles can leak. Restrict sharing initially to library-managed buffers. Revisit cycle handling before introducing arbitrary shared mutable objects or escaping captures.
 
-The current [Array draft](../std/array.rl) returns a new array from `push` and uses raw byte copies. The example above proposes a mutating API. A byte copy of an owning element can leave two values responsible for freeing the same allocation. Copying an array of strings must preserve each string's ownership. Moving a buffer must leave exactly one owner responsible for its contents.
+The current [Array draft](../std/drafts/array.rl) returns a new array from `push` and uses raw byte copies. The example above proposes a mutating API. A byte copy of an owning element can leave two values responsible for freeing the same allocation. Copying an array of strings must preserve each string's ownership. Moving a buffer must leave exactly one owner responsible for its contents.
 
 ## First milestone — a resource that survives a return
 
