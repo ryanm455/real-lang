@@ -3,10 +3,9 @@ use std::collections::HashMap;
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{
-    self, BinOpExpr, CallExpr, Expr, ExprKind, Stmt, StmtKind, StructInstantiationExpr,
-    UncompiledCompositeType,
+    self, BinOpExpr, CallExpr, Expr, ExprKind, Stmt, StmtKind, UncompiledCompositeType,
 };
-use syntax::ty::{BuiltinType, LiteralType, Type, TypeKind};
+use syntax::ty::{BuiltinType, Type, TypeKind};
 use syntax::type_provider::TypeStorage;
 
 pub fn desugar(
@@ -88,10 +87,17 @@ impl Desugarer {
                     span: stmt.span,
                 });
             }
-            StmtKind::Return(expr) => stmts.push(Stmt {
-                kind: StmtKind::Return(expr.map(|e| self.desugar_expr(e)).transpose()?),
-                span: stmt.span,
-            }),
+            StmtKind::Return(expr) => {
+                let mut result = expr.map(|e| self.desugar_expr(e)).transpose()?;
+                // Preserve side effects of a Nil call without returning a machine value.
+                if result
+                    .as_ref()
+                    .is_some_and(|e| matches!(e.ty.get_kind(&self.type_store), TypeKind::Nil))
+                {
+                    stmts.push(Stmt::new(StmtKind::Expr(result.take().unwrap()), stmt.span));
+                }
+                stmts.push(Stmt::new(StmtKind::Return(result), stmt.span));
+            }
             StmtKind::While(cond, mut vec) => {
                 let cond_span = cond.span;
                 let cond_ty_kind = self.type_store.add(TypeKind::Builtin(BuiltinType::Bool));
@@ -202,93 +208,12 @@ impl Desugarer {
                     span: expr.span,
                 })
             }
-            ExprKind::BinOp(op_expr) => {
-                let lhs = self.desugar_expr(*op_expr.lhs)?;
-                let rhs = self.desugar_expr(*op_expr.rhs)?;
-
-                let method_name = match op_expr.op {
-                    ast::BinOp::Add => Symbol::intern("+"),
-                    ast::BinOp::Sub => Symbol::intern("-"),
-                    ast::BinOp::Mul => Symbol::intern("*"),
-                    ast::BinOp::Div => Symbol::intern("/"),
-                    ast::BinOp::Mod => Symbol::intern("%"),
-                    ast::BinOp::Ne => Symbol::intern("!="),
-                    ast::BinOp::Gt => Symbol::intern("<"),
-                    ast::BinOp::Lt => Symbol::intern(">"),
-                    ast::BinOp::Ge => Symbol::intern("<="),
-                    ast::BinOp::Le => Symbol::intern(">="),
-                    ast::BinOp::And => Symbol::intern("&&"),
-                    ast::BinOp::Or => Symbol::intern("||"),
-                    ast::BinOp::Assign
-                    | ast::BinOp::AddAssign
-                    | ast::BinOp::SubAssign
-                    | ast::BinOp::MulAssign
-                    | ast::BinOp::DivAssign => {
-                        return Err(Located::new(
-                            SemanticError::InvalidAssignmentOperation {
-                                message: format!(
-                                    "Assignment operator {} not yet desugared",
-                                    op_expr.op
-                                ),
-                            },
-                            SimpleSpan::new(0, 0, self.file_id),
-                        ));
-                    }
-                    ast::BinOp::Eq => unreachable!(),
-                };
-
-                let method_owner_type = self.type_store.get(lhs.ty.get_id());
-
-                let method_ty = if let TypeKind::CompositeInstance(inst) = method_owner_type {
-                    if let Some(m) = inst
-                        .borrow()
-                        .methods
-                        .iter()
-                        .filter(|m| m.0 == method_name)
-                        .map(|m| m.1.clone())
-                        .find(|m| m.params.len() == 2)
-                    {
-                        m.clone()
-                    } else {
-                        return Err(Located::new(
-                            SemanticError::MethodNotFound {
-                                struct_name: inst.borrow().name.to_string(),
-                                method_name: method_name.to_string(),
-                            },
-                            lhs.span,
-                        ));
-                    }
-                } else {
-                    return Err(Located::new(
-                        SemanticError::InvalidOperation {
-                            message: format!(
-                                "Cannot call method on non-composite type `{}`. This may be an analysis ordering issue.",
-                                method_owner_type
-                            ),
-                        },
-                        lhs.span,
-                    ));
-                };
-
-                // Create a call expression: lhs.method_name(rhs)
-                let call_expr = Expr {
-                    kind: ExprKind::Call(CallExpr {
-                        callee: Box::new(Expr {
-                            kind: ExprKind::Access(Box::new(lhs), method_name),
-                            ty: Type::new(
-                                self.type_store.add(TypeKind::Function(method_ty.clone())),
-                                expr.span,
-                            ),
-                            span: expr.span,
-                        }),
-                        args: vec![rhs],
-                        generic_args: None,
-                    }),
-                    ty: method_ty.return_type.clone(),
-                    span: expr.span,
-                };
-                self.desugar_expr(call_expr)
-            }
+            ExprKind::BinOp(_) => Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Unresolved binary operator".into(),
+                },
+                expr.span,
+            )),
             ExprKind::Call(call_expr) => {
                 let callee = self.desugar_expr(*call_expr.callee)?;
 
@@ -332,7 +257,7 @@ impl Desugarer {
                     }
 
                     Ok(Expr {
-                        ty: fn_ty.return_type.clone(),
+                        ty: expr.ty,
                         kind: ExprKind::Call(CallExpr {
                             callee: Box::new(Expr {
                                 kind: ExprKind::Variable(call_name),
@@ -347,7 +272,7 @@ impl Desugarer {
                 } else {
                     // normal call
                     Ok(Expr {
-                        ty: fn_ty.return_type.clone(),
+                        ty: expr.ty,
                         kind: ExprKind::Call(CallExpr {
                             callee: Box::new(callee),
                             args,
@@ -480,12 +405,14 @@ impl Desugarer {
                     .map(|(_, expr)| expr.clone())
                     .or(default_expr);
 
-                let field_expr = field_expr.ok_or_else(|| Located::new(
-                    SemanticError::InvalidStructBody {
-                        message: format!("Missing initializer for field {name}"),
-                    },
-                    span,
-                ))?;
+                let field_expr = field_expr.ok_or_else(|| {
+                    Located::new(
+                        SemanticError::InvalidStructBody {
+                            message: format!("Missing initializer for field {name}"),
+                        },
+                        span,
+                    )
+                })?;
                 let desugared = self.desugar_expr(field_expr)?;
                 Ok((name, desugared))
             })
@@ -542,79 +469,52 @@ impl Desugarer {
             .collect()
     }
 
-    /// Checks if an expression is a literal that needs to be wrapped in a
-    /// standard library struct (e.g., `5` -> `Int(value: 5)`), conforming to a target type.
-    /// If it does, it returns a new `StructInstantiation` expression.
-    /// Otherwise, it returns the original expression.
+    // A literal conversion invokes the protocol initializer. Its implementation
+    // owns the layout and may do more than store the raw value.
     fn perform_coercion(
         &mut self,
         expr: Expr,
-        target_ty: &Type,
+        target: &Type,
     ) -> Result<Expr, Located<SemanticError>> {
-        // First, check if the target type is a composite type we can wrap into.
-        let target_composite =
-            if let TypeKind::CompositeInstance(ci) = self.type_store.get(target_ty.get_id()) {
-                ci
-            } else {
-                // Target is not a struct, no wrapping needed.
-                return Ok(expr);
-            };
-
-        // Next, check if the expression's type is a Builtin type that can be wrapped.
-        let target_name = match self.type_store.get(expr.ty.get_id()) {
-            TypeKind::Builtin(builtin_ty) => {
-                let target_name = target_composite.borrow().name;
-                let is_compatible = match builtin_ty {
-                    BuiltinType::Int(_) => target_name == Symbol::intern("Int"),
-                    BuiltinType::Float(_) => target_name == Symbol::intern("Float"),
-                    BuiltinType::Bool => target_name == Symbol::intern("Bool"),
-                    _ => false,
-                };
-
-                is_compatible.then(|| target_name)
-            }
-            TypeKind::UnresolvedLiteral(LiteralType::Int) => {
-                let target_name = target_composite.borrow().name;
-                let is_compatible = [
-                    Symbol::intern("Int"),
-                    Symbol::intern("Int32"),
-                    Symbol::intern("Int64"),
-                ]
-                .contains(&target_name);
-
-                is_compatible.then(|| target_name)
-            }
-            TypeKind::UnresolvedLiteral(LiteralType::Float) => {
-                let target_name = target_composite.borrow().name;
-                let is_compatible = [Symbol::intern("Float")].contains(&target_name);
-
-                is_compatible.then(|| target_name)
-            }
-            _ => None,
+        let span = expr.span;
+        let TypeKind::CompositeInstance(def) = target.get_kind(&self.type_store) else {
+            return Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Invalid literal target".into(),
+                },
+                span,
+            ));
         };
-
-        if let Some(target_name) = target_name {
-            let expr_span = expr.span;
-
-            // This is a literal that is compatible with the target type and needs to be wrapped.
-            let new_expr = Expr {
-                kind: ExprKind::StructInstantiation(StructInstantiationExpr {
-                    name: target_name,
-                    // We assume the constructor takes a single argument named "value".
-                    // This is a convention the standard library must follow.
-                    fields: vec![(Symbol::intern("value"), expr)],
-                    generic_args: None,
+        let def = def.borrow();
+        let name = Symbol::intern(&format!("{}_init", def.name));
+        let init = def
+            .methods
+            .iter()
+            .find(|(n, f)| n.as_str() == "init" && f.params.len() == 1)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| {
+                Located::new(
+                    SemanticError::MethodNotFound {
+                        struct_name: def.name.to_string(),
+                        method_name: "init".into(),
+                    },
+                    span,
+                )
+            })?;
+        drop(def);
+        let ty = Type::new(self.type_store.add(TypeKind::Function(init)), span);
+        Ok(Expr {
+            kind: ExprKind::Call(CallExpr {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Variable(name),
+                    ty,
+                    span,
                 }),
-                // The type of this new expression is the target struct type itself.
-                ty: target_ty.clone(),
-                span: expr_span,
-            };
-            // Recursively desugar the new expression.
-            return self.desugar_expr(new_expr);
-        }
-
-        dbg!("Did not wrap a value that was supposed to be wrapped.");
-
-        Ok(expr)
+                args: vec![expr],
+                generic_args: None,
+            }),
+            ty: *target,
+            span,
+        })
     }
 }

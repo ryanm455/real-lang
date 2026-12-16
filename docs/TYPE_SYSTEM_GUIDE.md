@@ -6,7 +6,7 @@ Consider `let increment: Int = 1;` in [the box example](../examples/box.rl).
 
 1. The parser records the literal and its source span. The [analyzer](../semantic/src/analyzer.rs) treats the integer literal as unresolved while it looks for an expected type.
 2. The annotation resolves to the definition of [Int](../std/int.rl). The binding needs a value of that type. The analyzer converts the definition to an instance type and checks literal compatibility using `ExpressibleByIntegerLiteral`.
-3. [Desugaring](../semantic/src/desugar.rs) produces a record containing the raw value. In `number.value + increment`, the addition resolves to the operator supplied by `Int`. Its body calls `Builtin.int64_add`.
+3. [Desugaring](../semantic/src/desugar.rs) calls the conforming type’s one-argument `init` with the raw literal. The initializer determines how to construct the value. In `number.value + increment`, the addition resolves to the operator supplied by `Int`. Its body calls `Builtin.int64_add`.
 4. [Cranelift lowering](../codegen/src/func_translator.rs) emits integer addition for that builtin. The current backend represents a single-field record with the same machine value as its field.
 
 This last rule also applies recursively. A `Box<Int>` and an `Int` both fit in an `i64`, but their source types and accessible fields differ.
@@ -21,11 +21,32 @@ This last rule also applies recursively. A `Box<Int>` and an `Int` both fit in a
 
 The [backend mapping](../codegen/src/lib.rs) also recognizes `Builtin.Float64`. A complete user-facing `Float` implementation is still missing. The [String declaration](../std/string.rl) is a placeholder.
 
+## Inference and coercion rules
+
+An unannotated binding gets its type from its initializer. Integer and boolean literals default to `Int` and `Bool` when no context chooses another type. Once bound, a value keeps that type. A later call cannot reinterpret a previously bound integer as a different integer-literal type.
+
+| Context | How the compiler checks the expression |
+| --- | --- |
+| Explicit binding, assignment or field initializer | Check the value against the declared destination type |
+| Function or method call | Check arguments against parameter types. Check an instance receiver separately |
+| Return | Use the enclosing function’s declared result. A missing result annotation means `Nil`. Every reachable path of a value-returning function must return |
+| Binary operator | Resolve the operator method on the left operand and use its parameter and return types. A literal on the left can take its type from the right operand |
+| Tuple literal | Check length and convert each element against its corresponding expected type |
+| Generic constructor | Use explicit arguments first, then the expected specialization, then infer from fields typed directly as a parameter |
+
+The compiler accepts a literal when its target implements the matching literal protocol or expects the exact raw builtin representation. It rejects implicit conversions between already typed `Int` and `Bool` values. Unary minus currently expects `Int`, and logical negation expects `Bool`. General casts and ranking several overloads with the same name remain open work.
+
+The [inference tests](../cli/tests/inference.rs) include an integer-literal initializer that adds one. A native C check verifies that passing `42` to a parameter of that type yields `43`. This catches a compiler that simply copies a literal into the first field.
+
 ## Why two equal-looking types can have different IDs
 
 A [Type](../syntax/src/ty.rs) carries a source span and an external ID. [TypeStorage](../syntax/src/type_provider.rs) maps each external ID to an internal entry. Adding the same named type twice can yield two external IDs pointing at one entry. Resolving one occurrence redirects its ID. Copies of that ID observe the change.
 
-This matters when cloning a generic body. Reusing a mutable ID can let one specialization affect the next. Conversely, comparing occurrence IDs can make equivalent types appear different. The current specialization cache compares resolved argument kinds, but nested types can still contain occurrence IDs.
+For example, `let a = (1, true); let b: (Int, Bool) = a;` creates separate IDs for the initializer and the annotation. The analyzer defaults literals in an unannotated initializer before recording the binding. It resolves function signatures before checking calls so declaration order does not change the expected argument types.
+
+`TypeStorage::resolved` follows the IDs in tuples and arrays to build immutable keys. Two occurrences of `(Int, Bool)` produce the same key, while `(Bool, Int)` and `(Int,)` produce different keys. Struct definitions and instances remain distinct and use their symbols for identity. The generic cache accepts only resolved keys. Inference variables and unresolved literals have no key.
+
+[Type identity tests](../cli/tests/type_identity.rs) run through `--analyze-only`. These checks do not require a native tuple layout. Run them with `cargo test -p cli --test type_identity`.
 
 ## Design questions
 

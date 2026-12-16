@@ -68,10 +68,10 @@ impl fmt::Display for BinOp {
             BinOp::And => write!(f, "&&"),
             BinOp::Or => write!(f, "||"),
             BinOp::Assign => write!(f, "="),
-            BinOp::AddAssign => todo!(),
-            BinOp::SubAssign => todo!(),
-            BinOp::MulAssign => todo!(),
-            BinOp::DivAssign => todo!(),
+            BinOp::AddAssign => write!(f, "+="),
+            BinOp::SubAssign => write!(f, "-="),
+            BinOp::MulAssign => write!(f, "*="),
+            BinOp::DivAssign => write!(f, "/="),
         }
     }
 }

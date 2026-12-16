@@ -147,7 +147,7 @@ impl<'a> FunctionTranslator<'a> {
             ast::ExprKind::Record(fields) => self.translate_record(fields),
             //ast::ExprKind::Array(init) => self.translate_array(&ast::ExprKind::Lit(ast::Literal::Int(init.len() as i64)), init),
             ast::ExprKind::Variable(var) => {
-                if self.global_vars.contains_key(var) {
+                if self.value_env.lookup(var).is_none() && self.global_vars.contains_key(var) {
                     let value = self.get_global_value_ptr(var)?;
                     Ok(self.builder.ins().load(
                         value_type(&expr.ty, self.store)?,
@@ -273,8 +273,7 @@ impl<'a> FunctionTranslator<'a> {
         match unaryop.op {
             ast::UnaryOp::Neg => Ok(self.builder.ins().ineg(rhs)),
             ast::UnaryOp::Not => {
-                let zero = self.builder.ins().iconst(self.ptr_type, 0);
-                Ok(self.builder.ins().icmp(IntCC::Equal, rhs, zero))
+                Ok(self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0))
             }
             ast::UnaryOp::Pos => Ok(rhs),
         }
@@ -614,7 +613,7 @@ impl<'a> FunctionTranslator<'a> {
 
         match &lhs.kind {
             ast::ExprKind::Variable(name) => {
-                if self.global_vars.contains_key(name) {
+                if self.value_env.lookup(name).is_none() && self.global_vars.contains_key(name) {
                     let value = self.get_global_value_ptr(name)?;
                     self.builder.ins().store(MemFlags::new(), rhs, value, 0);
                 } else {

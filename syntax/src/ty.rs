@@ -180,10 +180,6 @@ impl Type {
     pub fn get_kind<'a>(&self, type_store: &'a TypeStorage) -> &'a TypeKind {
         type_store.get(self.id)
     }
-
-    pub fn get_kind_mut<'a>(&self, type_store: &'a mut TypeStorage) -> &'a mut TypeKind {
-        type_store.get_mut(self.id)
-    }
 }
 
 impl From<crate::ast::UncompiledCompositeType> for CompositeType {

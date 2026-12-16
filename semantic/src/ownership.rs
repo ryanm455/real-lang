@@ -21,7 +21,6 @@ struct Binding {
 struct Ownership<'a> {
     store: &'a mut TypeStorage,
     bindings: Vec<Binding>,
-    return_type: Option<Type>,
     captures: usize,
 }
 
@@ -29,7 +28,6 @@ pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
     Ownership {
         store,
         bindings: vec![],
-        return_type: None,
         captures: 0,
     }
     .block(ast)?;
@@ -83,23 +81,6 @@ impl Ownership<'_> {
 
     fn owned(&self, ty: Type) -> bool {
         self.owner_type(ty).is_some()
-    }
-
-    fn check_return(&self, result: Option<&Expr>, span: SimpleSpan) -> Result<()> {
-        let Some(expected) = self.return_type else {
-            return Ok(());
-        };
-        if self.owner_type(expected) != result.and_then(|e| self.owner_type(e.ty)) {
-            return Err(Located::new(
-                SemanticError::InvalidReturnType {
-                    expected: expected.get_kind(self.store).to_string(),
-                    found: result
-                        .map_or_else(|| "Nil".into(), |e| e.ty.get_kind(self.store).to_string()),
-                },
-                span,
-            ));
-        }
-        Ok(())
     }
 
     fn lookup(&self, name: Symbol) -> Option<usize> {
@@ -354,11 +335,10 @@ impl Ownership<'_> {
                         store: self.store,
                         bindings,
                         captures: self.bindings.len(),
-                        return_type: Some(return_type),
                     }
                     .block(&mut f.body)?;
-                    if self.owned(return_type) && !returns {
-                        return Err(invalid(stmt.span, "Missing return of owned resource"));
+                    if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
+                        return Err(invalid(stmt.span, "Missing return on a reachable path"));
                     }
                 }
                 StmtKind::VarDecl(name, mutable, ty, init) => {
@@ -381,7 +361,6 @@ impl Ownership<'_> {
                     });
                 }
                 StmtKind::Return(result) => {
-                    self.check_return(result.as_ref(), stmt.span)?;
                     if let Some(e) = result {
                         self.expr(e, true)?;
                         if self

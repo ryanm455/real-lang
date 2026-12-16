@@ -41,9 +41,13 @@ let sum: Int = number.value + increment;
 let enabled: Bool = flag.value;
 ```
 
-The declaration introduces `T`. In a type annotation write `Box<Int>`. In a constructor expression write `new Box::<Int>`. The extra `::` distinguishes explicit type arguments from comparisons. Read fields with `.`.
+The declaration introduces `T`. In a type annotation write `Box<Int>`. In a constructor expression, `new Box { value: 42 }` infers `Box<Int>`. To specify the type explicitly, write `new Box::<Int>`. The extra `::` distinguishes explicit type arguments from comparisons. Read fields with `.`.
 
 Try [the example](examples/box.rl) with `cargo run -p cli -- examples/box.rl -o /tmp/real-box`. The [integration test](cli/tests/generics.rs) appends a declaration for an external C function and calls it with the two computed values. The [C fixture](cli/tests/fixtures/check.c) checks for 43 and true. Run it with `cargo test -p cli --test generics`.
+
+## Type inference
+
+A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.
 
 ## Reading older examples
 

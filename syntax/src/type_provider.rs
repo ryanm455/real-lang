@@ -1,15 +1,19 @@
-use crate::ty::{Type, TypeId, TypeKind};
+use crate::ty::{BuiltinType, LiteralType, StandardLibraryType, TypeId, TypeKind};
 use std::collections::HashMap;
+use symbols::interner::Symbol;
 
-/*
-How it works:
-Stores all types in a single place.
-Each "Type" struct when created has to give its inital type.
-The "Type" struct is given to the symbol table etc, it can be cloned.
-At a later point the type may get resolved from Unknown, it is put into the types array. the external id then to points to the new type.
-The external id remains the same only the internal id points to the new type.
-
-*/
+/// Immutable identity of a resolved data type within one compilation.
+/// Occurrence IDs belong to inference and must never enter specialization keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResolvedType {
+    Builtin(BuiltinType),
+    StandardLibrary(StandardLibraryType),
+    Definition(Symbol),
+    Instance(Symbol),
+    Tuple(Vec<ResolvedType>),
+    Array(Box<ResolvedType>),
+    Nil,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InternalTypeId(TypeId);
@@ -74,14 +78,89 @@ impl TypeStorage {
         &self.types[self.get_id(extern_id).0]
     }
 
-    pub fn get_mut(&mut self, extern_id: TypeId) -> &mut TypeKind {
-        let actual_id = *self.get_id(extern_id);
-        &mut self.types[actual_id.0]
+    /// Read through redirects at every level. Unresolved types cannot be cached.
+    pub fn resolved(&self, kind: &TypeKind) -> Option<ResolvedType> {
+        Some(match kind {
+            TypeKind::Builtin(b) => ResolvedType::Builtin(b.clone()),
+            TypeKind::StandardLibrary(s) => ResolvedType::StandardLibrary(s.clone()),
+            TypeKind::CompositeDefinition(d) => ResolvedType::Definition(d.borrow().name),
+            TypeKind::CompositeInstance(d) => ResolvedType::Instance(d.borrow().name),
+            TypeKind::Nil => ResolvedType::Nil,
+            TypeKind::Tuple(items) => ResolvedType::Tuple(
+                items
+                    .iter()
+                    .map(|id| self.resolved(self.get(*id)))
+                    .collect::<Option<_>>()?,
+            ),
+            TypeKind::Array(id) => ResolvedType::Array(Box::new(self.resolved(self.get(*id))?)),
+            _ => return None,
+        })
+    }
+
+    pub fn equivalent(&self, left: &TypeKind, right: &TypeKind) -> bool {
+        left == right
+            || matches!((self.resolved(left), self.resolved(right)),
+            (Some(a), Some(b)) if a == b)
+    }
+
+    pub fn describe(&self, kind: &TypeKind) -> String {
+        match kind {
+            TypeKind::CompositeDefinition(d) | TypeKind::CompositeInstance(d) => {
+                d.borrow().name.to_string()
+            }
+            TypeKind::Tuple(items) => {
+                let fields = items
+                    .iter()
+                    .map(|id| self.describe(self.get(*id)))
+                    .collect::<Vec<_>>();
+                let trailing = if items.len() == 1 { "," } else { "" };
+                format!("({}{trailing})", fields.join(", "))
+            }
+            TypeKind::UnresolvedLiteral(literal) => match literal {
+                LiteralType::Int => "integer literal",
+                LiteralType::Bool => "boolean literal",
+                LiteralType::Float => "floating-point literal",
+                LiteralType::Str => "string literal",
+                LiteralType::Nil => "Nil",
+            }
+            .into(),
+            TypeKind::Array(id) => format!("Array<{}>", self.describe(self.get(*id))),
+            _ => kind.to_string(),
+        }
     }
 
     pub fn set(&mut self, old_extern_id: TypeId, new_external_id: TypeId) {
         let new_id = self.get_id(new_external_id);
 
         self.external_id_map.insert(old_extern_id, *new_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_keys_are_snapshots_of_resolved_occurrences() {
+        let mut store = TypeStorage::new();
+        let first = store.add(TypeKind::Unknown);
+        let other = store.add(TypeKind::Unknown);
+        let a = store.add(TypeKind::Tuple(vec![first]));
+        let b = store.add(TypeKind::Tuple(vec![other]));
+        let left = TypeKind::Array(a);
+        let right = TypeKind::Array(b);
+        assert_eq!(store.resolved(&left), None);
+
+        let int = store.add(TypeKind::Builtin(BuiltinType::Int(64)));
+        store.set(first, int);
+        let key = store.resolved(&left).unwrap();
+        assert_eq!(store.resolved(&right), None);
+        store.set(other, int);
+        assert!(store.equivalent(&left, &right));
+
+        let boolean = store.add(TypeKind::Builtin(BuiltinType::Bool));
+        store.set(first, boolean);
+        assert!(!store.equivalent(&left, &right));
+        assert_eq!(store.resolved(&right), Some(key));
     }
 }
