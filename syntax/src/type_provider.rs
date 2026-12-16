@@ -18,6 +18,7 @@ pub enum ResolvedType {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InternalTypeId(TypeId);
 
+#[derive(Clone)]
 pub struct TypeStorage {
     types: Vec<TypeKind>,
     type_map: HashMap<TypeKind, InternalTypeId>,

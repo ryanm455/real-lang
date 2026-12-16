@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::interner::Symbol;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SymbolTable<T> {
     scopes: Vec<Vec<Symbol>>,
     table: HashMap<Symbol, Vec<T>>,

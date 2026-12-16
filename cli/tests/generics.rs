@@ -61,3 +61,48 @@ fn specializes_and_runs_two_box_types() {
     );
     assert!(Command::new(binary).status().unwrap().success());
 }
+
+#[test]
+fn explicit_and_inferred_calls_emit_one_function() {
+    let result = compiler()
+        .args(["--analyze-only", "examples/read.rl"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let ast = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(ast.matches("fn read<Sample>").count(), 1, "{ast}");
+}
+
+#[test]
+fn declaration_checks_do_not_emit_abstract_specializations() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("unused.rl");
+    fs::write(
+        &input,
+        r#"
+struct Box<T> { let item: T; }
+protocol Wrap { fn wrap(self: Self) -> Box<Self>; }
+fn wrap<T: Wrap>(x: T) -> Box<T> { ret x.wrap(); }
+fn forward<U: Wrap>(x: U) -> Box<U> { ret wrap(x); }
+"#,
+    )
+    .unwrap();
+    let result = compiler()
+        .arg("--analyze-only")
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let ast = String::from_utf8(result.stdout).unwrap();
+    for name in ["fn wrap<", "fn forward<", "Box<wrap.T>", "Box<forward.U>"] {
+        assert!(!ast.contains(name), "{ast}");
+    }
+}

@@ -226,6 +226,10 @@ pub enum SemanticError {
     NotAProtocol { name: String },
     #[error("Given protocol was not found: {name}")]
     ProtocolNotFound { name: String },
+    #[error("Type parameter {parameter} has no declared requirement for `{member}`")]
+    MissingRequirement { parameter: String, member: String },
+    #[error("{actual} does not conform to protocol {protocol} required by {parameter}")]
+    ProtocolConstraint { actual: String, protocol: String, parameter: String },
     #[error("Type is not generic: {name}")]
     NotAGenericType { name: String },
 }

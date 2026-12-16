@@ -45,6 +45,33 @@ The declaration introduces `T`. In a type annotation write `Box<Int>`. In a cons
 
 Try [the example](examples/box.rl) with `cargo run -p cli -- examples/box.rl -o /tmp/real-box`. The [integration test](cli/tests/generics.rs) appends a declaration for an external C function and calls it with the two computed values. The [C fixture](cli/tests/fixtures/check.c) checks for 43 and true. Run it with `cargo test -p cli --test generics`.
 
+## Generic functions and protocol constraints
+
+```real-lang
+protocol Read {
+    fn read(self: Self) -> Int;
+}
+
+struct Sample: Read {
+    let n: Int;
+    pub fn read(self: Sample) -> Int { ret self.n; }
+}
+
+fn read<T: Read>(value: T) -> Int {
+    ret value.read();
+}
+
+let sample = new Sample { n: 43 };
+let inferred = read(sample);
+let explicit = read::<Sample>(sample);
+```
+
+Both calls use the same compiled function. The bound `T: Read` requires the type to declare conformance, as in `struct Sample: Read`. The compiler checks that the method signature matches the protocol. Structs can use the same bound, for example `struct Box<T: Read> { let item: T; }`.
+
+The compiler checks the body even if nobody calls the function. Replacing `value.read()` with `value.n` fails because the protocol promises a method and says nothing about stored fields. See [declaration checking](docs/GENERICS_IMPLEMENTATION_PLAN.md#checking-a-generic-function-declaration).
+
+Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only examples/read.rl`. Remove `: Read` from the struct declaration to see the constraint error.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.

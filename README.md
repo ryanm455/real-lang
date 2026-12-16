@@ -15,13 +15,13 @@ cargo run -p cli -- --parse-only test.rl
 cargo run -p cli -- --analyze-only test.rl
 cargo run -p cli -- examples/box.rl -o /tmp/real-box
 /tmp/real-box
-cargo test -p cli --test generics
+cargo test -p cli --test generics --test inference
 cargo test -p cli --test ownership
 ```
 
 The [box example](examples/box.rl) uses `Box<Int>` for a type and `new Box::<Int> { value: 42 }` for construction. It exits silently. The Linux integration test links a C function to verify the computed integer and boolean.
 
-The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. Multi-field layout, generic functions, and the memory operations required by `Array<T>` remain unfinished. The larger `test.rl` passes analysis. Native compilation stops at tuple layout.
+The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. [Generic functions](examples/read.rl) specialize at compile time and support explicit protocol constraints. Multi-field layout and the memory operations required by `Array<T>` remain unfinished. The larger `test.rl` passes analysis. Native compilation stops at tuple layout.
 
 Run `cargo test --workspace --exclude compiler-tests` for unit and CLI tests. The older `compiler-tests` suite uses standalone inputs and target-specific Cranelift snapshots, including Apple ARM64 calling conventions. It still needs migration to the current language and standard library.
 

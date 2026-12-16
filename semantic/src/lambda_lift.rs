@@ -413,8 +413,9 @@ impl LambdaLifter {
         &self,
         function: &(Rc<RefCell<Function>>, Vec<TypedIdentifier>),
     ) -> Result<(), Located<SemanticError>> {
-        let mut function = function.0.borrow_mut();
-        function.body = self.replace_stmts(&mut function.body)?;
+        let mut body = std::mem::take(&mut function.0.borrow_mut().body);
+        let replaced = self.replace_stmts(&mut body)?;
+        function.0.borrow_mut().body = replaced;
         Ok(())
     }
 

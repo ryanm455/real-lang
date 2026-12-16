@@ -178,3 +178,251 @@ fn repeated_type_parameter_must_agree() {
         false,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn generic_calls_share_specializations_and_recurse() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+fn pick<T>(x: T, stop: Bool) -> T {
+    if stop { ret x; }
+    ret pick(x, true);
+}
+check(id(43), id::<Bool>(true));
+check(pick(id::<Int>(43), false), id(true));
+fn id<T>(x: T) -> T { ret x; }
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn constrained_calls_and_nested_inference() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+protocol Read { fn read(self: Self) -> Int; }
+struct Box<T: Read> { let item: T; }
+fn read<T: Read>(value: T) -> Int { ret value.read(); }
+fn unbox<T: Read>(box: Box<T>) -> T { ret box.item; }
+fn run() {
+    let box = new Box { item: new Sample { n: 43 } };
+    check(read(unbox(box)), true);
+}
+struct Sample: Read {
+    let n: Int;
+    pub fn read(self: Sample) -> Int { ret self.n; }
+}
+run();
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn bounds_require_declared_conformance() {
+    let source = r#"
+protocol Read { fn read(self: Self) -> Int; }
+struct Sample { pub fn read(self: Sample) -> Int { ret 43; } }
+fn read<T: Read>(x: T) -> Int { ret x.read(); }
+struct Box<T: Read> { let item: T; }
+let s = new Sample {};
+"#;
+    for call in [
+        "read(s);",
+        "read::<Sample>(s);",
+        "let b = new Box { item: s };",
+    ] {
+        check(
+            &format!("{source} {call}"),
+            Some("does not conform to protocol Read"),
+            false,
+        );
+    }
+}
+
+#[test]
+fn generic_call_diagnostics() {
+    check(
+        "fn bad<T: Missing>(x: T) {}",
+        Some("Given protocol was not found"),
+        false,
+    );
+    check("fn f<T>() {} f();", Some("Cannot infer type"), false);
+    check(
+        "fn f<T>(a: T, b: T) {} f(true, 1);",
+        Some("Type mismatch"),
+        false,
+    );
+    check(
+        "fn f<T: ExpressibleByIntegerLiteral>(x: T) {} f(true);",
+        Some("does not conform"),
+        false,
+    );
+}
+
+#[test]
+fn generic_declarations_and_calls_report_errors() {
+    for (source, message) in [
+        ("fn bad<T: Int>(x: T) {}", "is not a protocol"),
+        ("fn bad<T, T>(x: T) {}", "Duplicate type parameter"),
+        (
+            "fn id<T>(x: T) -> T { ret x; } let f = id;",
+            "requires a direct call",
+        ),
+        ("fn f<T>(x: T) {} f::<Int, Bool>(1);", "expected 1, found 2"),
+        ("fn f<T>(x: T) {} f::<Int>(true);", "Type mismatch"),
+        (
+            "fn f<T>(x: T) -> T { ret true; } f(1);",
+            "Invalid return type",
+        ),
+        (
+            "struct Box<T: ExpressibleByIntegerLiteral> { let n: T; } fn f(b: Box<Bool>) {}",
+            "does not conform",
+        ),
+    ] {
+        check(source, Some(message), false);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn inference_uses_typed_arguments_and_expected_results() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+struct Offset: ExpressibleByIntegerLiteral {
+    let adjusted: Int;
+    pub fn init(raw: Builtin.Int64) -> Offset {
+        let n = new Int { value: raw };
+        ret new Offset { adjusted: n + 1 };
+    }
+}
+fn id<T>(x: T) -> T { ret x; }
+fn first<T>(a: T, b: T) -> T { ret a; }
+fn second<A, B>(a: A, b: B) -> B { ret b; }
+let a: Offset = id(42);
+let b = first(42, a);
+let flag = second(43, true);
+check(a.adjusted, flag);
+check(b.adjusted, true);
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn unused_generic_functions_are_type_checked() {
+    for (body, error) in [
+        ("ret true;", "Invalid return type"),
+        ("ret missing;", "Undeclared variable"),
+        ("if true { ret x; }", "Missing return"),
+        ("ret x.extra();", "no declared requirement for `extra`"),
+        ("ret x + x;", "no declared requirement for `+`"),
+    ] {
+        check(
+            &format!("fn bad<T>(x: T) -> T {{ {body} }}"),
+            Some(error),
+            false,
+        );
+    }
+    check(
+        "fn f<T>(x: Missing) {}",
+        Some("Invalid type: Missing"),
+        false,
+    );
+}
+
+#[test]
+fn concrete_arguments_cannot_supply_undeclared_requirements() {
+    check(
+        "fn add<T>(x: T) -> T { ret x + x; } add(42);",
+        Some("no declared requirement for `+`"),
+        false,
+    );
+    check(
+        r#"
+protocol Read { fn read(self: Self) -> Int; }
+struct Sample: Read {
+    let n: Int;
+    pub fn read(self: Sample) -> Int { ret self.n; }
+}
+fn read<T: Read>(x: T) -> Int { ret x.n; }
+read(new Sample { n: 43 });
+"#,
+        Some("no declared requirement for `n`"),
+        false,
+    );
+}
+
+#[test]
+fn checking_generic_calls_requires_proof_of_the_bound() {
+    let source = r#"
+fn read<T: Read>(x: T) -> Int { ret x.read(); }
+protocol Read { fn read(self: Self) -> Int; }
+struct Box<T: Read> { let item: T; }
+"#;
+    for invalid in [
+        "fn forward<U>(x: U) -> Int { ret read(x); }",
+        "fn forward<U>(x: U) -> Int { ret read::<U>(x); }",
+        "fn unwrap<U>(x: Box<U>) -> U { ret x.item; }",
+    ] {
+        check(
+            &format!("{source} {invalid}"),
+            Some("does not conform to protocol Read"),
+            false,
+        );
+    }
+    check(
+        &format!("{source} fn forward<U: Read>(x: Box<U>) -> Int {{ ret read(x.item); }}"),
+        None,
+        false,
+    );
+}
+
+#[test]
+fn protocol_self_is_local_to_each_type_parameter() {
+    let source = "protocol Combine { fn combine(self: Self, other: Self) -> Self; }";
+    check(
+        &format!(
+            "{source} fn bad<T: Combine, U: Combine>(x: T, y: U) -> T {{ ret x.combine(y); }}"
+        ),
+        Some("Type mismatch"),
+        false,
+    );
+    check(
+        &format!(
+            "{source} fn ok<T: Combine, U: Combine>(x: T, y: U) -> T {{ y.combine(y); ret x.combine(x); }}"
+        ),
+        None,
+        false,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn declared_operators_and_contextual_literals_specialize_natively() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+protocol Add { fn +(self: Self, other: Self) -> Self; }
+struct Count: Add {
+    let n: Int;
+    pub fn +(self: Count, other: Count) -> Count {
+        ret new Count { n: self.n + other.n };
+    }
+}
+fn add<T: Add>(x: T, y: T) -> T { ret x + y; }
+fn flag<T: ExpressibleByBooleanLiteral>() -> T { ret true; }
+let c = add(new Count { n: 42 }, new Count { n: 1 });
+check(c.n, flag());
+"#,
+        None,
+        true,
+    );
+}
