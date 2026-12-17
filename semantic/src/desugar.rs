@@ -443,6 +443,7 @@ impl Desugarer {
             name: struct_name,
             body: new_body,
             conformances: vec![],
+            conditional: vec![],
             generic_params: struct_stmt.generic_params.clone(),
         };
 

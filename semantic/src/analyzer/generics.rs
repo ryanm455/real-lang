@@ -36,7 +36,7 @@ impl Analyzer {
         templates.sort_by_key(|stmt| stmt.span.start);
         let mut declarations = Vec::new();
         let mut abstract_types = Vec::new();
-        for template in templates {
+        for (index, template) in templates.into_iter().enumerate() {
             let (name, params) = match &template.kind {
                 StmtKind::Struct(def) => (def.name, def.generic_params.clone()),
                 StmtKind::Fn(f) => {
@@ -44,6 +44,13 @@ impl Analyzer {
                     (proto.name, proto.generic_params.clone())
                 }
                 _ => unreachable!(),
+            };
+            // Conditional witnesses are checked in their own strengthened environment.
+            let name = if matches!(&template.kind, StmtKind::Struct(def) if !def.conditional.is_empty())
+            {
+                Symbol::intern(&format!("{name}#{index}"))
+            } else {
+                name
             };
             let params = params.unwrap();
             let mut resolving = HashSet::new();
@@ -156,6 +163,17 @@ impl Analyzer {
     ) -> Type {
         let name = Symbol::intern(&format!("{function}.{parameter}"));
         let (ty, def) = self.opaque_type(name, bounds.span);
+        self.install_bounds(name, &def, bounds, resolving);
+        ty
+    }
+
+    fn install_bounds(
+        &mut self,
+        name: Symbol,
+        def: &Rc<RefCell<SyntaxCompositeType>>,
+        bounds: &GenericBounds,
+        resolving: &mut HashSet<Symbol>,
+    ) {
         for bound in &bounds.protocols {
             let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() else {
                 continue;
@@ -171,15 +189,24 @@ impl Analyzer {
             def.borrow_mut().conformances.push(protocol.clone());
             for &associated in &protocol.borrow().associated_types {
                 let qualified = Symbol::intern(&format!("{name}.{associated}"));
-                let (member, _) = self.opaque_type(qualified, bound.span);
+                let (member, member_def) = self.opaque_type(qualified, bound.span);
+                if let Some((_, constraints)) =
+                    bounds.associated.iter().find(|(n, _)| *n == associated)
+                {
+                    self.install_bounds(qualified, &member_def, constraints, resolving);
+                }
                 def.borrow_mut().types.insert(associated, member);
             }
             for requirement in &protocol.borrow().methods {
                 let mut method = (**requirement).clone();
-                for (_, arg) in &mut method.params {
-                    *arg = self.requirement_type(*arg, &def, resolving);
+                // A collection may lend an element instead of returning an owned value.
+                if protocol.borrow().name.as_str() == "Collection" && method.name.as_str() == "[]" {
+                    method.borrows_result = true;
                 }
-                method.return_type = self.requirement_type(method.return_type, &def, resolving);
+                for (_, arg) in &mut method.params {
+                    *arg = self.requirement_type(*arg, def, resolving);
+                }
+                method.return_type = self.requirement_type(method.return_type, def, resolving);
                 method.is_pub = true;
                 method.parent = Some(def.clone());
                 def.borrow_mut()
@@ -187,7 +214,23 @@ impl Analyzer {
                     .push((method.name, Rc::new(method)));
             }
         }
-        ty
+    }
+
+    pub(super) fn satisfies(&self, arg: Type, bound: Type) -> bool {
+        let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+            return false;
+        };
+        if protocol.borrow().name.as_str() == "Copyable" {
+            return self.type_store.is_copyable(arg);
+        }
+        match arg.get_kind(&self.type_store) {
+            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => def
+                .borrow()
+                .conformances
+                .iter()
+                .any(|p| Rc::ptr_eq(p, protocol)),
+            _ => false,
+        }
     }
 
     pub(super) fn specialized_name(&self, name: Symbol, generic_args: &[Type]) -> Symbol {
@@ -246,40 +289,60 @@ impl Analyzer {
                     arg.span,
                 )
             })?;
-            for bound in &bounds.protocols {
-                let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
-                    continue;
-                };
-                if protocol.borrow().name.as_str() == "Copyable" {
-                    if let Some(checks) = &mut self.deferred_copy_checks {
-                        checks.push((*parameter, *arg, span));
-                    } else {
-                        self.check_copy_bound(*parameter, *arg, span)?;
-                    }
-                    continue;
-                }
-                let conforms = match kind {
-                    TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => def
-                        .borrow()
-                        .conformances
-                        .iter()
-                        .any(|p| Rc::ptr_eq(p, protocol)),
-                    _ => false,
-                };
-                if !conforms {
-                    return Err(Located::new(
-                        SemanticError::ProtocolConstraint {
-                            actual: self.type_store.describe(kind),
-                            protocol: protocol.borrow().name.to_string(),
-                            parameter: parameter.to_string(),
-                        },
-                        span,
-                    ));
-                }
-            }
+            self.check_bounds(*parameter, *arg, bounds, span)?;
             args.push(resolved);
         }
         Ok(args)
+    }
+
+    fn check_bounds(
+        &mut self,
+        parameter: Symbol,
+        arg: Type,
+        bounds: &GenericBounds,
+        span: SimpleSpan,
+    ) -> Result<(), Located<SemanticError>> {
+        for &bound in &bounds.protocols {
+            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+                continue;
+            };
+            let name = protocol.borrow().name;
+            if name.as_str() == "Copyable"
+                && let Some(checks) = &mut self.deferred_copy_checks
+            {
+                checks.push((parameter, arg, span));
+                continue;
+            }
+            if !self.satisfies(arg, bound) {
+                return Err(Located::new(
+                    SemanticError::ProtocolConstraint {
+                        actual: self.type_store.describe(arg.get_kind(&self.type_store)),
+                        protocol: name.to_string(),
+                        parameter: parameter.to_string(),
+                    },
+                    span,
+                ));
+            }
+        }
+        for (member, constraints) in &bounds.associated {
+            let qualified = Symbol::intern(&format!("{parameter}.{member}"));
+            let ty = match arg.get_kind(&self.type_store).clone() {
+                TypeKind::CompositeDefinition(d) | TypeKind::CompositeInstance(d) => {
+                    self.resolve_member_type(&d, *member, &mut HashSet::new())
+                }
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Located::new(
+                    SemanticError::TypeNotFound {
+                        name: qualified.to_string(),
+                    },
+                    span,
+                )
+            })?;
+            self.check_bounds(qualified, ty, constraints, span)?;
+        }
+        Ok(())
     }
 
     pub(super) fn register_template(&mut self, stmt: &Stmt) -> bool {
@@ -287,6 +350,47 @@ impl Analyzer {
             StmtKind::Struct(def) => {
                 if def.generic_params.is_some() {
                     self.struct_templates.push(stmt.clone());
+                }
+                let mut protocols: HashSet<_> = def.conformances.iter().copied().collect();
+                for implementation in &def.conditional {
+                    let mut variant = def.clone();
+                    let Some((_, bounds)) = variant
+                        .generic_params
+                        .iter_mut()
+                        .flatten()
+                        .find(|(name, _)| *name == implementation.parameter)
+                    else {
+                        self.errors.push(Located::new(
+                            SemanticError::InvalidTypeDeclaration {
+                                message: format!(
+                                    "Unknown condition parameter {}",
+                                    implementation.parameter
+                                ),
+                            },
+                            implementation.bounds.span,
+                        ));
+                        continue;
+                    };
+                    if !protocols.insert(implementation.protocol) {
+                        self.errors.push(Located::new(
+                            SemanticError::InvalidTypeDeclaration {
+                                message: format!(
+                                    "Duplicate conformance to {}",
+                                    implementation.protocol
+                                ),
+                            },
+                            implementation.bounds.span,
+                        ));
+                        continue;
+                    }
+                    bounds
+                        .protocols
+                        .extend_from_slice(&implementation.bounds.protocols);
+                    self.validate_bounds(implementation.parameter, bounds);
+                    self.struct_templates.push(Stmt::new(
+                        StmtKind::Struct(variant),
+                        implementation.bounds.span,
+                    ));
                 }
                 def.generic_params.clone()
             }
@@ -323,70 +427,79 @@ impl Analyzer {
                     bounds.span,
                 ));
             }
-            let mut names = HashSet::new();
-            let mut requirements = HashSet::new();
-            for bound in bounds.protocols {
-                if let TypeKind::Named(name) = bound.get_kind(&self.type_store) {
-                    let Some(ty) = self.symbol_table.lookup(name) else {
-                        self.errors.push(Located::new(
-                            SemanticError::ProtocolNotFound {
-                                name: name.to_string(),
-                            },
-                            bound.span,
-                        ));
-                        continue;
-                    };
-                    if !matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
-                        self.errors.push(Located::new(
-                            SemanticError::NotAProtocol {
-                                name: name.to_string(),
-                            },
-                            bound.span,
-                        ));
-                        continue;
-                    }
-                    self.type_store.set(bound.get_id(), ty.get_id());
-                }
-                let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+            self.validate_bounds(param, &bounds);
+        }
+        true
+    }
+
+    fn validate_bounds(&mut self, param: Symbol, bounds: &GenericBounds) {
+        let mut names = HashSet::new();
+        let mut requirements = HashSet::new();
+        for bound in &bounds.protocols {
+            if let TypeKind::Named(name) = bound.get_kind(&self.type_store) {
+                let Some(ty) = self.symbol_table.lookup(name) else {
                     self.errors.push(Located::new(
-                        SemanticError::NotAProtocol {
-                            name: self.type_store.describe(bound.get_kind(&self.type_store)),
+                        SemanticError::ProtocolNotFound {
+                            name: name.to_string(),
                         },
                         bound.span,
                     ));
                     continue;
                 };
-                let name = protocol.borrow().name;
-                if !names.insert(name) {
+                if !matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
                     self.errors.push(Located::new(
-                        SemanticError::InvalidTypeDeclaration {
-                            message: format!("Duplicate bound {name} on {param}"),
+                        SemanticError::NotAProtocol {
+                            name: name.to_string(),
                         },
                         bound.span,
                     ));
                     continue;
                 }
-                let protocol = protocol.borrow();
-                for member in protocol
-                    .associated_types
-                    .iter()
-                    .copied()
-                    .chain(protocol.methods.iter().map(|f| f.name))
-                {
-                    if !requirements.insert(member) {
-                        self.errors.push(Located::new(
-                            SemanticError::InvalidTypeDeclaration {
-                                message: format!(
-                                    "Ambiguous requirement {member} in bounds on {param}"
-                                ),
-                            },
-                            bound.span,
-                        ));
-                    }
+                self.type_store.set(bound.get_id(), ty.get_id());
+            }
+            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+                self.errors.push(Located::new(
+                    SemanticError::NotAProtocol {
+                        name: self.type_store.describe(bound.get_kind(&self.type_store)),
+                    },
+                    bound.span,
+                ));
+                continue;
+            };
+            let name = protocol.borrow().name;
+            if !names.insert(name) {
+                self.errors.push(Located::new(
+                    SemanticError::InvalidTypeDeclaration {
+                        message: format!("Duplicate bound {name} on {param}"),
+                    },
+                    bound.span,
+                ));
+                continue;
+            }
+            let protocol = protocol.borrow();
+            for member in protocol
+                .associated_types
+                .iter()
+                .copied()
+                .chain(protocol.methods.iter().map(|f| f.name))
+            {
+                if !requirements.insert(member) {
+                    self.errors.push(Located::new(
+                        SemanticError::InvalidTypeDeclaration {
+                            message: format!("Ambiguous requirement {member} in bounds on {param}"),
+                        },
+                        bound.span,
+                    ));
                 }
             }
         }
-        true
+        let mut seen = HashSet::new();
+        for (member, constraints) in &bounds.associated {
+            if !seen.insert(*member) || !bounds.protocols.iter().any(|bound| matches!(bound.get_kind(&self.type_store), TypeKind::Protocol(p) if p.borrow().associated_types.contains(member))) {
+                self.errors.push(Located::new(SemanticError::InvalidTypeDeclaration {message:format!("Unknown or repeated associated type {param}.{member}")},constraints.span));
+            }
+            self.validate_bounds(*member, constraints);
+        }
     }
 
     fn infer_from(&self, pattern: Type, actual: Type, inferred: &mut HashMap<Symbol, Type>) {

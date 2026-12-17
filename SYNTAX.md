@@ -165,7 +165,7 @@ struct Constant<T: Copyable>: Collection {
     }
 }
 
-fn first<C: Collection>(items: C) -> C.Element {
+fn first<C: Collection<Element: Copyable>>(items: C) -> C.Element {
     ret items[0];
 }
 
@@ -236,3 +236,27 @@ A binding such as `let flag = !false;` gets its type from the initializer. Param
 ## Reading older examples
 
 Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
+
+## Associated requirements and conditional conformance
+
+```real-lang
+fn first<C: Collection<Element: Copyable>>(items: C) -> C.Element {
+    ret items[0];
+}
+```
+
+A collection may lend an element. Returning it by value requires proof that it can be copied. The caller must provide a nonempty collection. Combine element requirements with `+`, as in `Collection<Element: Score + Copyable>`. Forwarding a generic call must preserve those guarantees.
+
+Place an `impl` block after the ordinary members of a generic struct to provide a protocol only for qualifying instances.
+
+```real-lang
+protocol Score { fn score(self: Self) -> Int; }
+struct Box<T> {
+    let value: T;
+    impl Score where T: Score {
+        pub fn score(self: Self) -> Int { ret self.value.score(); }
+    }
+}
+```
+
+The compiler checks the block under its declared condition even if unused. A block can constrain one enclosing parameter with one or more bounds. See [the nested example](examples/constraints.rl).

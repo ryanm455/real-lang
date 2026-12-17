@@ -1021,3 +1021,70 @@ check(43, flag.enabled);
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn associated_requirements_follow_forwarding_and_nested_conformance() {
+    check(
+        &format!(
+            r#"{}
+extern fn check(n: Int, ok: Bool);
+fn first<C: Collection<Element: Copyable>>(xs: C) -> C.Element {{ ret xs[0]; }}
+let ints = [43];
+check(first(ints), answer == 43);
+"#,
+            include_str!("../../examples/constraints.rl")
+        ),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn unused_declarations_must_prove_associated_and_conditional_requirements() {
+    let defs = r#"
+protocol Score { fn score(self: Self) -> Int; }
+struct Box<T> {
+    let value: T;
+    impl Score where T: Score {
+        pub fn score(self: Self) -> Int { ret self.value.score(); }
+    }
+}
+fn need<T: Score>(x: T) -> Int { ret x.score(); }
+fn first<C: Collection<Element: Copyable>>(xs: C) -> C.Element { ret xs[0]; }
+"#;
+    for (invalid, expected) in [
+        (
+            "fn f<C: Collection>(xs:C) -> C.Element { ret xs[0]; }",
+            "Copyable",
+        ),
+        (
+            "fn f<C: Collection>(xs:C) -> C.Element { ret first(xs); }",
+            "C.Element",
+        ),
+        (
+            "fn f<C: Collection<Missing: Copyable>>(xs:C) {}",
+            "Unknown or repeated",
+        ),
+        ("fn f<C: Collection<Element: Unknown>>(xs:C) {}", "Unknown"),
+        (
+            "fn f<T>(x: Box<T>) -> Int { ret need(x); }",
+            "protocol Score",
+        ),
+        (
+            "fn f(x: Box<Int>) -> Int { ret need(x); }",
+            "protocol Score",
+        ),
+        ("struct Bad<T> {impl Score where T: Score {}}", "score"),
+        (
+            "struct Bad<T> {impl Score where U: Score {}}",
+            "Unknown condition",
+        ),
+        (
+            "struct Bad<T> {impl Score where T: Score { pub fn score(self: Self) -> Int { ret false; } }}",
+            "Invalid return",
+        ),
+    ] {
+        check(&format!("{defs}\n{invalid}"), Some(expected), false);
+    }
+}

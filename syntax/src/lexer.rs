@@ -39,6 +39,10 @@ pub enum Token {
     Pub,
     #[token("static")]
     Static,
+    #[token("impl")]
+    Impl,
+    #[token("where")]
+    Where,
     #[token("protocol")]
     Protocol,
 

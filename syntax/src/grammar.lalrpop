@@ -33,6 +33,8 @@ extern {
         "pub" => Token::Pub,
         "static" => Token::Static,
         "protocol" => Token::Protocol,
+        "impl" => Token::Impl,
+        "where" => Token::Where,
 
         // Punctuation
         "->" => Token::Arrow,
@@ -110,7 +112,7 @@ Stmt: Stmt = {
 };
 
 StructStmt: Stmt = {
-    <start:@L> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <end:@R> "}" => {
+    <start:@L> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <conditional:ConditionalImpl*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
         let composite_body = body.into_iter().collect();
@@ -120,10 +122,18 @@ StructStmt: Stmt = {
                 generic_params,
                 body: composite_body,
                 conformances: conformances.unwrap_or_default(),
+                conditional,
             }),
             span,
         }
     }
+};
+
+ConditionalImpl: ConditionalConformance = {
+    <start:@L> "impl" <protocol:Ident> "where" <parameter:Ident> ":" <protocols:ProtocolBounds> "{" <methods:MethodStmt*> "}" <end:@R> =>
+        ConditionalConformance { protocol, parameter, methods, bounds: GenericBounds {
+            span: SimpleSpan::new(start, end, file_id), protocols, associated: vec![]
+        }},
 };
 
 ProtocolStmt: Stmt = {
@@ -772,12 +782,17 @@ Ident: Symbol = {
 };
 
 GenericParam: GenericParameter = {
-    <start:@L> <name:Ident> <bounds:(":" <ProtocolBounds>)?> <end:@R> =>
-        (name, GenericBounds { span: SimpleSpan::new(start, end, file_id), protocols: bounds.unwrap_or_default() }),
+    <start:@L> <name:Ident> <bounds:(":" <ProtocolBounds>)?> <associated:("<" <Comma<AssociatedBound>> ">")?> <end:@R> =>
+        (name, GenericBounds { span: SimpleSpan::new(start, end, file_id), protocols: bounds.unwrap_or_default(), associated: associated.unwrap_or_default() }),
+};
+
+AssociatedBound: GenericParameter = {
+    <start:@L> <name:Ident> ":" <protocols:ProtocolBounds> <end:@R> =>
+        (name, GenericBounds { span: SimpleSpan::new(start, end, file_id), protocols, associated: vec![] }),
 };
 
 ProtocolBounds: Vec<Type> = {
-    <first:Type> <rest:("+" <Type>)*> => {
+    <first:TypePath> <rest:("+" <TypePath>)*> => {
         let mut bounds = vec![first];
         bounds.extend(rest);
         bounds

@@ -7,7 +7,7 @@ struct Constant<T: Copyable>: Collection {
     }
 }
 
-fn first<C: Collection>(items: C) -> C.Element {
+fn first<C: Collection<Element: Copyable>>(items: C) -> C.Element {
     ret items[0];
 }
 

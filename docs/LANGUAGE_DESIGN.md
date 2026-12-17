@@ -115,7 +115,7 @@ Run `cargo test -p cli --test ownership` from the repository root. On Linux this
 
 ## Decisions to make before expanding the standard library
 
-1. Decide how to constrain an associated type such as a collection’s element to be copyable.
+1. Decide whether conditional implementations need conditions on multiple parameters or deeper associated paths.
 2. Decide whether free function calls should mark mutable arguments explicitly. Today the declaration carries `mut` and callers pass a writable binding.
 3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
 4. Use the [allocation tests](../cli/tests/driver.rs) as a baseline when optimizing away redundant retain and release pairs.

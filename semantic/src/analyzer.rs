@@ -1817,14 +1817,31 @@ impl Analyzer {
             .zip(generic_args.iter())
             .collect();
 
-        let substituted_body = self.substitute_stmts(&template.body, &substitution_map);
+        let mut substituted_body = self.substitute_stmts(&template.body, &substitution_map);
+        let mut conformances = template.conformances.clone();
+        for implementation in &template.conditional {
+            let Some(&&argument) = substitution_map.get(&implementation.parameter) else {
+                continue;
+            };
+            if implementation
+                .bounds
+                .protocols
+                .iter()
+                .all(|bound| self.satisfies(argument, *bound))
+            {
+                conformances.push(implementation.protocol);
+                substituted_body
+                    .extend(self.substitute_stmts(&implementation.methods, &substitution_map));
+            }
+        }
 
         let new_name = self.specialized_name(name, generic_args);
         let new_uncompiled_struct = UncompiledCompositeType {
             name: new_name,
             generic_params: None, // It's a concrete type now
             body: substituted_body,
-            conformances: template.conformances.clone(),
+            conformances,
+            conditional: vec![],
         };
 
         let new_struct_stmt = Stmt {

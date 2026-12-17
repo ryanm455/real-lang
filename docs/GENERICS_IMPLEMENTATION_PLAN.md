@@ -68,11 +68,14 @@ Run `cargo run -p cli -- --analyze-only examples/collection.rl` to inspect the t
 
 The [pair example](../examples/pair.rl) constructs a two-field value, updates a copy, and reverses the field types in a method result. The [native tests](../cli/tests/inference.rs) check both copies after the functions return.
 
+## Associated requirements and conditional witnesses
+
+A bound such as `C: Collection<Element: Copyable>` gives the abstract associated type its own requirements. Each call checks the concrete witness or the forwarded abstract proof. A conditional `impl Score where T: Score` is checked separately with the stronger bounds. Only matching specializations receive its methods and conformance. See [constraints](../examples/constraints.rl).
+
 ## Next experiments
 
 | Experiment | What it would establish |
 | --- | --- |
-| Constrain an associated type | A collection algorithm can require a specific operation on its elements ([#4](https://github.com/ryanm455/real-lang/issues/4)) |
 | Pass a pair through a foreign function | The target ABI agrees with C on argument and return conventions ([#3](https://github.com/ryanm455/real-lang/issues/3)) |
 
 ## Array storage

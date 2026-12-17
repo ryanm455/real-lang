@@ -182,6 +182,15 @@ pub type GenericParameter = (Symbol, GenericBounds);
 pub struct GenericBounds {
     pub span: SimpleSpan,
     pub protocols: Vec<Type>,
+    pub associated: Vec<GenericParameter>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConditionalConformance {
+    pub protocol: Symbol,
+    pub parameter: Symbol,
+    pub bounds: GenericBounds,
+    pub methods: Vec<Stmt>,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +257,7 @@ pub struct UncompiledCompositeType {
     pub generic_params: Option<Vec<GenericParameter>>,
     pub body: Vec<Stmt>,
     pub conformances: Vec<Symbol>,
+    pub conditional: Vec<ConditionalConformance>,
 }
 
 #[derive(Clone, Debug)]

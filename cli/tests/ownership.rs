@@ -549,3 +549,12 @@ fn generic_transfer_does_not_require_copyability() {
         true,
     );
 }
+
+#[test]
+fn associated_copy_bound_rejects_a_unique_array_element() {
+    check(
+        "fn first<C: Collection<Element: Copyable>>(xs:C) -> C.Element { ret xs[0]; } let items = [new Resource {id:1}]; let r = first(items);",
+        "Copyable required by C.Element",
+        false,
+    );
+}
