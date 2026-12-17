@@ -21,7 +21,6 @@ impl Analyzer {
         checker.symbol_table = self.symbol_table.clone();
         checker.function_templates = self.function_templates.clone();
         checker.instantiation_cache = self.instantiation_cache.clone();
-        checker.specializations = self.specializations.clone();
         // Nested blocks belong to the declaration, not an outer emission pass.
         checker.analysis_depth = 1;
 
@@ -291,7 +290,8 @@ impl Analyzer {
                 if let TypeKind::Named(name) = self.type_store.get(*base)
                     && let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
                         actual.get_kind(&self.type_store)
-                    && let Some((origin, args)) = self.specializations.get(&def.borrow().name)
+                    && let Some((origin, args)) =
+                        self.type_store.specializations.get(&def.borrow().name)
                     && origin == name
                 {
                     for (id, arg) in parameters.iter().zip(args) {
@@ -415,6 +415,7 @@ impl Analyzer {
         };
         let name = def.borrow().name;
         let (owner, args) = self
+            .type_store
             .specializations
             .get(&name)
             .cloned()

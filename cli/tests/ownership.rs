@@ -392,7 +392,7 @@ fn element_borrows_cannot_escape_or_overlap_mutation() {
         ("fn bad(a: Array<Int>) { a.append(1); }", "immutable"),
         ("let a = [1]; a[0] = 2;", "immutable"),
         (
-            "fn bad(mut a: Array<Int>) -> Array<Int> { ret a; }",
+            "fn bad(mut a: Array<Resource>) -> Array<Resource> { ret a; }",
             "Cannot move borrowed",
         ),
         (
@@ -422,4 +422,22 @@ fn element_borrows_cannot_escape_or_overlap_mutation() {
     ] {
         check(program, message, false);
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn unconsumed_parameters_are_released_on_fallthrough_and_explicit_return() {
+    check(
+        r#"
+fn finish(consuming item: Resource, early: Bool) {
+    let local = new Resource { id: 3 };
+    if early { ret; }
+    observe(item.id);
+}
+finish(new Resource { id: 1 }, true);
+finish(new Resource { id: 2 }, false);
+"#,
+        "drop3 drop1 read2 drop3 drop2",
+        true,
+    );
 }

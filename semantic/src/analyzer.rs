@@ -23,7 +23,6 @@ pub struct Analyzer {
     file_id: FileId,
     type_store: TypeStorage,
     instantiation_cache: HashMap<(Symbol, Vec<ResolvedType>), TypeId>,
-    specializations: HashMap<Symbol, (Symbol, Vec<Type>)>,
     struct_templates: Vec<Stmt>,
     function_templates: HashMap<TypeId, Stmt>,
     abstract_parameters: HashSet<Symbol>,
@@ -93,7 +92,6 @@ impl Analyzer {
             file_id,
             type_store,
             instantiation_cache: HashMap::new(),
-            specializations: HashMap::new(),
             struct_templates: Vec::new(),
             function_templates: HashMap::new(),
             abstract_parameters: HashSet::new(),
@@ -1360,7 +1358,7 @@ impl Analyzer {
         };
         let lhs_ty = lhs.ty;
         if let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store).clone()
-            && let Some((base, args)) = self.specializations.get(&def.borrow().name)
+            && let Some((base, args)) = self.type_store.specializations.get(&def.borrow().name)
             && base.as_str() == "Array"
         {
             if matches!(field_name.as_str(), "storage" | "count" | "reserved")
@@ -1390,8 +1388,9 @@ impl Analyzer {
                 );
                 return;
             }
-            if matches!(field_name.as_str(), "clone" | "push")
-                && self.type_store.requires_drop(args[0])
+            if expr.span.file_id == self.file_id
+                && matches!(field_name.as_str(), "clone" | "push")
+                && !self.type_store.is_copyable(args[0])
             {
                 self.report_error_and_set_invalid(
                     SemanticError::InvalidOperation {
@@ -1566,7 +1565,7 @@ impl Analyzer {
         if let (ExprKind::StructInstantiation(inst), TypeKind::CompositeInstance(def)) =
             (&mut expr.kind, target.get_kind(&self.type_store).clone())
             && inst.generic_args.is_none()
-            && let Some((origin, args)) = self.specializations.get(&def.borrow().name)
+            && let Some((origin, args)) = self.type_store.specializations.get(&def.borrow().name)
             && *origin == inst.name
         {
             inst.generic_args = Some(args.clone());
@@ -1789,7 +1788,8 @@ impl Analyzer {
 
         self.register_names(&new_struct_stmt);
         let concrete = *self.symbol_table.lookup(&new_name).unwrap();
-        self.specializations
+        self.type_store
+            .specializations
             .insert(new_name, (name, generic_args.to_vec()));
         self.instantiation_cache
             .insert((name, keys), concrete.get_id());

@@ -791,3 +791,68 @@ run();
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn copied_buffers_preserve_value_semantics_for_nested_arrays_and_strings() {
+    check(
+        r#"
+extern fn check(n:Int,ok:Bool);
+fn copy<T>(xs: T) -> T { ret xs; }
+fn strings() {
+    let mut xs = ["first", "second"];
+    xs.reserve(8);
+    let mut ys = xs;
+    let s = ys[1];
+    ys[0] = "changed";
+    xs.append(s);
+    check(ys[0].len()+36, xs[0].len()==5);
+    check(xs[2].len()+37,ys.len()==2);
+    let zs = xs.push(s);
+    check(zs[3].len()+37,xs.len()==3);
+}
+fn nested() {
+    let mut a = [[41],[42]];
+    let mut b = copy(a);
+    let mut x = b[0];
+    x.append(43);
+    b[0] = x;
+    a[1] = [7];
+    check(b[0][1],a[0].len()==1);
+    check(b[1][0]+1,a[1][0]==7);
+}
+strings();
+nested();
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn copies_survive_empty_buffers_self_assignment_and_aliased_replacement() {
+    check(
+        r#"
+extern fn check(n: Int, ok: Bool);
+fn run() {
+    let mut a: Array<Int> = [];
+    let mut b = a;
+    a.append(43);
+    check(a[0], b.len() == 0);
+    b = a;
+    b = b;
+    b[0] = 11;
+    check(a[0], b[0] == 11);
+    let mut xs = [a, b];
+    let original = xs;
+    xs[0] = xs[1];
+    xs.append(xs[0]);
+    check(original[0][0], xs[2][0] == 11);
+}
+run();
+"#,
+        None,
+        true,
+    );
+}

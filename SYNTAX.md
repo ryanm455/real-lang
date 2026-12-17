@@ -150,16 +150,29 @@ names.reserve(8);
 extend(names, "Grace");
 names[0] = "Lin";
 let length = names[1].len();
-let saved = names[1].clone();
+let saved = names[1];
 ```
 
 A plain parameter borrows for reading. A `mut` parameter requires exclusive access to a mutable binding or writable field for the call. A `consuming` parameter accepts ownership. These modifiers appear on the declaration. The compiler rejects passing the same binding to two mutable parameters or borrowing an element alongside a mutable borrow of its array. A nested read such as `xs.append(xs[0])` for integers finishes before the append starts.
 
-Array and string bindings move on assignment. `append` consumes one element and doubles capacity when full, starting at one. `reserve(n)` ensures space for at least `n` elements without changing the length. `capacity()` reports available slots including those in use. Reads and indexed writes check the length even when there is spare capacity. Replacing an element releases its old value. The array releases remaining elements in reverse order.
+### Copy-on-write storage
 
-For an owning element, `names[1]` borrows for the expression. You can read its fields, call a read-only method, or pass it to a borrowing parameter. Storing or returning it directly would move it out of the array. Use an explicit clone when the element provides one. Array-level `clone` and functional `push` still require copyable elements and produce independent buffers. Bind an owning temporary to a local before borrowing it.
+```real-lang
+let mut a = [1, 2];
+a.reserve(8);
+let mut b = a;
+b.append(3);
+b[0] = 4;
+// a contains [1, 2] and b contains [4, 2, 3].
+```
 
-Strings own UTF-8 bytes. `len()` counts bytes and `byte(i)` returns an integer from 0 to 255. String escapes follow JSON syntax. Use `clone()` for an independent string. `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+Assignment and `clone()` share a buffer for strings and arrays of copyable elements. This includes arrays of strings and nested copyable arrays. The first write to a shared array copies its live elements into private storage, even when it has spare capacity. Copying an inner array or a string retains its buffer. Reads borrow without retaining unless you save the result as a separate value.
+
+`append` doubles capacity when full, starting at one. `reserve(n)` requests unique storage for at least `n` elements, so it can detach a shared array without increasing its capacity. Neither operation shrinks storage. `capacity()` counts all slots. Reads and indexed writes check the length. Functional `push` returns an extended copy.
+
+An array containing a unique resource moves on assignment. You can borrow an element to read its fields or call a read-only method. Moving it out by indexing, cloning the array and calling functional `push` are rejected. Indexed replacement drops the old value. The final owner releases live elements in reverse order. Bind an owning temporary to a local before borrowing it.
+
+Strings own UTF-8 bytes. `len()` counts bytes and `byte(i)` returns an integer from 0 to 255. String escapes follow JSON syntax. `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
 
 ## Type inference
 

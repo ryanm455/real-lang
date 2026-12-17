@@ -82,29 +82,14 @@ fn out_of_bounds_indices_trap() {
     }
 }
 
-#[test]
 #[cfg(target_os = "linux")]
-fn append_allocates_only_when_the_buffer_is_full() {
+fn check_allocations(source: &str) {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("allocations.rl");
     let exe = dir.path().join("allocations");
     fs::write(
         &input,
-        r#"
-extern fn counts(allocations: Int, releases: Int);
-fn fill() {
-    let mut xs = [0];
-    let mut i = 1;
-    while i < 1024 { xs.append(i); i = i + 1; }
-    counts(11, 10);
-    xs.reserve(2048);
-    while i < 2048 { xs.append(i); i = i + 1; }
-    xs[0] = xs[1024];
-    counts(12, 11);
-}
-fill();
-counts(12, 12);
-"#,
+        format!("extern fn counts(allocations: Int, releases: Int);\n{source}"),
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cli"))
@@ -127,5 +112,84 @@ counts(12, 12);
             .status()
             .unwrap()
             .success()
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn append_allocates_only_when_the_buffer_is_full() {
+    check_allocations(
+        r#"
+fn fill() {
+    let mut xs = [0];
+    let mut i = 1;
+    while i < 1024 { xs.append(i); i = i + 1; }
+    counts(11, 10);
+    xs.reserve(2048);
+    while i < 2048 { xs.append(i); i = i + 1; }
+    xs[0] = xs[1024];
+    counts(12, 11);
+}
+fill();
+counts(12, 12);
+"#,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn copies_share_until_the_first_write_and_release_the_last_reference() {
+    check_allocations(
+        r#"
+fn alias(a: Array<Int>) -> Array<Int> { ret a; }
+fn edit() {
+    let mut a = [1, 2];
+    a.reserve(8);
+    let mut b = a;
+    let mut c = b.clone();
+    let d = alias(c);
+    counts(2, 1);
+    b.append(3);
+    b[0] = 4;
+    counts(3, 1);
+    c[0] = 5;
+    c.append(6);
+    counts(4, 1);
+    a.reserve(16);
+    counts(5, 1);
+    let mut e = [7];
+    let mut f = e;
+    f.append(8);
+    e[0] = 9;
+    counts(7, 1);
+}
+edit();
+counts(7, 7);
+"#,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn nested_detachment_retains_only_live_elements() {
+    check_allocations(
+        r#"
+fn edit() {
+    let first = "first";
+    let second = first.clone();
+    let mut xs = [first, second];
+    xs.reserve(12);
+    let mut ys = xs;
+    let saved = ys[0];
+    counts(3, 1);
+    ys[0] = "changed";
+    counts(5, 1);
+    xs.append(saved);
+    ys[1] = first;
+    counts(5, 1);
+}
+edit();
+counts(5, 5);
+"#,
     );
 }

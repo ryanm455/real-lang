@@ -3,6 +3,10 @@ use super::*;
 use cranelift_codegen::ir::TrapCode;
 use syntax::ty::BufferOp;
 
+// A single allocation holds an i64 owner count followed by aligned data.
+// All supported native element alignments are at most eight bytes.
+const HEADER: i32 = 8;
+
 impl FunctionTranslator<'_> {
     fn allocator(
         &mut self,
@@ -38,7 +42,7 @@ impl FunctionTranslator<'_> {
 
     fn bytes(&mut self, count: Value, layout: &Layout) -> Value {
         // An unsigned comparison rejects negative counts as well as overflow.
-        let max = isize::MAX as i64 / i64::from(layout.size);
+        let max = (isize::MAX as i64 - i64::from(HEADER)) / i64::from(layout.size);
         let invalid = self
             .builder
             .ins()
@@ -61,10 +65,11 @@ impl FunctionTranslator<'_> {
         span: SimpleSpan,
     ) -> Result<Value, Located<CodegenError>> {
         let bytes = self.bytes(count, layout);
-        // Even empty buffers get a valid, independently freeable allocation.
-        let one = self.builder.ins().iconst(self.ptr_type, 1);
-        let size = self.builder.ins().umax(bytes, one);
-        self.allocator("malloc", size, span)
+        let size = self.builder.ins().iadd_imm(bytes, i64::from(HEADER));
+        let base = self.allocator("malloc", size, span)?;
+        let one = self.builder.ins().iconst(types::I64, 1);
+        self.builder.ins().store(MemFlags::new(), one, base, 0);
+        Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
     }
 
     pub(super) fn buffer_call(
@@ -81,7 +86,33 @@ impl FunctionTranslator<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         match (op, values.as_slice()) {
             (BufferOp::Allocate, [count]) => self.buffer(*count, &layout, span),
-            (BufferOp::Free, [ptr]) => self.allocator("free", *ptr, span),
+            (BufferOp::Free, [ptr]) => {
+                let base = self.builder.ins().iadd_imm(*ptr, -i64::from(HEADER));
+                self.allocator("free", base, span)
+            }
+            (BufferOp::Retain | BufferOp::Release | BufferOp::IsUnique, [ptr]) => {
+                let owners = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlags::new(), *ptr, -HEADER);
+                if op == BufferOp::IsUnique {
+                    return Ok(self.builder.ins().icmp_imm(IntCC::Equal, owners, 1));
+                }
+                let delta = if op == BufferOp::Retain { 1 } else { -1 };
+                let next = self.builder.ins().iadd_imm(owners, delta);
+                let overflow = self.builder.ins().icmp_imm(IntCC::SignedLessThan, next, 0);
+                self.builder
+                    .ins()
+                    .trapnz(overflow, TrapCode::IntegerOverflow);
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), next, *ptr, -HEADER);
+                if op == BufferOp::Release {
+                    Ok(self.builder.ins().icmp_imm(IntCC::Equal, next, 0))
+                } else {
+                    Ok(self.null())
+                }
+            }
             (BufferOp::NeedsDrop, []) => Ok(self
                 .builder
                 .ins()

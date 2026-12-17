@@ -21,6 +21,8 @@ pub struct InternalTypeId(TypeId);
 #[derive(Clone)]
 pub struct TypeStorage {
     types: Vec<TypeKind>,
+    /// Concrete name to template and resolved arguments, shared with ownership lowering.
+    pub specializations: HashMap<Symbol, (Symbol, Vec<crate::ty::Type>)>,
     type_map: HashMap<TypeKind, InternalTypeId>,
     external_id_map: HashMap<TypeId, InternalTypeId>,
 }
@@ -29,6 +31,7 @@ impl TypeStorage {
     pub fn new() -> Self {
         Self {
             types: Vec::new(),
+            specializations: HashMap::new(),
             type_map: HashMap::new(),
             external_id_map: HashMap::new(),
         }
@@ -102,6 +105,24 @@ impl TypeStorage {
         left == right
             || matches!((self.resolved(left), self.resolved(right)),
             (Some(a), Some(b)) if a == b)
+    }
+
+    /// Only the library's shared values can be copied while requiring cleanup.
+    /// A user-defined clone method alone never grants implicit copying.
+    pub fn is_shared_value(&self, ty: crate::ty::Type) -> bool {
+        let (TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def)) =
+            ty.get_kind(self)
+        else {
+            return false;
+        };
+        let name = def.borrow().name;
+        name.as_str() == "String"
+            || matches!(self.specializations.get(&name),
+            Some((origin, args)) if origin.as_str() == "Array" && self.is_copyable(args[0]))
+    }
+
+    pub fn is_copyable(&self, ty: crate::ty::Type) -> bool {
+        !self.requires_drop(ty) || self.is_shared_value(ty)
     }
 
     /// A value owns its stored fields even without a user-defined destructor.

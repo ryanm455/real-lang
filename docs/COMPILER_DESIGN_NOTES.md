@@ -25,6 +25,12 @@ The ownership pass checks arguments left to right. It reserves a mutable argumen
 
 Mutable aggregate arguments pass their storage address. For a scalar the caller supplies a temporary slot, the callee writes it on each return, and the caller updates the original binding. The [allocation fixture](../cli/tests/fixtures/allocations.c) wraps malloc and free at link time to count actual buffer growth and cleanup.
 
+## Buffer lifetime
+
+A native allocation starts with an eight-byte owner count. The storage pointer addresses the first element after that header. Literals start with one owner, including empty arrays. The compiler inserts a library `clone` call when an existing shared value is needed as an owned result. Fresh results already own their reference. The final release destroys initialized elements in reverse order and frees the allocation.
+
+The [library](../std/array.rl) chooses between relocation and duplication. Unique growth transfers the initialized bytes without destroying the relocated elements. Detaching a shared buffer of strings or nested arrays also retains each copied element's backing storage. A buffer of unique resources can only relocate. The [driver tests](../cli/tests/driver.rs) check allocation and release counts for both growth and detachment.
+
 ## Why the experimental IR is separate
 
 The native compiler lowers the typed AST directly to Cranelift. The frontend owns the type store during analysis and hands the frozen store and function bodies to code generation. `--emit-ir` records the Cranelift functions already compiled for the object file. The [experimental transform](../ir/src/transform.rs) separately borrows the syntax tree and type store and returns its own module. It has no native backend.

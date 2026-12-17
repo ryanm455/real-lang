@@ -11,7 +11,7 @@ impl Analyzer {
     ) -> Result<Type, Located<SemanticError>> {
         let mut visited = false;
         let element = if let TypeKind::CompositeInstance(def) = expected.get_kind(&self.type_store)
-            && let Some((origin, args)) = self.specializations.get(&def.borrow().name)
+            && let Some((origin, args)) = self.type_store.specializations.get(&def.borrow().name)
             && origin.as_str() == "Array"
         {
             args[0]
@@ -58,7 +58,10 @@ impl Analyzer {
         let op = match name {
             "allocate" => BufferOp::Allocate,
             "copy" => BufferOp::Copy,
-            "load" => BufferOp::Load,
+            "load" | "duplicate" => BufferOp::Load,
+            "retain" => BufferOp::Retain,
+            "release" => BufferOp::Release,
+            "isUnique" => BufferOp::IsUnique,
             "store" | "initialize" => BufferOp::Store,
             "free" => BufferOp::Free,
             "destroy" => BufferOp::Destroy,
@@ -95,7 +98,11 @@ impl Analyzer {
             BufferOp::Copy => (vec![ptr, ptr, int], nil),
             BufferOp::Store => (vec![ptr, int, int, value], nil),
             BufferOp::Load | BufferOp::Destroy => (vec![ptr, int, int], value),
-            BufferOp::Free => (vec![ptr], nil),
+            BufferOp::Free | BufferOp::Retain => (vec![ptr], nil),
+            BufferOp::Release | BufferOp::IsUnique => {
+                let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
+                (vec![ptr], self.convert_definition_to_instance(&flag))
+            }
             BufferOp::NeedsDrop => {
                 let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
                 (vec![], self.convert_definition_to_instance(&flag))
@@ -118,7 +125,9 @@ impl Analyzer {
                 }
                 modes
             },
-            borrows_result: false,
+            // A detached outer buffer needs its own reference to each shared
+            // element. Reuse the same implicit clone as a user subscript.
+            borrows_result: name == "duplicate" && self.type_store.is_shared_value(*element),
             buffer_op: Some((op, *element)),
             name: symbol,
             params: params.into_iter().map(|ty| (symbol, ty)).collect(),

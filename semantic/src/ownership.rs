@@ -117,7 +117,8 @@ impl Ownership<'_> {
         }
         path.push(id);
         if self.owner_type(value.ty).is_some() {
-            self.call_destructor(value.clone(), out)?;
+            let call = self.unary_method(value.clone(), "drop")?;
+            out.push(Stmt::new(StmtKind::Expr(call), span));
         }
         let children: Vec<_> = match value.ty.get_kind(self.store) {
             TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d
@@ -150,19 +151,19 @@ impl Ownership<'_> {
         Ok(())
     }
 
-    fn call_destructor(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
+    fn unary_method(&mut self, value: Expr, method_name: &str) -> Result<Expr> {
         let span = value.span;
         let def = match value.ty.get_kind(self.store) {
             TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d.borrow(),
             _ => unreachable!(),
         };
-        let name = Symbol::intern(&format!("{}_drop", def.name));
+        let name = Symbol::intern(&format!("{}_{method_name}", def.name));
         let method = def
             .methods
             .iter()
-            .find(|(n, f)| n.as_str() == "drop" && f.params.len() == 1)
+            .find(|(n, f)| n.as_str() == method_name && f.params.len() == 1)
             .map(|(_, f)| f.clone())
-            .ok_or_else(|| invalid(span, "Missing destructor"))?;
+            .ok_or_else(|| invalid(span, format!("Missing {method_name} method")))?;
         drop(def);
         let result = method.return_type;
         let callee_ty = Type::new(self.store.add(TypeKind::Function(method)), span);
@@ -171,15 +172,11 @@ impl Ownership<'_> {
             generic_args: None,
             args: vec![value],
         };
-        out.push(Stmt::new(
-            StmtKind::Expr(Expr {
-                kind: ExprKind::Call(call),
-                ty: result,
-                span,
-            }),
+        Ok(Expr {
+            kind: ExprKind::Call(call),
+            ty: result,
             span,
-        ));
-        Ok(())
+        })
     }
 
     fn cleanup(&mut self, base: usize, out: &mut Vec<Stmt>) -> Result<()> {
@@ -273,6 +270,16 @@ impl Ownership<'_> {
         let owner = self.owned(expr.ty);
         let span = expr.span;
         let borrowed = self.borrowed_result(expr);
+        // Fresh results already own one reference. Only copies from existing
+        // places and borrowed subscripts acquire another reference.
+        if consume
+            && (borrowed || matches!(expr.kind, ExprKind::Variable(_) | ExprKind::Access(..)))
+            && self.store.is_shared_value(expr.ty)
+        {
+            self.expr(expr, false)?;
+            *expr = self.unary_method(expr.clone(), "clone")?;
+            return Ok(());
+        }
         if borrowed && consume {
             return Err(invalid(
                 span,
@@ -493,13 +500,18 @@ impl Ownership<'_> {
                         },
                     ));
                     let return_type = f.prototype.ty;
-                    let returns = Ownership {
+                    let mut function = Ownership {
                         store: self.store,
                         bindings,
                         captures: self.bindings.len(),
                         loans: vec![],
+                    };
+                    let returns = function.block(&mut f.body)?;
+                    // Explicit returns already clean up the whole function. On
+                    // fallthrough the block released locals but not parameters.
+                    if !returns {
+                        function.cleanup(function.captures, &mut f.body)?;
                     }
-                    .block(&mut f.body)?;
                     if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
                         return Err(invalid(stmt.span, "Missing return on a reachable path"));
                     }

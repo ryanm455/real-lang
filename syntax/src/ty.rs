@@ -228,6 +228,9 @@ impl PartialEq for CompositeType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferOp {
     Allocate,
+    Retain,
+    Release,
+    IsUnique,
     Copy,
     Load,
     Store,

@@ -16,6 +16,8 @@ fn extend(mut items: Array<String>, consuming word: String) {
 
 let mut names = ["Ada"];
 names.reserve(8);
+let original = names;
 extend(names, "Grace");
 names[0] = "Lin";
 let length = names[1].len();
+let unchanged = original[0];
