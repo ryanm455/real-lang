@@ -74,14 +74,43 @@ impl FunctionTranslator<'_> {
 
     pub(super) fn copy_value(&mut self, source: Value, layout: &Layout) -> Value {
         let copy = self.snapshot(source, layout);
-        for &offset in &layout.buffers {
+        self.retain_fields(copy, layout);
+        copy
+    }
+
+    fn retain_fields(&mut self, addr: Value, layout: &Layout) {
+        if let Some(offset) = layout.array_storage {
             let ptr = self
                 .builder
                 .ins()
-                .load(self.ptr_type, MemFlags::new(), copy, offset as i32);
+                .load(self.ptr_type, MemFlags::new(), addr, offset as i32);
             self.buffer_ownership(BufferOp::Retain, ptr);
+            return;
         }
-        copy
+        for (name, offset, field) in &layout.fields {
+            if !field.has_buffers {
+                continue;
+            }
+            let next = if let Some(index) = layout.cases.iter().position(|case| case == name) {
+                let active = self.builder.create_block();
+                let done = self.builder.create_block();
+                let tag = self.builder.ins().load(types::I8, MemFlags::new(), addr, 0);
+                let selected = self.builder.ins().icmp_imm(IntCC::Equal, tag, index as i64);
+                self.builder.ins().brif(selected, active, &[], done, &[]);
+                self.builder.seal_block(active);
+                self.builder.switch_to_block(active);
+                Some(done)
+            } else {
+                None
+            };
+            let child = self.builder.ins().iadd_imm(addr, i64::from(*offset));
+            self.retain_fields(child, field);
+            if let Some(done) = next {
+                self.builder.ins().jump(done, &[]);
+                self.builder.seal_block(done);
+                self.builder.switch_to_block(done);
+            }
+        }
     }
 
     fn buffer_ownership(&mut self, op: BufferOp, ptr: Value) -> Value {

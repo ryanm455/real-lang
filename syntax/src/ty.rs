@@ -183,6 +183,7 @@ impl Type {
 impl From<crate::ast::UncompiledCompositeType> for CompositeType {
     fn from(ast_composite_type: crate::ast::UncompiledCompositeType) -> Self {
         CompositeType {
+            cases: ast_composite_type.cases.clone(),
             name: ast_composite_type.name,
             template: ast_composite_type
                 .generic_params
@@ -199,6 +200,8 @@ impl From<crate::ast::UncompiledCompositeType> for CompositeType {
 
 #[derive(Clone, Debug)]
 pub struct CompositeType {
+    /// Declaration order determines the tag. Only payload cases have fields.
+    pub cases: Vec<Symbol>,
     pub name: Symbol,
     pub fields: Vec<(Symbol, Type, bool)>,
     pub methods: Vec<(Symbol, Rc<FunctionType>)>,

@@ -13,8 +13,9 @@ pub(crate) struct Layout {
     pub align: u8,
     // None denotes an inline aggregate, or Nil when size is zero.
     pub scalar: Option<Type>,
-    /// Offsets of array storage pointers held inline, including nested fields.
-    pub buffers: Vec<u32>,
+    pub cases: Vec<Symbol>,
+    pub has_buffers: bool,
+    pub array_storage: Option<u32>,
     pub fields: Vec<(Symbol, u32, Rc<Layout>)>,
 }
 
@@ -28,21 +29,48 @@ impl Layout {
             size: ty.bytes(),
             align: ty.bytes() as u8,
             scalar: Some(ty),
-            buffers: vec![],
+            cases: vec![],
+            has_buffers: false,
+            array_storage: None,
             fields: vec![],
         }
+    }
+
+    /// One byte of discriminant followed by a shared, aligned payload slot.
+    fn tagged(cases: Vec<Symbol>, members: Vec<(Symbol, Rc<Layout>)>) -> Option<Self> {
+        let align = members.iter().map(|(_, f)| f.align).max().unwrap_or(1);
+        let offset = u32::from(align);
+        let payload = members.iter().map(|(_, f)| f.size).max().unwrap_or(0);
+        let size = offset
+            .checked_add(payload)?
+            .checked_next_multiple_of(offset)?;
+        if size > i32::MAX as u32 {
+            return None;
+        }
+        Some(Self {
+            size,
+            align,
+            scalar: None,
+            cases,
+            has_buffers: members.iter().any(|(_, f)| f.has_buffers),
+            array_storage: None,
+            fields: members
+                .into_iter()
+                .map(|(name, f)| (name, offset, f))
+                .collect(),
+        })
     }
 
     fn record(members: Vec<(Symbol, Rc<Layout>)>) -> Option<Self> {
         let mut size = 0u32;
         let mut align = 1u8;
         let mut fields = Vec::new();
-        let mut buffers = Vec::new();
+        let mut has_buffers = false;
         for (name, field) in members {
             let offset = size.checked_next_multiple_of(field.align.into())?;
             size = offset.checked_add(field.size)?;
             align = align.max(field.align);
-            buffers.extend(field.buffers.iter().map(|inner| offset + inner));
+            has_buffers |= field.has_buffers;
             fields.push((name, offset, field));
         }
         // Use a byte for an empty value so that it remains distinct from Nil.
@@ -58,7 +86,9 @@ impl Layout {
             size,
             align,
             scalar,
-            buffers,
+            cases: vec![],
+            has_buffers,
+            array_storage: None,
             fields,
         })
     }
@@ -115,7 +145,9 @@ impl Layouts {
                     size: 0,
                     align: 1,
                     scalar: None,
-                    buffers: vec![],
+                    cases: vec![],
+                    has_buffers: false,
+                    array_storage: None,
                     fields: vec![],
                 });
             }
@@ -131,6 +163,10 @@ impl Layouts {
                 array = store.array_element(def.borrow().name).is_some();
                 for (name, field, _) in &def.borrow().fields {
                     members.push((*name, self.value(field, store)?));
+                }
+                if !def.borrow().cases.is_empty() {
+                    return Layout::tagged(def.borrow().cases.clone(), members)
+                        .ok_or_else(|| unsupported(ty, "Enum payload too large"));
                 }
             }
             TypeKind::Tuple(items) => {
@@ -151,7 +187,8 @@ impl Layouts {
                 .iter()
                 .find(|(name, _, _)| name.as_str() == "storage")
                 .ok_or_else(|| unsupported(ty, "Missing array storage"))?;
-            layout.buffers.push(*offset);
+            layout.has_buffers = true;
+            layout.array_storage = Some(*offset);
         }
         Ok(layout)
     }

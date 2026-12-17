@@ -27,6 +27,16 @@ pub enum Token {
     For,
     #[token("ret")]
     Ret,
+    #[token("enum")]
+    Enum,
+    #[token("case")]
+    Case,
+    #[token("match")]
+    Match,
+    #[token("=>")]
+    FatArrow,
+    #[token("?")]
+    Question,
     #[token("struct")]
     Struct,
     #[token("new")]

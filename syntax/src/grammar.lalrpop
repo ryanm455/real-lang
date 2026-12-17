@@ -26,6 +26,11 @@ extern {
         "while" => Token::While,
         "for" => Token::For,
         "ret" => Token::Ret,
+        "enum" => Token::Enum,
+        "case" => Token::Case,
+        "match" => Token::Match,
+        "=>" => Token::FatArrow,
+        "?" => Token::Question,
         "struct" => Token::Struct,
         "new" => Token::New,
         "type" => Token::Type,
@@ -114,7 +119,20 @@ Stmt: Stmt = {
     ExprStmt,
 };
 
+EnumCase: (Symbol, Option<Type>) = {
+    "case" <name:Ident> <payload:("(" <Type> ")")?> ";" => (name, payload),
+};
+
 StructStmt: Stmt = {
+    <start:@L> "enum" <name:Ident> <generic_params:OptGenericParams> "{" <variants:EnumCase+> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let cases = variants.iter().map(|(case, _)| *case).collect();
+        let body = variants.into_iter().filter_map(|(case, payload)| payload.map(|ty|
+            Stmt::new(StmtKind::VarDecl(case, false, ty, None), ty.span))).collect();
+        Stmt::new(StmtKind::Struct(UncompiledCompositeType {
+            name, cases, generic_params, body, conformances: vec![], conditional: vec![],
+        }), span)
+    },
     <start:@L> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <conditional:ConditionalImpl*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
@@ -123,6 +141,7 @@ StructStmt: Stmt = {
             kind: StmtKind::Struct(UncompiledCompositeType {
                 name,
                 generic_params,
+                cases: vec![],
                 body: composite_body,
                 conformances: conformances.unwrap_or_default(),
                 conditional,
@@ -479,7 +498,17 @@ UnaryExpr: Expr = {
     PrimaryExpr,
 };
 
+MatchArm: MatchArm = {
+    <case:Ident> <binding:("(" <Ident> ")")?> "=>" <value:Expr> =>
+        MatchArm { case, binding, value, cleanup: vec![] },
+};
+
 PrimaryExpr: Expr = {
+    <start:@L> "match" <consume:"consuming"?> <subject:Expr> "{" <arms:Comma<MatchArm>> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr::new(ExprKind::Match(MatchExpr { subject: Box::new(subject), consuming: consume.is_some(), arms }),
+            Type::new(type_store.add(TypeKind::Unknown), span), span)
+    },
     <start:@L> "[" <items:Comma<Expr>> "]" <end:@R> => {
         let span = SimpleSpan::new(start,end,file_id);
         Expr { kind: ExprKind::Array(items), ty: Type::new(type_store.add(TypeKind::Unknown),span), span }
@@ -681,6 +710,11 @@ UnaryOp: UnaryOp = {
 };
 
 Type: Type = {
+    <inner:Type> "?" <end:@R> => {
+        let base = type_store.add(TypeKind::Named(Symbol::intern("Optional")));
+        let id = type_store.add(TypeKind::GenericInstance(base, vec![inner.get_id()]));
+        Type::new(id, SimpleSpan::new(inner.span.start, end, file_id))
+    },
     TypePath,
     <start:@L> <name:Ident> "<" <args:Comma<Type>> ">" <members:("." <Ident>)*> <last:@R> => {
         let base = type_store.add(TypeKind::Named(name));

@@ -1,4 +1,5 @@
 mod buffers;
+mod enums;
 use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
 use cranelift_module::Module;
@@ -171,7 +172,12 @@ impl<'a> FunctionTranslator<'a> {
                 }
                 self.translate_call(&call.callee, &call.args, &expr.ty)
             }
+            ast::ExprKind::Match(m) => self.translate_match(expr, m),
             ast::ExprKind::Record(fields) => {
+                let layout = self.layouts.value(&expr.ty, self.store)?;
+                if !layout.cases.is_empty() {
+                    return self.translate_case(&layout, &fields[0]);
+                }
                 self.translate_record(&expr.ty, fields.iter().map(|(_, field)| field))
             }
             ast::ExprKind::Tuple(items) => self.translate_record(&expr.ty, items.iter()),

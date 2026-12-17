@@ -125,6 +125,7 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Access(Box<Expr>, Symbol),
     StructInstantiation(StructInstantiationExpr),
+    Match(MatchExpr),
     Ternary {
         cond: Box<Expr>,
         then: Box<Expr>,
@@ -135,6 +136,46 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: Type,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchExpr {
+    pub subject: Box<Expr>,
+    pub consuming: bool,
+    pub arms: Vec<MatchArm>,
+}
+
+impl MatchExpr {
+    pub fn map_exprs<E>(
+        mut self,
+        mut transform: impl FnMut(Expr) -> Result<Expr, E>,
+    ) -> Result<Self, E> {
+        self.subject = Box::new(transform(*self.subject)?);
+        self.arms = self
+            .arms
+            .into_iter()
+            .map(|arm| {
+                Ok(MatchArm {
+                    value: transform(arm.value)?,
+                    cleanup: arm
+                        .cleanup
+                        .into_iter()
+                        .map(&mut transform)
+                        .collect::<Result<_, _>>()?,
+                    ..arm
+                })
+            })
+            .collect::<Result<_, E>>()?;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub case: Symbol,
+    pub binding: Option<Symbol>,
+    pub value: Expr,
+    pub cleanup: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +297,7 @@ pub type GlobalDecl = (Symbol, Type);
 
 #[derive(Clone, Debug)]
 pub struct UncompiledCompositeType {
+    pub cases: Vec<Symbol>,
     pub name: Symbol,
     pub generic_params: Option<Vec<GenericParameter>>,
     pub body: Vec<Stmt>,
@@ -279,6 +321,18 @@ impl fmt::Display for Expr {
 impl fmt::Display for ExprKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ExprKind::Match(m) => {
+                let mode = if m.consuming { "consuming " } else { "" };
+                write!(f, "match {mode}{} {{ ", m.subject)?;
+                for arm in &m.arms {
+                    write!(f, "{}", arm.case)?;
+                    if let Some(name) = arm.binding {
+                        write!(f, "({name})")?;
+                    }
+                    write!(f, " => {}, ", arm.value)?;
+                }
+                write!(f, "}}")
+            }
             ExprKind::Literal(literal) => write!(f, "{}", literal),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             ExprKind::Copy(value) => write!(f, "copy({value})"),
@@ -489,6 +543,21 @@ impl fmt::Display for StmtKind {
             StmtKind::Fn(func) => write!(f, "{}", func.borrow()),
             StmtKind::Prototype(proto) => write!(f, "{}", proto.borrow()),
             StmtKind::Struct(struct_ty) => {
+                if !struct_ty.cases.is_empty() {
+                    writeln!(f, "enum {} {{", struct_ty.name)?;
+                    for case in &struct_ty.cases {
+                        write!(f, "  case {case}")?;
+                        for member in &struct_ty.body {
+                            if let StmtKind::VarDecl(n, _, ty, _) = &member.kind
+                                && n == case
+                            {
+                                write!(f, "({ty})")?;
+                            }
+                        }
+                        writeln!(f, ";")?;
+                    }
+                    return write!(f, "}}");
+                }
                 writeln!(f, "struct {} {{", struct_ty.name)?;
                 for stmt in struct_ty.body.iter() {
                     writeln!(

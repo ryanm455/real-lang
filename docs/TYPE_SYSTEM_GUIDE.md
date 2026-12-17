@@ -29,9 +29,15 @@ This is an internal convention. The compiler rejects aggregate parameters and re
 
 The [backend mapping](../codegen/src/layout.rs) also recognizes `Builtin.Float64`. A complete user-facing `Float` implementation is still missing. The [String implementation](../std/string.rl) owns an `Array<Builtin.UInt8>`.
 
+### Tagged enums
+
+An enum has a one-byte tag in declaration order, starting at zero. The current limit is 256 cases. The [native layout](../codegen/src/layout.rs) aligns a single payload slot to the strictest case alignment, reserves enough space for the largest payload and rounds up the total size. A payload-free enum occupies one byte. On the tested 64-bit target, `Bool?` occupies two bytes and `Int?` occupies sixteen.
+
+Only the active payload is live. [Match lowering](../codegen/src/func_translator/enums.rs) dispatches on the tag before reading a payload and saves the result before running arm cleanup. Copies of shared values test the tag before retaining nested buffers. An inactive field may contain stale bytes and must never be interpreted as a valid value.
+
 ## Copyability and cleanup
 
-The [type store](../syntax/src/type_provider.rs) classifies a concrete value using its stored fields. Structs and tuples inherit the most restrictive classification among their members. The compiler treats a library array as shared when its elements are copyable and move-only otherwise.
+The [type store](../syntax/src/type_provider.rs) classifies a concrete value using its stored fields. Structs, tuples and enums inherit the most restrictive classification among their members. The compiler treats a library array as shared when its elements are copyable and move-only otherwise.
 
 | Classification | Example | Assignment | Cleanup |
 | --- | --- | --- | --- |

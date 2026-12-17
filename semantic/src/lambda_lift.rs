@@ -170,6 +170,7 @@ impl LambdaLifter {
             ExprKind::Temporary(value, name, cleanup) => {
                 ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
             }
+            ExprKind::Match(m) => ExprKind::Match(m.map_exprs(|e| self.lift_expr(e))?),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.lift_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs
@@ -394,6 +395,18 @@ impl LambdaLifter {
                 self.find_free_variables_in_expr(array, free_vars, defined_vars);
                 self.find_free_variables_in_expr(index, free_vars, defined_vars);
             }
+            ExprKind::Match(m) => {
+                self.find_free_variables_in_expr(&m.subject, free_vars, defined_vars);
+                for arm in &m.arms {
+                    if let Some(name) = arm.binding {
+                        defined_vars.insert(name);
+                    }
+                    self.find_free_variables_in_expr(&arm.value, free_vars, defined_vars);
+                    for e in &arm.cleanup {
+                        self.find_free_variables_in_expr(e, free_vars, defined_vars);
+                    }
+                }
+            }
             ExprKind::Ternary { cond, then, r#else } => {
                 self.find_free_variables_in_expr(cond, free_vars, defined_vars);
                 self.find_free_variables_in_expr(then, free_vars, defined_vars);
@@ -596,6 +609,7 @@ impl LambdaLifter {
                     .map(|e| self.replace_expr(e))
                     .collect::<Result<_, _>>()?,
             ),
+            ExprKind::Match(m) => ExprKind::Match(m.map_exprs(|e| self.replace_expr(e))?),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.replace_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs

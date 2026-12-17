@@ -2,7 +2,9 @@
 //! returns are still explicit. Each local has a distinct symbol after lowering.
 use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
-use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, ParamMode, Stmt, StmtKind};
+use syntax::ast::{
+    BinOp, CallExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt, StmtKind,
+};
 use syntax::ty::{Type, TypeId, TypeKind};
 use syntax::type_provider::{TypeStorage, ValueSemantics};
 
@@ -98,7 +100,7 @@ impl Ownership<'_> {
     fn drop_fields(
         &mut self,
         value: Expr,
-        emit: &mut impl FnMut(Expr),
+        emit: &mut dyn FnMut(Expr),
         path: &mut Vec<TypeId>,
     ) -> Result<()> {
         let span = value.span;
@@ -108,6 +110,43 @@ impl Ownership<'_> {
             return Err(invalid(span, "Recursive value has infinite size"));
         }
         path.push(id);
+        // The payload slots overlap. Dispatch by tag before projecting any field.
+        if let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
+            value.ty.get_kind(self.store).clone()
+            && !def.borrow().cases.is_empty()
+        {
+            let nil = Type::new(self.store.add(TypeKind::Nil), span);
+            let mut arms = vec![];
+            let def = def.borrow();
+            for &case in &def.cases {
+                let mut cleanup = vec![];
+                let mut binding = None;
+                if let Some((_, ty, _)) = def.fields.iter().find(|(n, _, _)| *n == case)
+                    && self.owned(*ty)
+                {
+                    let local = case.fresh();
+                    binding = Some(local);
+                    self.drop_fields(variable(local, *ty, span), &mut |e| cleanup.push(e), path)?;
+                }
+                arms.push(MatchArm {
+                    case,
+                    binding,
+                    value: Expr::new(ExprKind::Literal(Literal::Nil), nil, span),
+                    cleanup,
+                });
+            }
+            emit(Expr::new(
+                ExprKind::Match(MatchExpr {
+                    subject: Box::new(value),
+                    consuming: true,
+                    arms,
+                }),
+                nil,
+                span,
+            ));
+            path.pop();
+            return Ok(());
+        }
         if matches!(value.ty.get_kind(self.store),
             TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) if def.borrow().has_destructor())
         {
@@ -295,7 +334,11 @@ impl Ownership<'_> {
     fn is_temporary(&self, expr: &Expr) -> bool {
         matches!(
             expr.kind,
-            ExprKind::Call(_) | ExprKind::Record(_) | ExprKind::Tuple(_) | ExprKind::Array(_)
+            ExprKind::Call(_)
+                | ExprKind::Record(_)
+                | ExprKind::Tuple(_)
+                | ExprKind::Array(_)
+                | ExprKind::Match(_)
         ) && !self.borrowed_result(expr)
     }
 
@@ -366,6 +409,7 @@ impl Ownership<'_> {
                 }
                 *name = b.local;
             }
+            ExprKind::Match(m) => self.match_expr(m, span)?,
             ExprKind::Call(call) => {
                 if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store)
                     && f.name.as_str() == "drop"
@@ -430,6 +474,66 @@ impl Ownership<'_> {
             ExprKind::Literal(_) => {}
             _ => return Err(invalid(span, "Unexpected expression after desugaring")),
         }
+        Ok(())
+    }
+
+    fn match_expr(&mut self, m: &mut MatchExpr, span: SimpleSpan) -> Result<()> {
+        let consume = m.consuming || self.is_temporary(&m.subject);
+        let loans = self.loans.len();
+        self.argument(
+            &mut m.subject,
+            if consume {
+                ParamMode::Consume
+            } else {
+                ParamMode::Borrow
+            },
+            loans,
+            true,
+        )?;
+        let TypeKind::CompositeInstance(def) = m.subject.ty.get_kind(self.store).clone() else {
+            return Err(invalid(span, "Expected enum subject"));
+        };
+        let before = self.bindings.clone();
+        let mut joined: Option<Vec<Binding>> = None;
+        for arm in &mut m.arms {
+            self.bindings.clone_from(&before);
+            if let Some(name) = &mut arm.binding {
+                let ty = def
+                    .borrow()
+                    .fields
+                    .iter()
+                    .find(|(n, _, _)| *n == arm.case)
+                    .unwrap()
+                    .1;
+                let local = name.fresh();
+                self.bindings.push(Binding {
+                    source: *name,
+                    local,
+                    ty,
+                    mutable: false,
+                    borrowed: !consume,
+                    moved: None,
+                });
+                *name = local;
+            }
+            self.expr(&mut arm.value, true)?;
+            if arm.binding.is_some() {
+                let b = self.bindings.pop().unwrap();
+                if consume && b.moved.is_none() && self.owned(b.ty) {
+                    self.drop_fields(
+                        variable(b.local, b.ty, span),
+                        &mut |e| arm.cleanup.push(e),
+                        &mut vec![],
+                    )?;
+                }
+            }
+            if let Some(ref state) = joined {
+                self.merge(state, span)?;
+            } else {
+                joined = Some(self.bindings.clone());
+            }
+        }
+        self.loans.truncate(loans);
         Ok(())
     }
 
@@ -598,15 +702,7 @@ impl Ownership<'_> {
                     {
                         self.assignment(&mut op.lhs, &mut op.rhs, body)?;
                     } else {
-                        let discarded = self.owned(e.ty)
-                            && !self.borrowed_result(e)
-                            && matches!(
-                                e.kind,
-                                ExprKind::Call(_)
-                                    | ExprKind::Record(_)
-                                    | ExprKind::Tuple(_)
-                                    | ExprKind::Array(_)
-                            );
+                        let discarded = self.owned(e.ty) && self.is_temporary(e);
                         self.expr(e, discarded)?;
                         if discarded {
                             save(e, body);

@@ -54,6 +54,10 @@ Start with compile-time constraints and specialize generic code for concrete typ
 
 A collection chooses one element type through `type Element`. The [first element example](../examples/collection.rl) uses `C.Element` to express how the return type depends on the collection. Callers supply only the collection.
 
+### Alternatives and absence
+
+Use an enum for a closed set of alternatives and an exhaustive `match` to handle them. Adding a case should reveal each match that needs updating. The shorthand `T?` names the library enum `Optional<T>`. An empty optional is an ordinary typed value. Matching borrows a named subject by default, with `match consuming` for ownership transfer. See [enums and optionals](../SYNTAX.md#enums-optionals-and-matching).
+
 ### The boundary around unsafe operations
 
 Keep raw pointer types, address-taking and dereferencing out of everyday syntax. Put allocation, typed loads and stores, and foreign memory access behind a restricted `Builtin` interface. A low-level library can expose explicit unsafe operations for systems code and C interop. Ordinary collection access should check bounds and preserve ownership.

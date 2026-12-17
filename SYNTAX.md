@@ -217,6 +217,55 @@ The [standard protocols](std/protocol.rl) are independent. Use `T: Equatable + C
 
 `Array<T>` conforms to `Equatable` when `T: Equatable`. Two arrays are equal when their lengths match and each pair of elements at the same index compares equal. Two empty arrays are equal. Comparison borrows the elements and stops at the first mismatch. See [generic comparisons](examples/comparison.rl) for nested arrays and associated type constraints.
 
+## Enums, optionals and matching
+
+An enum stores one case at a time. Each case has either no payload or one typed payload. Use a tuple or struct to carry several values together.
+
+```real-lang
+enum Lookup<T> {
+    case found(T);
+    case missing;
+    case failed(String);
+}
+
+fn value<T: Copyable>(lookup: Lookup<T>) -> T? {
+    ret match lookup {
+        found(item) => Optional.some(item),
+        missing => Optional.none(),
+        failed(message) => Optional.none(),
+    };
+}
+
+let user = Lookup.found("Zoë");
+let name: String? = value(user);
+print(match name {
+    some(text) => "Hello, \(text)!",
+    none => "Hello, stranger!",
+});
+```
+
+`T?` expands to [Optional<T>](std/optional.rl). Construct a present value with `Optional.some(42)`. For an absent value, give the compiler a type through context, as in `let count: Int? = Optional.none();`, or write `Optional.none::<Int>()`. `Nil` means a function returns no value. It cannot be stored as an enum payload.
+
+A `match` expression evaluates its subject once. Cover every case exactly once, in any order. A payload case requires a binding, visible only in its arm. All arms must produce a compatible result type. Only the selected expression runs. See the [runnable example](examples/enums.rl).
+
+Matching a named value borrows it. Returning `item` in the example copies it, which requires `T: Copyable`. To move a unique payload out, take ownership of the enum and write `match consuming`.
+
+```real-lang
+enum Choice<T> {
+    case first(T);
+    case second(T);
+}
+
+fn take<T>(consuming choice: Choice<T>) -> T {
+    ret match consuming choice {
+        first(x) => x,
+        second(y) => y,
+    };
+}
+```
+
+A temporary subject is consumed automatically. When an arm finishes, the compiler releases any owned payload that the arm did not move. An enum is copyable only if every possible payload is copyable, even when the current case is empty.
+
 ## Arrays and strings
 
 ```real-lang

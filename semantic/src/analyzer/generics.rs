@@ -136,6 +136,7 @@ impl Analyzer {
             .abstract_parameters
             .insert(name, ValueSemantics::MoveOnly);
         let def = Rc::new(RefCell::new(SyntaxCompositeType {
+            cases: vec![],
             name,
             fields: Vec::new(),
             methods: Vec::new(),

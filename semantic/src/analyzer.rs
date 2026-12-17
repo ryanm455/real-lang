@@ -1,4 +1,5 @@
 mod arrays;
+mod enums;
 mod generics;
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use std::cell::RefCell;
@@ -151,6 +152,7 @@ impl Analyzer {
         let builtin_sy = Symbol::intern("Builtin");
 
         let builtin_ty_rc = Rc::new(RefCell::new(SyntaxCompositeType {
+            cases: vec![],
             name: builtin_sy,
             fields: vec![],
             methods: vec![],
@@ -394,6 +396,25 @@ impl Analyzer {
     }
 
     fn register_names(&mut self, stmt: &Stmt) {
+        if let StmtKind::Struct(def) = &stmt.kind {
+            let mut cases = HashSet::new();
+            for case in &def.cases {
+                if !cases.insert(case) || cases.len() > 256 {
+                    self.errors.push(Located::new(
+                        SemanticError::InvalidTypeDeclaration {
+                            message: if cases.len() > 256 {
+                                "Enums support at most 256 cases".into()
+                            } else {
+                                format!("Duplicate case {case}")
+                            },
+                        },
+                        stmt.span,
+                    ));
+                    break;
+                }
+            }
+        }
+
         match &stmt.kind {
             StmtKind::Prototype(p) => {
                 let p = p.borrow();
@@ -558,6 +579,14 @@ impl Analyzer {
                     match &stmt.kind {
                         StmtKind::VarDecl(field_name, is_mut, field_ty, _) => {
                             self.resolve_type(field_ty, &Some(cp.clone()), resolving);
+                            if !uncomp_ty.cases.is_empty()
+                                && matches!(field_ty.get_kind(&self.type_store), TypeKind::Nil)
+                            {
+                                self.errors.push(enums::invalid(
+                                    field_ty.span,
+                                    "Nil cannot be a payload. Declare a case without parentheses",
+                                ));
+                            }
                             cp.borrow_mut()
                                 .fields
                                 .push((*field_name, *field_ty, *is_mut));
@@ -1085,7 +1114,17 @@ impl Analyzer {
         expr: &'a mut Expr,
         resolving: &mut HashSet<Symbol>,
     ) -> &'a Type {
+        if let Some((name, case)) = self.enum_call(expr) {
+            if let Err(error) = self.construct_case(expr, name, case, resolving) {
+                self.report_error_and_set_invalid(error.value, expr);
+            }
+            return &expr.ty;
+        }
         match &mut expr.kind {
+            ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span, resolving) {
+                Ok(ty) => expr.ty = ty,
+                Err(err) => self.report_error_and_set_invalid(err.value, expr),
+            },
             ExprKind::Literal(syntax::ast::Literal::Str(text)) => {
                 let string = self.symbol_table.lookup(&Symbol::intern("String")).copied();
                 if let Some(ty) = string
@@ -1341,7 +1380,7 @@ impl Analyzer {
                 self.type_store.set(expr.ty.get_id(), tuple_type);
             }
             ExprKind::StructInstantiation(inst) => {
-                match self.constructor(inst, expr.span, resolving) {
+                match self.constructor(inst, expr.span, resolving, None) {
                     Ok(ty) => expr.ty = ty,
                     Err(err) => self.report_error_and_set_invalid(err.value, expr),
                 }
@@ -1388,6 +1427,16 @@ impl Analyzer {
             unreachable!()
         };
         let lhs_ty = lhs.ty;
+        if matches!(lhs_ty.get_kind(&self.type_store), TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) if !d.borrow().cases.is_empty())
+        {
+            self.report_error_and_set_invalid(
+                SemanticError::InvalidAccessExpression {
+                    message: "Use match to access an enum payload".into(),
+                },
+                expr,
+            );
+            return;
+        }
         if expr.span.file_id == self.file_id
             && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
             && matches!(
@@ -1590,12 +1639,15 @@ impl Analyzer {
 
     // Supply generic arguments before the initializer's literals default.
     fn provide_context(&mut self, expr: &mut Expr, target: Type) {
-        if matches!(expr.kind, ExprKind::Array(_)) {
+        if matches!(expr.kind, ExprKind::Match(_) | ExprKind::Array(_))
+            || self.enum_call(expr).is_some()
+        {
             expr.ty = Type::new(
                 self.type_store
                     .add(target.get_kind(&self.type_store).clone()),
                 expr.span,
             );
+            return;
         }
         if let ExprKind::Call(call) = &mut expr.kind {
             self.provide_call_context(call, target);
@@ -1636,6 +1688,7 @@ impl Analyzer {
         inst: &mut StructInstantiationExpr,
         span: SimpleSpan,
         resolving: &mut HashSet<Symbol>,
+        case: Option<Symbol>,
     ) -> Result<Type, Located<SemanticError>> {
         let missing = || {
             Located::new(
@@ -1678,6 +1731,7 @@ impl Analyzer {
             return Err(missing());
         };
         let base = base.clone();
+        enums::check_constructor(&base.borrow(), case, inst.fields.len(), span)?;
         let mut analyzed = HashSet::new();
         let mut seen = HashSet::new();
         for (name, field) in &inst.fields {
@@ -1844,6 +1898,7 @@ impl Analyzer {
 
         let new_name = self.specialized_name(name, generic_args);
         let new_uncompiled_struct = UncompiledCompositeType {
+            cases: template.cases.clone(),
             name: new_name,
             generic_params: None, // It's a concrete type now
             body: substituted_body,
@@ -2009,6 +2064,14 @@ impl Analyzer {
         let mut new_expr = expr.clone();
         new_expr.ty = self.substitute_type(&expr.ty, substitution_map);
         new_expr.kind = match &expr.kind {
+            ExprKind::Match(m) => {
+                let mut m = m.clone();
+                m.subject = Box::new(self.substitute_expr(&m.subject, substitution_map));
+                for arm in &mut m.arms {
+                    arm.value = self.substitute_expr(&arm.value, substitution_map);
+                }
+                ExprKind::Match(m)
+            }
             ExprKind::Ternary { cond, then, r#else } => ExprKind::Ternary {
                 cond: Box::new(self.substitute_expr(cond, substitution_map)),
                 then: Box::new(self.substitute_expr(then, substitution_map)),

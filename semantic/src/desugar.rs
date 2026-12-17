@@ -178,6 +178,10 @@ impl Desugarer {
 
     fn desugar_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         match expr.kind {
+            ExprKind::Match(m) => Ok(Expr {
+                kind: ExprKind::Match(m.map_exprs(|e| self.desugar_expr(e))?),
+                ..expr
+            }),
             ExprKind::Temporary(..) | ExprKind::Copy(_) => {
                 unreachable!("ownership lowering runs after desugaring")
             }
@@ -442,6 +446,7 @@ impl Desugarer {
         }
 
         let struct_stmt_without_methods = UncompiledCompositeType {
+            cases: struct_stmt.cases.clone(),
             name: struct_name,
             body: new_body,
             conformances: vec![],
