@@ -85,13 +85,20 @@ impl Ownership<'_> {
     }
 
     fn drop_value(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
-        self.drop_fields(value, out, &mut Vec::new())
+        self.drop_fields(
+            value,
+            &mut |expr| {
+                let span = expr.span;
+                out.push(Stmt::new(StmtKind::Expr(expr), span));
+            },
+            &mut Vec::new(),
+        )
     }
 
     fn drop_fields(
         &mut self,
         value: Expr,
-        out: &mut Vec<Stmt>,
+        emit: &mut impl FnMut(Expr),
         path: &mut Vec<TypeId>,
     ) -> Result<()> {
         let span = value.span;
@@ -105,7 +112,7 @@ impl Ownership<'_> {
             TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) if def.borrow().has_destructor())
         {
             let call = self.destructor(value.clone())?;
-            out.push(Stmt::new(StmtKind::Expr(call), span));
+            emit(call);
         }
         let children: Vec<_> = match value.ty.get_kind(self.store) {
             TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d
@@ -129,7 +136,7 @@ impl Ownership<'_> {
                         ty,
                         span,
                     },
-                    out,
+                    emit,
                     path,
                 )?;
             }
@@ -225,7 +232,13 @@ impl Ownership<'_> {
         }
     }
 
-    fn argument(&mut self, arg: &mut Expr, mode: ParamMode, base: usize) -> Result<()> {
+    fn argument(
+        &mut self,
+        arg: &mut Expr,
+        mode: ParamMode,
+        base: usize,
+        borrows_result: bool,
+    ) -> Result<()> {
         if mode == ParamMode::Mutate {
             self.check_write(arg)?;
         }
@@ -244,7 +257,25 @@ impl Ownership<'_> {
                 "Overlapping access to a mutable argument",
             ));
         }
-        self.expr(arg, mode == ParamMode::Consume)?;
+        // A borrowed result may escape the call, so it still needs a named owner.
+        if mode == ParamMode::Borrow
+            && !borrows_result
+            && self.owned(arg.ty)
+            && self.is_temporary(arg)
+        {
+            self.expr(arg, true)?;
+            let local = Symbol::intern("temporary").fresh();
+            let mut cleanup = vec![];
+            self.drop_fields(
+                variable(local, arg.ty, arg.span),
+                &mut |call| cleanup.push(call),
+                &mut vec![],
+            )?;
+            let value = std::mem::replace(arg, variable(local, arg.ty, arg.span));
+            arg.kind = ExprKind::Temporary(Box::new(value), local, cleanup);
+        } else {
+            self.expr(arg, mode == ParamMode::Consume)?;
+        }
         if let Some(i) = root
             && mode != ParamMode::Consume
         {
@@ -259,6 +290,13 @@ impl Ownership<'_> {
             message.push_str(". A generic copy requires a Copyable bound");
         }
         invalid(span, message)
+    }
+
+    fn is_temporary(&self, expr: &Expr) -> bool {
+        matches!(
+            expr.kind,
+            ExprKind::Call(_) | ExprKind::Record(_) | ExprKind::Tuple(_) | ExprKind::Array(_)
+        ) && !self.borrowed_result(expr)
     }
 
     fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
@@ -285,14 +323,7 @@ impl Ownership<'_> {
         if borrowed && owner && consume {
             return Err(self.copy_error(span, "Moving an array element requires copyable elements"));
         }
-        if owner
-            && !borrowed
-            && !consume
-            && matches!(
-                expr.kind,
-                ExprKind::Call(_) | ExprKind::Record(_) | ExprKind::Tuple(_) | ExprKind::Array(_)
-            )
-        {
+        if owner && !consume && self.is_temporary(expr) {
             return Err(invalid(
                 span,
                 "Bind this temporary resource to a local before borrowing it",
@@ -348,7 +379,12 @@ impl Ownership<'_> {
                 let f = f.clone();
                 let base = self.loans.len();
                 for (index, arg) in call.args.iter_mut().enumerate() {
-                    self.argument(arg, f.modes.get(index).copied().unwrap_or_default(), base)?;
+                    self.argument(
+                        arg,
+                        f.modes.get(index).copied().unwrap_or_default(),
+                        base,
+                        f.borrows_result,
+                    )?;
                 }
                 self.loans.truncate(base);
             }

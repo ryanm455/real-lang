@@ -9,6 +9,47 @@ struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable {
         ret new Int { value: Builtin.byte_to_int(self.bytes[index]) };
     }
 
+    pub fn +(self: Self, other: Self) -> String {
+        if self.len() == 0 { ret other; }
+        if other.len() == 0 { ret self; }
+        let mut data = self.bytes;
+        data.reserve(self.len() + other.len());
+        let mut i = 0;
+        while i < other.len() {
+            data.append(other.bytes[i]);
+            i = i + 1;
+        }
+        ret new String { bytes: data };
+    }
+
+    // Literal decoding and concatenation preserve valid UTF-8.
+    pub fn scalars(self: Self) -> Array<Int> {
+        let mut result: Array<Int> = [];
+        let mut i = 0;
+        while i < self.len() {
+            let mut scalar = self.byte(i);
+            i = i + 1;
+            let mut remaining = 0;
+            if scalar >= 240 {
+                remaining = 3;
+                scalar = scalar % 8;
+            } else if scalar >= 224 {
+                remaining = 2;
+                scalar = scalar % 16;
+            } else if scalar >= 192 {
+                remaining = 1;
+                scalar = scalar % 32;
+            }
+            while remaining > 0 {
+                scalar = scalar * 64 + self.byte(i) % 64;
+                i = i + 1;
+                remaining = remaining - 1;
+            }
+            result.append(scalar);
+        }
+        ret result;
+    }
+
     pub fn clone(self: Self) -> Self {
         ret new String { bytes: self.bytes.clone() };
     }

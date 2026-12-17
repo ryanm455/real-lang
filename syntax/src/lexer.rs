@@ -126,34 +126,91 @@ pub enum Token {
     #[token("false", |_| false)]
     Bool(bool),
 
-    #[regex(r#""([^"\\\x00-\x1F]|\\(["\\bnfrt/]|u[a-fA-F0-9]{4}))*""#, |lex| serde_json::from_str::<String>(lex.slice()).ok())]
+    // The wrapper scans text until the closing quote or an interpolation.
+    #[token("\"")]
+    Quote,
     String(String),
+    StringStart(String),
+    StringMiddle(String),
+    StringEnd(String),
 }
 
-// The lexer that will be used by LALRPOP
+type Spanned = Result<(usize, Token, usize), errors::LexerError>;
+
 pub struct Lexer<'input> {
-    lexer: logos::SpannedIter<'input, Token>,
+    lexer: logos::Lexer<'input, Token>,
+    // Each open interpolation tracks ordinary parentheses in its expression.
+    interpolation: Vec<usize>,
 }
 
 impl<'input> Lexer<'input> {
     pub fn new(input: &'input str) -> Self {
         Self {
-            lexer: Token::lexer(input).spanned(),
+            lexer: Token::lexer(input),
+            interpolation: Vec::new(),
         }
+    }
+
+    fn string_segment(&mut self, first: bool) -> Spanned {
+        let start = self.lexer.span().start;
+        let text = self.lexer.remainder();
+        let mut chars = text.char_indices();
+        while let Some((i, ch)) = chars.next() {
+            let more = match ch {
+                '"' => false,
+                '\\' if chars.next().is_some_and(|(_, next)| next == '(') => true,
+                _ => continue,
+            };
+            // Decode each segment independently with the same JSON escape rules.
+            let end = start + 1 + i + if more { 2 } else { 1 };
+            self.lexer.bump(end - start - 1);
+            let value = if first && !more {
+                serde_json::from_str(self.lexer.slice())
+            } else {
+                serde_json::from_str(&format!("\"{}\"", &text[..i]))
+            }
+            .map_err(|_| errors::LexerError::InvalidToken(start, end))?;
+            if more {
+                self.interpolation.push(0);
+            }
+            let token = match (first, more) {
+                (true, false) => Token::String(value),
+                (true, true) => Token::StringStart(value),
+                (false, true) => Token::StringMiddle(value),
+                (false, false) => Token::StringEnd(value),
+            };
+            return Ok((start, token, end));
+        }
+        self.lexer.bump(text.len());
+        Err(errors::LexerError::InvalidToken(
+            start,
+            start + 1 + text.len(),
+        ))
     }
 }
 
-// Implement the iterator trait for the lexer
-impl<'input> Iterator for Lexer<'input> {
-    type Item = Result<(usize, Token, usize), errors::LexerError>;
+impl Iterator for Lexer<'_> {
+    type Item = Spanned;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.lexer.next().map(|(token, span)| {
-            if let Ok(token) = token {
-                Ok((span.start, token, span.end))
-            } else {
-                Err(errors::LexerError::InvalidToken(span.start, span.end))
+        let token = self.lexer.next()?;
+        let span = self.lexer.span();
+        Some(match (token, self.interpolation.last_mut()) {
+            (Ok(Token::Quote), _) => self.string_segment(true),
+            (Ok(Token::LParen), Some(depth)) => {
+                *depth += 1;
+                Ok((span.start, Token::LParen, span.end))
             }
+            (Ok(Token::RParen), Some(0)) => {
+                self.interpolation.pop();
+                self.string_segment(false)
+            }
+            (Ok(Token::RParen), Some(depth)) => {
+                *depth -= 1;
+                Ok((span.start, Token::RParen, span.end))
+            }
+            (Ok(token), _) => Ok((span.start, token, span.end)),
+            (Err(_), _) => Err(errors::LexerError::InvalidToken(span.start, span.end)),
         })
     }
 }

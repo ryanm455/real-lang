@@ -265,9 +265,27 @@ Assignment and `clone()` share a buffer for strings and arrays of copyable eleme
 
 `append` doubles capacity when full, starting at one. `reserve(n)` requests unique storage for at least `n` elements, so it can detach a shared array without increasing its capacity. Neither operation shrinks storage. `capacity()` counts all slots. Reads and indexed writes check the length. Functional `push` returns an extended copy.
 
-An array containing a unique resource moves on assignment. You can borrow an element to read its fields or call a read-only method. Moving it out by indexing, cloning the array and calling functional `push` are rejected. Indexed replacement drops the old value. The final owner releases live elements in reverse order. Bind an owning temporary to a local before borrowing it.
+An array containing a unique resource moves on assignment. You can borrow an element to read its fields or call a read-only method. Moving it out by indexing, cloning the array and calling functional `push` are rejected. Indexed replacement drops the old value. The final owner releases live elements in reverse order.
 
-Strings own UTF-8 bytes. `len()` counts bytes and `byte(i)` returns an integer from 0 to 255. String escapes follow JSON syntax. `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+`sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+
+### Strings, interpolation and output
+
+```real-lang
+let name = "Zoë";
+let greeting = "Hello, " + name;
+print("\(greeting)! Next year you'll be \(29 + 1).");
+print("Use \\(name) for interpolation.");
+```
+
+The first line of output is `Hello, Zoë! Next year you'll be 30.` The second is `Use \(name) for interpolation.`
+
+- Use `+` to join two strings. Neither operand changes. Equality compares the exact UTF-8 bytes.
+- Write `\(expression)` to insert a value. Expressions run once from left to right and may contain calls or nested strings. JSON escapes still work, including `\n`, `\"`, `\\` and `\u00E9`. Write `\\(` for a literal backslash followed by an opening parenthesis.
+- Both interpolation and `print(value)` use [stringify](std/print.rl), which calls `Describable.describe()`. The [greeting example](examples/greeting.rl) implements it for a user-defined type. `print` writes the UTF-8 text followed by one newline, even for an empty string.
+- `len()` counts bytes. `byte(i)` returns a byte from 0 to 255 and traps outside the string. `scalars()` decodes the text into an `Array<Int>` of Unicode scalar values. For example, `"é"` has two bytes and one scalar (233). The visually similar `"e\u0301"` has two scalars (101 and 769). Neither operation counts grapheme clusters.
+
+A borrowed argument such as `"a" + "b"` in `print("a" + "b")` stays alive until the call returns. The compiler then releases temporary arguments in reverse order. If the call lends part of the argument back to you, give the owner a name first, as in `let items = ["a"]; let first = items[0];`.
 
 ## Type inference
 

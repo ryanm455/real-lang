@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use symbols::interner::Symbol;
 use crate::ast::*;
-use crate::ty::{BuiltinType, StandardLibraryType, Type, TypeKind};
+use crate::ty::{BuiltinType, Type, TypeKind};
 use errors::{FileId, SimpleSpan};
 use crate::lexer::Token;
 use crate::type_provider::TypeStorage;
@@ -77,6 +77,9 @@ extern {
         "Int" => Token::Int(<i64>),
         "Bool" => Token::Bool(<bool>),
         "String" => Token::String(<String>),
+        "string start" => Token::StringStart(<String>),
+        "string middle" => Token::StringMiddle(<String>),
+        "string end" => Token::StringEnd(<String>),
     }
 }
 
@@ -561,7 +564,18 @@ PrimaryExpr: Expr = {
     IndexExpr,
 };
 
+// Lower interpolation through ordinary calls so generic constraints and
+// ownership checks see the same expressions as a handwritten concatenation.
+StringPrefix: Expr = {
+    <start:@L> <text:"string start"> <end:@R> =>
+        crate::strings::literal(text, SimpleSpan::new(start, end, file_id), type_store),
+    <prefix:StringPrefix> <value:Expr> <start:@L> <text:"string middle"> <end:@R> =>
+        crate::strings::append(prefix, value, text, SimpleSpan::new(start, end, file_id), type_store),
+};
+
 Literal: Expr = {
+    <prefix:StringPrefix> <value:Expr> <start:@L> <text:"string end"> <end:@R> =>
+        crate::strings::append(prefix, value, text, SimpleSpan::new(start, end, file_id), type_store),
     <start:@L> <i:"Int"> <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Expr { kind: ExprKind::Literal(Literal::Int(i)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Int(64))), span), span }
@@ -574,10 +588,8 @@ Literal: Expr = {
         let span = SimpleSpan::new(start, end, file_id);
         Expr { kind: ExprKind::Literal(Literal::Bool(b)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Bool)), span), span }
     },
-    <start:@L> <s:"String"> <end:@R> => {
-        let span = SimpleSpan::new(start, end, file_id);
-        Expr { kind: ExprKind::Literal(Literal::Str(s)), ty: Type::new(type_store.add(TypeKind::StandardLibrary(StandardLibraryType::String)), span), span }
-    },
+    <start:@L> <s:"String"> <end:@R> =>
+        crate::strings::literal(s, SimpleSpan::new(start, end, file_id), type_store),
 };
 
 VariableExpr: Expr = {

@@ -167,6 +167,9 @@ impl LambdaLifter {
     fn lift_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::Temporary(value, name, cleanup) => {
+                ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
+            }
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.lift_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs
@@ -364,7 +367,7 @@ impl LambdaLifter {
         defined_vars: &mut HashSet<Symbol>,
     ) {
         match &expr.kind {
-            ExprKind::Copy(value) => {
+            ExprKind::Temporary(value, ..) | ExprKind::Copy(value) => {
                 self.find_free_variables_in_expr(value, free_vars, defined_vars)
             }
             ExprKind::Variable(name) => {
@@ -585,6 +588,14 @@ impl LambdaLifter {
     fn replace_expr(&self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::Temporary(value, name, cleanup) => ExprKind::Temporary(
+                Box::new(self.replace_expr(*value)?),
+                name,
+                cleanup
+                    .into_iter()
+                    .map(|e| self.replace_expr(e))
+                    .collect::<Result<_, _>>()?,
+            ),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.replace_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs

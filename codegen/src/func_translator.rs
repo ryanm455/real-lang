@@ -322,7 +322,14 @@ impl<'a> FunctionTranslator<'a> {
         // Lambda lifting prepends borrowed captures to the original arguments.
         let captures = args.len().saturating_sub(signature.params.len());
         for (index, arg) in args.iter().enumerate() {
-            let value = self.translate_expr(arg)?;
+            let value = if let ast::ExprKind::Temporary(inner, name, _) = &arg.kind {
+                let value = self.translate_expr(inner)?;
+                let local = self.new_variable(*name, self.builder.func.dfg.value_type(value));
+                self.builder.def_var(local, value);
+                value
+            } else {
+                self.translate_expr(arg)?
+            };
             let layout = self.layouts.value(&arg.ty, self.store)?;
             let mode = index
                 .checked_sub(captures)
@@ -353,6 +360,27 @@ impl<'a> FunctionTranslator<'a> {
         };
 
         match (func_name.as_str(), arg_values.as_slice()) {
+            ("Builtin_write_byte", [byte]) => {
+                // C putchar accepts an unsigned byte promoted to int, including NUL.
+                let mut sig = self.module.make_signature();
+                sig.params.push(AbiParam::new(types::I32));
+                sig.returns.push(AbiParam::new(types::I32));
+                let id = self
+                    .module
+                    .declare_function("putchar", Linkage::Import, &sig)
+                    .map_err(|e| {
+                        Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: e.to_string(),
+                            },
+                            callee.span,
+                        )
+                    })?;
+                let output = self.module.declare_func_in_func(id, self.builder.func);
+                let arg = self.builder.ins().uextend(types::I32, *byte);
+                self.builder.ins().call(output, &[arg]);
+                return Ok(self.null());
+            }
             ("Builtin_int_to_byte", [value]) => {
                 return Ok(self.builder.ins().ireduce(types::I8, *value));
             }
@@ -411,6 +439,13 @@ impl<'a> FunctionTranslator<'a> {
         for (arg, addr, layout) in writebacks {
             let value = self.read_at(addr, &layout);
             self.assign_value(arg, value)?;
+        }
+        for arg in args.iter().rev() {
+            if let ast::ExprKind::Temporary(_, _, cleanup) = &arg.kind {
+                for destructor in cleanup {
+                    self.translate_expr(destructor)?;
+                }
+            }
         }
         if let Some(destination) = destination {
             Ok(destination)

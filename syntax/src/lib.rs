@@ -1,6 +1,7 @@
 pub mod ast;
 
 pub mod lexer;
+mod strings;
 pub mod ty;
 pub mod type_provider;
 
@@ -74,7 +75,9 @@ pub fn parse_source(
                     errors::SimpleSpan::new(token.0, token.2, file_id),
                 ),
                 lalrpop_util::ParseError::User {
-                    error: error @ errors::LexerError::PrivateBuiltin(start, end),
+                    error:
+                        error @ (errors::LexerError::PrivateBuiltin(start, end)
+                        | errors::LexerError::InvalidToken(start, end)),
                 } => (
                     error.to_string(),
                     errors::SimpleSpan::new(start, end, file_id),

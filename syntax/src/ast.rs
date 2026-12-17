@@ -112,6 +112,9 @@ impl Literal {
 pub enum ExprKind {
     /// Ownership lowering only. Evaluate once and retain each inline buffer.
     Copy(Box<Expr>),
+    /// A borrowed call argument. Bind the evaluated value until the call
+    /// returns, then run its destructor expressions in order.
+    Temporary(Box<Expr>, Symbol, Vec<Expr>),
     Literal(Literal),
     Variable(Symbol),
     Array(Vec<Expr>),
@@ -277,6 +280,7 @@ impl fmt::Display for ExprKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExprKind::Literal(literal) => write!(f, "{}", literal),
+            ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             ExprKind::Copy(value) => write!(f, "copy({value})"),
             ExprKind::Variable(symbol) => write!(f, "{}", symbol),
             ExprKind::Array(exprs) => write!(

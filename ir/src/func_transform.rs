@@ -123,6 +123,17 @@ impl<'b> FuncTransformer<'b> {
     fn transform_expr(&mut self, expr: ast::Expr) -> Result<IrExpr, Located<IRError>> {
         let ty: IrType = IrType::from_type(expr.ty.get_kind(self.type_store), self.type_store);
         match expr.kind {
+            ast::ExprKind::Temporary(value, name, cleanup) => Ok(IrExpr {
+                kind: IrExprKind::Temporary(
+                    Box::new(self.transform_expr(*value)?),
+                    name,
+                    cleanup
+                        .into_iter()
+                        .map(|e| self.transform_expr(e))
+                        .collect::<Result<_, _>>()?,
+                ),
+                ty,
+            }),
             ast::ExprKind::Copy(value) => Ok(IrExpr {
                 kind: IrExprKind::Copy(Box::new(self.transform_expr(*value)?)),
                 ty,

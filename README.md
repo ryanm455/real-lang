@@ -14,9 +14,11 @@ Build from the repository root with Rust nightly. Native compilation on Linux re
 cargo run -p cli -- --analyze-only examples/collection.rl
 cargo run -p cli -- --emit-ir examples/array.rl -o /tmp/real-array
 /tmp/real-array
+cargo run -p cli -- examples/greeting.rl -o /tmp/real-greeting
+/tmp/real-greeting
 ```
 
-The examples exit silently. Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [copyability bounds](examples/copyable.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl), [copying structs](examples/copy.rl) or [owned arrays](examples/array.rl).
+The [greeting example](examples/greeting.rl) prints `Hello, Zoë (29)!` using [string interpolation and print](SYNTAX.md#strings-interpolation-and-output). Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [copyability bounds](examples/copyable.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl), [copying structs](examples/copy.rl) or [owned arrays](examples/array.rl).
 
 ```real-lang
 let numbers = [41, 42];
@@ -44,7 +46,7 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Roadmap
 
-Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. Next up is [strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11).
+Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. Next up is [enums, optionals and pattern matching](https://github.com/ryanm455/real-lang/issues/12).
 
 **Next runnable milestone** — compile a program that loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
 
@@ -52,7 +54,7 @@ Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for 
 | --- | --- | --- |
 | 1 ✓ | [Associated type constraints and conditional conformance](https://github.com/ryanm455/real-lang/issues/9) | Require operations on collection elements |
 | 2 ✓ | [Equatable, Comparable and Describable](https://github.com/ryanm455/real-lang/issues/10) | Compare and describe values in generic code |
-| 3 | [Strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11) | Print formatted output without a C fixture |
+| 3 ✓ | [Strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11) | Print formatted output without a C fixture |
 | 4 | [Enums, optionals and pattern matching](https://github.com/ryanm455/real-lang/issues/12) | Represent missing values and check every case |
 | 5 | [Iterators, ranges and for-in loops](https://github.com/ryanm455/real-lang/issues/14) | Traverse standard and user-defined collections |
 | 6 | [Array operations](https://github.com/ryanm455/real-lang/issues/15) | Search, insert, remove, pop and slice |

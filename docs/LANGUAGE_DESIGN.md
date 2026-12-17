@@ -107,7 +107,7 @@ The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explic
 
 Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
 
-The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction and longer-lived borrows remain open.
+The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. A call can borrow a temporary through its return, after which the caller releases it. A call that returns a borrow still requires a named owner. These restrictions keep cleanup predictable while conditional destruction and longer-lived borrows remain open.
 
 Run `cargo test -p cli --test ownership` from the repository root. On Linux this includes native execution tests for the cases above.
 

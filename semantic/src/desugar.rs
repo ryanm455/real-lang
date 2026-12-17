@@ -178,7 +178,9 @@ impl Desugarer {
 
     fn desugar_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         match expr.kind {
-            ExprKind::Copy(_) => unreachable!("ownership lowering runs after desugaring"),
+            ExprKind::Temporary(..) | ExprKind::Copy(_) => {
+                unreachable!("ownership lowering runs after desugaring")
+            }
             ExprKind::StructInstantiation(struct_inst_expr) => self.desugar_struct_instantiation(
                 struct_inst_expr.name,
                 struct_inst_expr.fields,

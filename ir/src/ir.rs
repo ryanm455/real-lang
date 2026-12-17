@@ -6,6 +6,7 @@ use symbols::interner::Symbol;
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrExprKind {
     Copy(Box<IrExpr>),
+    Temporary(Box<IrExpr>, Symbol, Vec<IrExpr>),
     Literal(syntax::ast::Literal),
     Variable(Symbol),
     BinOpAssign(Box<IrExpr>, Box<IrExpr>),
@@ -40,6 +41,7 @@ impl fmt::Display for IrExpr {
 impl fmt::Display for IrExprKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            IrExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             IrExprKind::Copy(value) => write!(f, "copy({value})"),
             IrExprKind::Literal(literal) => write!(f, "{}", literal),
             IrExprKind::Variable(symbol) => write!(f, "{}", symbol),

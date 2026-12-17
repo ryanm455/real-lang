@@ -177,7 +177,8 @@ impl Analyzer {
         self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
         self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
-        self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
+        let void = self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
+        self.add_builtin_method("write_byte", vec![("byte", byte)], void, &builtin_ty_rc);
 
         for (names, result) in [
             (&["add", "sub", "mul", "div", "rem"][..], int64_ty),
