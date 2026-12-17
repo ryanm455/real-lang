@@ -1,5 +1,5 @@
-use crate::ty::{BuiltinType, LiteralType, StandardLibraryType, TypeId, TypeKind};
-use std::collections::HashMap;
+use crate::ty::{BuiltinType, LiteralType, StandardLibraryType, Type, TypeId, TypeKind};
+use std::collections::{HashMap, HashSet};
 use symbols::interner::Symbol;
 
 /// Immutable identity of a resolved data type within one compilation.
@@ -18,11 +18,19 @@ pub enum ResolvedType {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct InternalTypeId(TypeId);
 
+/// Aggregates inherit the most restrictive semantics of their fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ValueSemantics {
+    Trivial,
+    Shared,
+    MoveOnly,
+}
+
 #[derive(Clone)]
 pub struct TypeStorage {
     types: Vec<TypeKind>,
     /// Concrete name to template and resolved arguments, shared with ownership lowering.
-    pub specializations: HashMap<Symbol, (Symbol, Vec<crate::ty::Type>)>,
+    pub specializations: HashMap<Symbol, (Symbol, Vec<Type>)>,
     type_map: HashMap<TypeKind, InternalTypeId>,
     external_id_map: HashMap<TypeId, InternalTypeId>,
 }
@@ -107,50 +115,52 @@ impl TypeStorage {
             (Some(a), Some(b)) if a == b)
     }
 
-    /// Only the library's shared values can be copied while requiring cleanup.
-    /// A user-defined clone method alone never grants implicit copying.
-    pub fn is_shared_value(&self, ty: crate::ty::Type) -> bool {
-        let (TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def)) =
-            ty.get_kind(self)
-        else {
-            return false;
-        };
-        let name = def.borrow().name;
-        name.as_str() == "String"
-            || matches!(self.specializations.get(&name),
-            Some((origin, args)) if origin.as_str() == "Array" && self.is_copyable(args[0]))
+    pub fn array_element(&self, name: Symbol) -> Option<Type> {
+        let (origin, args) = self.specializations.get(&name)?;
+        (origin.as_str() == "Array").then(|| args[0])
     }
 
-    pub fn is_copyable(&self, ty: crate::ty::Type) -> bool {
-        !self.requires_drop(ty) || self.is_shared_value(ty)
-    }
-
-    /// A value owns its stored fields even without a user-defined destructor.
-    pub fn requires_drop(&self, ty: crate::ty::Type) -> bool {
-        fn visit(
-            store: &TypeStorage,
-            id: TypeId,
-            seen: &mut std::collections::HashSet<TypeId>,
-        ) -> bool {
+    pub fn value_semantics(&self, ty: Type) -> ValueSemantics {
+        fn visit(store: &TypeStorage, id: TypeId, seen: &mut HashSet<TypeId>) -> ValueSemantics {
+            use ValueSemantics::*;
+            // Each reachable type contributes once. Layout rejects inline cycles.
             if !seen.insert(id) {
-                return false;
+                return Trivial;
             }
             match store.get(id) {
                 TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
                     let def = def.borrow();
-                    def.conformances
+                    // The library can share the buffer only if detachment can
+                    // safely duplicate its elements. Other Drop types are unique.
+                    if let Some(element) = store.array_element(def.name) {
+                        return Shared.max(visit(store, element.get_id(), seen));
+                    }
+                    if def.has_destructor() {
+                        return MoveOnly;
+                    }
+                    def.fields
                         .iter()
-                        .any(|p| p.borrow().name.as_str() == "Drop")
-                        || def
-                            .fields
-                            .iter()
-                            .any(|(_, field, _)| visit(store, field.get_id(), seen))
+                        .map(|(_, field, _)| visit(store, field.get_id(), seen))
+                        .max()
+                        .unwrap_or(Trivial)
                 }
-                TypeKind::Tuple(items) => items.iter().any(|id| visit(store, *id, seen)),
-                _ => false,
+                TypeKind::Tuple(items) => items
+                    .iter()
+                    .map(|id| visit(store, *id, seen))
+                    .max()
+                    .unwrap_or(Trivial),
+                _ => Trivial,
             }
         }
-        visit(self, ty.get_id(), &mut Default::default())
+        visit(self, ty.get_id(), &mut HashSet::new())
+    }
+
+    pub fn is_copyable(&self, ty: Type) -> bool {
+        self.value_semantics(ty) != ValueSemantics::MoveOnly
+    }
+
+    pub fn requires_drop(&self, ty: Type) -> bool {
+        self.value_semantics(ty) != ValueSemantics::Trivial
     }
 
     pub fn describe(&self, kind: &TypeKind) -> String {

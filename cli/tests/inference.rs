@@ -856,3 +856,56 @@ run();
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn managed_fields_copy_through_generic_calls_tuples_and_array_detachment() {
+    check(
+        r#"
+extern fn check(n: Int, flag: Bool);
+struct Box<T> {
+    let mut value: T;
+}
+struct Row {
+    let enabled: Bool;
+    let mut name: String;
+    let mut values: Array<Int>;
+}
+fn duplicate<T>(x: T) -> T { ret x; }
+fn make() -> Row {
+    let a = new Row { enabled:true, name:"first", values:[43] };
+    let mut b = duplicate(a);
+    b.values[0] = 7;
+    b.name = "changed";
+    check(a.values[0], a.name.len()==5);
+    let box = new Box {value:b};
+    let mut copy = box;
+    copy.value.values.append(43);
+    copy.value.name = a.name;
+    check(copy.value.values[1],box.value.name.len()==7);
+    ret copy.value;
+}
+fn run() {
+    let original = make();
+    let mut rows = [original, original];
+    let saved = rows;
+    rows[0] = rows[1];
+    let mut x = rows[0];
+    x.name = "new";
+    x.values[1] = 1;
+    rows[0] = x;
+    check(saved[0].values[1], rows[0].name.len()==3);
+    check(rows[1].values[1],original.name.len()==5);
+    let t = (true, original, "more");
+    let second = duplicate(t);
+    let list = [t, second];
+    let mut another = list;
+    another[0] = another[1];
+    check(another.len()+41,list.len()==2);
+}
+run();
+"#,
+        None,
+        true,
+    );
+}

@@ -441,3 +441,87 @@ finish(new Resource { id: 2 }, false);
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn aggregate_copy_evaluates_the_source_once_and_ignores_custom_clone() {
+    check(
+        r#"
+struct Pair {
+    let a: String;
+    let b: String;
+    pub fn clone(self: Self) -> Self { observe(99); ret self; }
+}
+fn index() -> Int { observe(1); ret 0; }
+fn run() {
+    let pairs = [new Pair {a:"ab", b:"cde"}];
+    let p = pairs[index()];
+    let q = p;
+    observe(q.a.len());
+    observe(p.b.len());
+}
+run();
+"#,
+        "read1 read2 read3",
+        true,
+    );
+}
+
+#[test]
+fn unique_fields_make_the_enclosing_value_move_only() {
+    let setup = r#"
+struct Box<T> { let value: T; }
+let item = new Resource {id: 1};
+let box = new Box {value: ("text", item)};
+"#;
+    for (body, message) in [
+        ("let other = box; let again = box;", "Use of moved value"),
+        (
+            "let xs = [box]; let copy = xs.clone();",
+            "requires copyable elements",
+        ),
+        (
+            "let xs = [box]; let copy = xs[0];",
+            "requires copyable elements",
+        ),
+        (
+            "let xs = [box]; let ys = xs; observe(xs.len());",
+            "Use of moved value",
+        ),
+    ] {
+        check(&format!("{setup}{body}"), message, false);
+    }
+    check(
+        r#"
+struct Unique: Drop {
+    let text: String;
+    fn drop(self: Self) {}
+    pub fn clone(self: Self) -> Self { ret new Unique {text:self.text}; }
+}
+let a = new Unique {text:"name"};
+let b = a;
+observe(a.text.len());
+"#,
+        "Use of moved value",
+        false,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn replacement_releases_the_previous_field_and_preserves_the_rest() {
+    check(
+        r#"
+struct Entry { let mut token: Resource; let name: String; }
+fn run() {
+    let mut entry = new Entry {token:new Resource {id:1}, name:"abc"};
+    let saved = entry.name;
+    entry.token = new Resource {id:2};
+    observe(saved.len());
+}
+run();
+"#,
+        "drop1 read3 drop2",
+        true,
+    );
+}

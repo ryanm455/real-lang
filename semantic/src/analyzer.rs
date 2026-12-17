@@ -1358,8 +1358,7 @@ impl Analyzer {
         };
         let lhs_ty = lhs.ty;
         if let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store).clone()
-            && let Some((base, args)) = self.type_store.specializations.get(&def.borrow().name)
-            && base.as_str() == "Array"
+            && let Some(element) = self.type_store.array_element(def.borrow().name)
         {
             if matches!(field_name.as_str(), "storage" | "count" | "reserved")
                 && expr.span.file_id == self.file_id
@@ -1373,7 +1372,7 @@ impl Analyzer {
                 return;
             }
             if field_name.as_str() == "[]"
-                && self.type_store.requires_drop(args[0])
+                && self.type_store.requires_drop(element)
                 && let Some((_, method)) = def
                     .borrow()
                     .methods
@@ -1390,7 +1389,7 @@ impl Analyzer {
             }
             if expr.span.file_id == self.file_id
                 && matches!(field_name.as_str(), "clone" | "push")
-                && !self.type_store.is_copyable(args[0])
+                && !self.type_store.is_copyable(element)
             {
                 self.report_error_and_set_invalid(
                     SemanticError::InvalidOperation {

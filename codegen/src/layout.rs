@@ -13,6 +13,8 @@ pub(crate) struct Layout {
     pub align: u8,
     // None denotes an inline aggregate, or Nil when size is zero.
     pub scalar: Option<Type>,
+    /// Offsets of array storage pointers held inline, including nested fields.
+    pub buffers: Vec<u32>,
     pub fields: Vec<(Symbol, u32, Rc<Layout>)>,
 }
 
@@ -26,6 +28,7 @@ impl Layout {
             size: ty.bytes(),
             align: ty.bytes() as u8,
             scalar: Some(ty),
+            buffers: vec![],
             fields: vec![],
         }
     }
@@ -34,10 +37,12 @@ impl Layout {
         let mut size = 0u32;
         let mut align = 1u8;
         let mut fields = Vec::new();
+        let mut buffers = Vec::new();
         for (name, field) in members {
             let offset = size.checked_next_multiple_of(field.align.into())?;
             size = offset.checked_add(field.size)?;
             align = align.max(field.align);
+            buffers.extend(field.buffers.iter().map(|inner| offset + inner));
             fields.push((name, offset, field));
         }
         // Use a byte for an empty value so that it remains distinct from Nil.
@@ -53,6 +58,7 @@ impl Layout {
             size,
             align,
             scalar,
+            buffers,
             fields,
         })
     }
@@ -102,12 +108,14 @@ impl Layouts {
         store: &TypeStorage,
     ) -> Result<Layout, Located<CodegenError>> {
         let mut members = Vec::new();
+        let mut array = false;
         match ty.get_kind(store) {
             TypeKind::Nil | TypeKind::Builtin(BuiltinType::Void) => {
                 return Ok(Layout {
                     size: 0,
                     align: 1,
                     scalar: None,
+                    buffers: vec![],
                     fields: vec![],
                 });
             }
@@ -120,6 +128,7 @@ impl Layouts {
             }
             TypeKind::Builtin(BuiltinType::Float(64)) => return Ok(Layout::scalar(types::F64)),
             TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
+                array = store.array_element(def.borrow().name).is_some();
                 for (name, field, _) in &def.borrow().fields {
                     members.push((*name, self.value(field, store)?));
                 }
@@ -134,8 +143,17 @@ impl Layouts {
             }
             other => return Err(unsupported(ty, format!("Unsupported type: {other}"))),
         }
-        Layout::record(members)
-            .ok_or_else(|| unsupported(ty, "Value is too large for native field offsets"))
+        let mut layout = Layout::record(members)
+            .ok_or_else(|| unsupported(ty, "Value is too large for native field offsets"))?;
+        if array {
+            let (_, offset, _) = layout
+                .fields
+                .iter()
+                .find(|(name, _, _)| name.as_str() == "storage")
+                .ok_or_else(|| unsupported(ty, "Missing array storage"))?;
+            layout.buffers.push(*offset);
+        }
+        Ok(layout)
     }
 }
 

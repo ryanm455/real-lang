@@ -29,6 +29,18 @@ This is an internal convention. The compiler rejects aggregate parameters and re
 
 The [backend mapping](../codegen/src/layout.rs) also recognizes `Builtin.Float64`. A complete user-facing `Float` implementation is still missing. The [String implementation](../std/string.rl) owns an `Array<Builtin.UInt8>`.
 
+## Copyability and cleanup
+
+The [type store](../syntax/src/type_provider.rs) classifies a concrete value using its stored fields. Structs and tuples inherit the most restrictive classification among their members. The compiler treats a library array as shared when its elements are copyable and move-only otherwise.
+
+| Classification | Example | Assignment | Cleanup |
+| --- | --- | --- | --- |
+| Trivial | `(Int, Bool)` | Copy the inline value | None |
+| Shared | `(String, Array<Int>)` | Copy inline fields and retain their buffers | Release each owned field |
+| Move-only | A user type conforming to `Drop` | Transfer ownership | Run the destructor and release owned fields |
+
+Replacing a mutable field evaluates the replacement before releasing the previous value. Copying a field out of a unique owner is allowed when that field is independently copyable. Moving a unique field out would leave the owner partially initialized and is rejected.
+
 ## Inference and coercion rules
 
 An unannotated binding gets its type from its initializer. Integer and boolean literals default to `Int` and `Bool` when no context chooses another type. Once bound, a value keeps that type. A later call cannot reinterpret a previously bound integer as a different integer-literal type.

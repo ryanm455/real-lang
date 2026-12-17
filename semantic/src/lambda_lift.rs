@@ -167,6 +167,7 @@ impl LambdaLifter {
     fn lift_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.lift_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs
                     .into_iter()
@@ -363,6 +364,9 @@ impl LambdaLifter {
         defined_vars: &mut HashSet<Symbol>,
     ) {
         match &expr.kind {
+            ExprKind::Copy(value) => {
+                self.find_free_variables_in_expr(value, free_vars, defined_vars)
+            }
             ExprKind::Variable(name) => {
                 if !defined_vars.contains(name)
                     && let Some(ty) = self.symbol_table.lookup(name)
@@ -581,6 +585,7 @@ impl LambdaLifter {
     fn replace_expr(&self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.replace_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs
                     .into_iter()

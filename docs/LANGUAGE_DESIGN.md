@@ -86,7 +86,7 @@ b.append(3);
 
 After the append, `a` contains `[1, 2]` and `b` contains `[1, 2, 3]`. The [library](../std/array.rl) shares a reference-counted buffer on assignment. A write to a shared buffer detaches even when spare capacity exists. Once the buffer is unique, subsequent writes reuse storage until growth is necessary.
 
-Strings and arrays of copyable elements support this behavior. Arrays of unique resources still move. For now other structs and tuples that need cleanup remain move-only, even if all their fields could individually be shared. A user-defined `clone` method never opts a type into implicit copying.
+Copyability follows the stored values. A tuple or ordinary struct can be copied when all its elements or fields can be copied. Each inline string or array acquires a reference to its own buffer. An array can share only if its elements can be copied when the buffer detaches. Any user-defined `Drop` conformance makes its type move-only. A user-defined `clone` method never opts a type into implicit copying.
 
 Counts are non-atomic under the current single-threaded execution model. This limited form of reference counting adds no general object ownership graph or tracing collector. Revisit synchronization and cycles before allowing shared mutable objects, threads or escaping captures.
 
@@ -109,13 +109,13 @@ The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explic
 
 Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
 
-The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction and general copyability remain open.
+The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction and longer-lived borrows remain open.
 
 Run `cargo test -p cli --test ownership` from the repository root. On Linux this includes native execution tests for the cases above.
 
 ## Decisions to make before expanding the standard library
 
-1. Decide how to express copyability independently of destruction. Arrays and strings already need cleanup even when their logical values can be copied.
+1. Decide how generic declarations should express a copyability requirement. Today the concrete stored fields determine copyability at specialization.
 2. Decide whether free function calls should mark mutable arguments explicitly. Today the declaration carries `mut` and callers pass a writable binding.
 3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
 4. Use the [allocation tests](../cli/tests/driver.rs) as a baseline when optimizing away redundant retain and release pairs.

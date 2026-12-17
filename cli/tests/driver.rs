@@ -193,3 +193,29 @@ counts(5, 5);
 "#,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn aggregate_copies_retain_each_buffer_without_allocating() {
+    check_allocations(
+        r#"
+struct Entry { let flag: Bool; let mut values: Array<Int>; let mut title: String; }
+fn run() {
+    let a = new Entry {flag:true, values:[1], title:"abc"};
+    let mut b = a;
+    let t = (a, b, a.title);
+    let u = t;
+    counts(2, 0);
+    b.values.append(2);
+    b.title = b.title;
+    counts(3, 0);
+    let mut entries = [t, u];
+    let snapshot = entries;
+    entries[0] = entries[1];
+    counts(5, 0);
+}
+run();
+counts(5, 5);
+"#,
+    );
+}

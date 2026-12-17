@@ -110,6 +110,8 @@ impl Literal {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
+    /// Ownership lowering only. Evaluate once and retain each inline buffer.
+    Copy(Box<Expr>),
     Literal(Literal),
     Variable(Symbol),
     Array(Vec<Expr>),
@@ -258,6 +260,7 @@ impl fmt::Display for ExprKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExprKind::Literal(literal) => write!(f, "{}", literal),
+            ExprKind::Copy(value) => write!(f, "copy({value})"),
             ExprKind::Variable(symbol) => write!(f, "{}", symbol),
             ExprKind::Array(exprs) => write!(
                 f,

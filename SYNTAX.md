@@ -76,6 +76,28 @@ Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only exa
 
 The [pair example](examples/pair.rl) declares `let mut left: A;` and updates a local copy with `copy.left = copy.left + 1;`. The original pair retains its value. Declare the binding and every struct field along the path with `let mut`. Parameters borrow for reading by default. Declare `mut self: Self` on a method that changes its receiver.
 
+## Copying structs and tuples
+
+```real-lang
+struct Note {
+    let mut title: String;
+    let mut scores: Array<Int>;
+}
+
+let original = new Note { title: "Draft", scores: [41, 42] };
+let mut edited = original;
+edited.title = "Final";
+edited.scores.append(43);
+
+// The original still has its title and two scores.
+let oldTitle = original.title;
+let oldCount = original.scores.len();
+```
+
+A struct without a custom destructor is copyable when every stored field is copyable. The same rule applies to tuple elements. The [example](examples/copy.rl) copies the inline fields of `Note` and shares their buffers. Each array detaches independently when mutated. You can also copy these values from borrowed parameters, fields and array subscripts. Assignment never invokes a user-defined `clone()`.
+
+A user type conforming to `Drop` is move-only. Wrapping it in a struct, tuple or array preserves that restriction. Generic instances follow their actual stored fields. A `Box<String>` can be copied while a `Box<Resource>` holding a unique resource moves.
+
 ## Generic instance methods
 
 A method can use the struct’s type parameter and introduce another one of its own. `Self` refers to the enclosing specialization.

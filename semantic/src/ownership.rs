@@ -4,7 +4,7 @@ use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, ParamMode, Stmt, StmtKind};
 use syntax::ty::{Type, TypeId, TypeKind};
-use syntax::type_provider::TypeStorage;
+use syntax::type_provider::{TypeStorage, ValueSemantics};
 
 type Result<T> = std::result::Result<T, Located<SemanticError>>;
 
@@ -68,21 +68,6 @@ fn save(expr: &mut Expr, out: &mut Vec<Stmt>) {
 }
 
 impl Ownership<'_> {
-    // Until the language has a separate copyability contract, explicit Drop
-    // conformance marks a unique owner. A method named drop alone does not.
-    fn owner_type(&self, ty: Type) -> Option<Symbol> {
-        match ty.get_kind(self.store) {
-            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
-                let def = def.borrow();
-                def.conformances
-                    .iter()
-                    .any(|p| p.borrow().name.as_str() == "Drop")
-                    .then_some(def.name)
-            }
-            _ => None,
-        }
-    }
-
     fn owned(&self, ty: Type) -> bool {
         self.store.requires_drop(ty)
     }
@@ -116,8 +101,10 @@ impl Ownership<'_> {
             return Err(invalid(span, "Recursive value has infinite size"));
         }
         path.push(id);
-        if self.owner_type(value.ty).is_some() {
-            let call = self.unary_method(value.clone(), "drop")?;
+        if matches!(value.ty.get_kind(self.store),
+            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) if def.borrow().has_destructor())
+        {
+            let call = self.destructor(value.clone())?;
             out.push(Stmt::new(StmtKind::Expr(call), span));
         }
         let children: Vec<_> = match value.ty.get_kind(self.store) {
@@ -151,19 +138,19 @@ impl Ownership<'_> {
         Ok(())
     }
 
-    fn unary_method(&mut self, value: Expr, method_name: &str) -> Result<Expr> {
+    fn destructor(&mut self, value: Expr) -> Result<Expr> {
         let span = value.span;
         let def = match value.ty.get_kind(self.store) {
             TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d.borrow(),
             _ => unreachable!(),
         };
-        let name = Symbol::intern(&format!("{}_{method_name}", def.name));
+        let name = Symbol::intern(&format!("{}_drop", def.name));
         let method = def
             .methods
             .iter()
-            .find(|(n, f)| n.as_str() == method_name && f.params.len() == 1)
+            .find(|(n, f)| n.as_str() == "drop" && f.params.len() == 1)
             .map(|(_, f)| f.clone())
-            .ok_or_else(|| invalid(span, format!("Missing {method_name} method")))?;
+            .ok_or_else(|| invalid(span, "Missing destructor"))?;
         drop(def);
         let result = method.return_type;
         let callee_ty = Type::new(self.store.add(TypeKind::Function(method)), span);
@@ -267,20 +254,27 @@ impl Ownership<'_> {
     }
 
     fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
-        let owner = self.owned(expr.ty);
+        let semantics = self.store.value_semantics(expr.ty);
+        let owner = semantics != ValueSemantics::Trivial;
         let span = expr.span;
         let borrowed = self.borrowed_result(expr);
         // Fresh results already own one reference. Only copies from existing
         // places and borrowed subscripts acquire another reference.
         if consume
             && (borrowed || matches!(expr.kind, ExprKind::Variable(_) | ExprKind::Access(..)))
-            && self.store.is_shared_value(expr.ty)
+            && semantics == ValueSemantics::Shared
         {
             self.expr(expr, false)?;
-            *expr = self.unary_method(expr.clone(), "clone")?;
+            let source =
+                std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil));
+            expr.kind = ExprKind::Copy(Box::new(Expr {
+                kind: source,
+                ty: expr.ty,
+                span,
+            }));
             return Ok(());
         }
-        if borrowed && consume {
+        if borrowed && owner && consume {
             return Err(invalid(
                 span,
                 "Moving an array element requires copyable elements",
@@ -447,6 +441,14 @@ impl Ownership<'_> {
     }
 
     fn assignment(&mut self, lhs: &mut Expr, rhs: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        if matches!(lhs.kind, ExprKind::Access(..)) {
+            self.check_write(lhs)?;
+            self.expr(rhs, true)?;
+            // Check the root after evaluating the replacement in case it moved.
+            self.expr(lhs, false)?;
+            save(rhs, out);
+            return self.drop_value(lhs.clone(), out);
+        }
         let ExprKind::Variable(name) = lhs.kind else {
             return Err(invalid(lhs.span, "Only local resources can be reassigned"));
         };

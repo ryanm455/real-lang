@@ -16,7 +16,7 @@ cargo run -p cli -- --emit-ir examples/array.rl -o /tmp/real-array
 /tmp/real-array
 ```
 
-The examples exit silently. Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl) or [owned arrays](examples/array.rl).
+The examples exit silently. Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl), [copying structs](examples/copy.rl) or [owned arrays](examples/array.rl).
 
 ```real-lang
 let numbers = [41, 42];
@@ -44,7 +44,7 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Open compiler work
 
-The [issue tracker](https://github.com/ryanm455/real-lang/issues) records the original compiler milestones. Remaining design questions include longer-lived borrows, user-defined copyability, conditional moves and foreign calling conventions for aggregates.
+The [issue tracker](https://github.com/ryanm455/real-lang/issues) records the original compiler milestones. Remaining design questions include longer-lived borrows, copyability constraints for generic functions, conditional moves and foreign calling conventions for aggregates.
 
 ## Contributing
 

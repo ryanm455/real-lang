@@ -11,10 +11,9 @@ impl Analyzer {
     ) -> Result<Type, Located<SemanticError>> {
         let mut visited = false;
         let element = if let TypeKind::CompositeInstance(def) = expected.get_kind(&self.type_store)
-            && let Some((origin, args)) = self.type_store.specializations.get(&def.borrow().name)
-            && origin.as_str() == "Array"
+            && let Some(element) = self.type_store.array_element(def.borrow().name)
         {
-            args[0]
+            element
         } else {
             let Some(first) = items.first_mut() else {
                 return Err(Located::new(
@@ -127,7 +126,7 @@ impl Analyzer {
             },
             // A detached outer buffer needs its own reference to each shared
             // element. Reuse the same implicit clone as a user subscript.
-            borrows_result: name == "duplicate" && self.type_store.is_shared_value(*element),
+            borrows_result: name == "duplicate" && self.type_store.is_copyable(*element),
             buffer_op: Some((op, *element)),
             name: symbol,
             params: params.into_iter().map(|ty| (symbol, ty)).collect(),

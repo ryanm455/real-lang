@@ -210,6 +210,14 @@ pub struct CompositeType {
     pub template: Option<crate::ast::UncompiledCompositeType>,
 }
 
+impl CompositeType {
+    pub fn has_destructor(&self) -> bool {
+        self.conformances
+            .iter()
+            .any(|protocol| protocol.borrow().name.as_str() == "Drop")
+    }
+}
+
 impl Hash for CompositeType {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.name.hash(state);

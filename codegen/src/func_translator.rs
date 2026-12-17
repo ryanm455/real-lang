@@ -155,6 +155,11 @@ impl<'a> FunctionTranslator<'a> {
         // }
 
         match &expr.kind {
+            ast::ExprKind::Copy(value) => {
+                let source = self.translate_expr(value)?;
+                let layout = self.layouts.value(&value.ty, self.store)?;
+                Ok(self.copy_value(source, &layout))
+            }
             ast::ExprKind::BinOp(binop) => self.translate_binop(binop),
             ast::ExprKind::UnaryOp(unaryop) => self.translate_unop(unaryop),
             ast::ExprKind::Literal(lit) => self.translate_literal(lit, expr),
@@ -623,9 +628,12 @@ impl<'a> FunctionTranslator<'a> {
         var_name: &Symbol,
         value: &ast::Expr,
     ) -> Result<(), Located<CodegenError>> {
-        let val = self.translate_expr(value)?;
-        let layout = self.layouts.value(&value.ty, self.store)?;
-        let val = self.snapshot(val, &layout);
+        let mut val = self.translate_expr(value)?;
+        // An ownership copy already produced independent inline storage.
+        if !matches!(value.kind, ast::ExprKind::Copy(_)) {
+            let layout = self.layouts.value(&value.ty, self.store)?;
+            val = self.snapshot(val, &layout);
+        }
         let var = self.new_variable(*var_name, self.builder.func.dfg.value_type(val));
         self.builder.def_var(var, val);
 

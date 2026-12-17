@@ -72,6 +72,44 @@ impl FunctionTranslator<'_> {
         Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
     }
 
+    pub(super) fn copy_value(&mut self, source: Value, layout: &Layout) -> Value {
+        let copy = self.snapshot(source, layout);
+        for &offset in &layout.buffers {
+            let ptr = self
+                .builder
+                .ins()
+                .load(self.ptr_type, MemFlags::new(), copy, offset as i32);
+            self.buffer_ownership(BufferOp::Retain, ptr);
+        }
+        copy
+    }
+
+    fn buffer_ownership(&mut self, op: BufferOp, ptr: Value) -> Value {
+        let owners = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), ptr, -HEADER);
+        let delta = match op {
+            BufferOp::Retain => 1,
+            BufferOp::Release => -1,
+            BufferOp::IsUnique => return self.builder.ins().icmp_imm(IntCC::Equal, owners, 1),
+            _ => unreachable!("expected an ownership operation"),
+        };
+        let next = self.builder.ins().iadd_imm(owners, delta);
+        let overflow = self.builder.ins().icmp_imm(IntCC::SignedLessThan, next, 0);
+        self.builder
+            .ins()
+            .trapnz(overflow, TrapCode::IntegerOverflow);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), next, ptr, -HEADER);
+        if op == BufferOp::Release {
+            self.builder.ins().icmp_imm(IntCC::Equal, next, 0)
+        } else {
+            self.null()
+        }
+    }
+
     pub(super) fn buffer_call(
         &mut self,
         op: BufferOp,
@@ -91,27 +129,7 @@ impl FunctionTranslator<'_> {
                 self.allocator("free", base, span)
             }
             (BufferOp::Retain | BufferOp::Release | BufferOp::IsUnique, [ptr]) => {
-                let owners = self
-                    .builder
-                    .ins()
-                    .load(types::I64, MemFlags::new(), *ptr, -HEADER);
-                if op == BufferOp::IsUnique {
-                    return Ok(self.builder.ins().icmp_imm(IntCC::Equal, owners, 1));
-                }
-                let delta = if op == BufferOp::Retain { 1 } else { -1 };
-                let next = self.builder.ins().iadd_imm(owners, delta);
-                let overflow = self.builder.ins().icmp_imm(IntCC::SignedLessThan, next, 0);
-                self.builder
-                    .ins()
-                    .trapnz(overflow, TrapCode::IntegerOverflow);
-                self.builder
-                    .ins()
-                    .store(MemFlags::new(), next, *ptr, -HEADER);
-                if op == BufferOp::Release {
-                    Ok(self.builder.ins().icmp_imm(IntCC::Equal, next, 0))
-                } else {
-                    Ok(self.null())
-                }
+                Ok(self.buffer_ownership(op, *ptr))
             }
             (BufferOp::NeedsDrop, []) => Ok(self
                 .builder

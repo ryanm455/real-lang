@@ -27,9 +27,9 @@ Mutable aggregate arguments pass their storage address. For a scalar the caller 
 
 ## Buffer lifetime
 
-A native allocation starts with an eight-byte owner count. The storage pointer addresses the first element after that header. Literals start with one owner, including empty arrays. The compiler inserts a library `clone` call when an existing shared value is needed as an owned result. Fresh results already own their reference. The final release destroys initialized elements in reverse order and frees the allocation.
+A native allocation starts with an eight-byte owner count. The storage pointer addresses the first element after that header. Literals start with one owner, including empty arrays. The ownership pass inserts a copy expression when an existing shared value is needed as an owned result. Native lowering evaluates its source once, copies the inline bytes and retains every buffer pointer at the offsets recorded by the layout. Fresh results already own their reference. The final release destroys initialized elements in reverse order and frees the allocation.
 
-The [library](../std/array.rl) chooses between relocation and duplication. Unique growth transfers the initialized bytes without destroying the relocated elements. Detaching a shared buffer of strings or nested arrays also retains each copied element's backing storage. A buffer of unique resources can only relocate. The [driver tests](../cli/tests/driver.rs) check allocation and release counts for both growth and detachment.
+The [library](../std/array.rl) chooses between relocation and duplication. Unique growth transfers the initialized bytes without destroying the relocated elements. Detaching a shared buffer retains the buffers held by each live element, including fields nested in structs and tuples. A buffer of unique resources can only relocate. The [driver tests](../cli/tests/driver.rs) check allocation and release counts for both growth and detachment.
 
 ## Why the experimental IR is separate
 
