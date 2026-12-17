@@ -755,3 +755,39 @@ check(43,sizeOf::<(Bool, Int, Bool)>() == 24);
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn mutation_reuses_capacity_and_preserves_independent_clones() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+struct Counter { let mut value: Int; pub fn bump(mut self: Self) { self.value = self.value + 1; } }
+fn increment(mut n: Int) -> Int { n = n + 1; ret n; }
+fn run() {
+    let mut counter = new Counter {value: 41};
+    counter.bump();
+    let result = increment(counter.value);
+    check(counter.value, result == 43);
+    let mut xs: Array<Int> = [];
+    let mut i = 0;
+    while i < 1000 { xs.append(i); i = i + 1; }
+    let original = xs.clone();
+    xs[0] = xs[42] + 1;
+    xs.append(xs[0]);
+    check(xs[1000], xs.capacity() == 1024);
+    check(original[43], original[0] == 0);
+    xs.reserve(2000);
+    xs.reserve(10);
+    check(xs[0],xs.capacity() == 2000);
+    let mut words = ["Hello"];
+    words.append(words[0].clone());
+    words[0] = "Hi";
+    check(words[0].len()+41,words[1].len()==5);
+}
+run();
+"#,
+        None,
+        true,
+    );
+}

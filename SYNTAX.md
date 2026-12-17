@@ -74,7 +74,7 @@ Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only exa
 
 ## Updating a field
 
-The [pair example](examples/pair.rl) declares `let mut left: A;` and updates a local copy with `copy.left = copy.left + 1;`. The original pair retains its value. Declare the binding and every struct field along the path with `let mut`. Parameters are borrowed, so copy a plain value into a mutable local before updating it.
+The [pair example](examples/pair.rl) declares `let mut left: A;` and updates a local copy with `copy.left = copy.left + 1;`. The original pair retains its value. Declare the binding and every struct field along the path with `let mut`. Parameters borrow for reading by default. Declare `mut self: Self` on a method that changes its receiver.
 
 ## Generic instance methods
 
@@ -138,9 +138,26 @@ let first = text.byte(0);
 
 Array literals use the expected element type when available. Otherwise the first element determines the type. An empty literal needs context. A negative index or an index at or beyond the length traps.
 
-Binding an array or string to a new name moves it. Parameters borrow these values. `push` and `clone` produce independent buffers. Use `let mut xs = [1]; xs = xs.push(2);` to replace an array. There is no indexed assignment yet.
+### Borrowing and mutation
 
-An array literal can take ownership of resources. For elements that require cleanup, the compiler rejects indexing by value, cloning and pushing until it can borrow or clone individual elements safely. The array releases owned elements in reverse order. Bind an owning temporary before passing it to a borrowing function.
+```real-lang
+fn extend(mut items: Array<String>, consuming word: String) {
+    items.append(word);
+}
+
+let mut names = ["Ada"];
+names.reserve(8);
+extend(names, "Grace");
+names[0] = "Lin";
+let length = names[1].len();
+let saved = names[1].clone();
+```
+
+A plain parameter borrows for reading. A `mut` parameter requires exclusive access to a mutable binding or writable field for the call. A `consuming` parameter accepts ownership. These modifiers appear on the declaration. The compiler rejects passing the same binding to two mutable parameters or borrowing an element alongside a mutable borrow of its array. A nested read such as `xs.append(xs[0])` for integers finishes before the append starts.
+
+Array and string bindings move on assignment. `append` consumes one element and doubles capacity when full, starting at one. `reserve(n)` ensures space for at least `n` elements without changing the length. `capacity()` reports available slots including those in use. Reads and indexed writes check the length even when there is spare capacity. Replacing an element releases its old value. The array releases remaining elements in reverse order.
+
+For an owning element, `names[1]` borrows for the expression. You can read its fields, call a read-only method, or pass it to a borrowing parameter. Storing or returning it directly would move it out of the array. Use an explicit clone when the element provides one. Array-level `clone` and functional `push` still require copyable elements and produce independent buffers. Bind an owning temporary to a local before borrowing it.
 
 Strings own UTF-8 bytes. `len()` counts bytes and `byte(i)` returns an integer from 0 to 255. String escapes follow JSON syntax. Use `clone()` for an independent string. `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
 

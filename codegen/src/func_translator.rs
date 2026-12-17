@@ -20,6 +20,7 @@ pub(crate) struct FunctionTranslator<'a> {
     store: &'a TypeStorage,
     layouts: &'a mut Layouts,
     return_slot: Option<Value>,
+    writebacks: Vec<(Variable, Value)>,
     ptr_type: Type,
     variable_id: usize,
     file_id: FileId,
@@ -47,6 +48,7 @@ impl<'a> FunctionTranslator<'a> {
             ptr_type,
             layouts,
             return_slot: None,
+            writebacks: vec![],
             variable_id: 0,
             file_id,
         }
@@ -66,10 +68,16 @@ impl<'a> FunctionTranslator<'a> {
         }
         for (i, arg) in func.prototype.args.iter().enumerate() {
             let index = i + usize::from(indirect);
-            let var =
-                self.new_variable(arg.0, self.builder.func.signature.params[index].value_type);
-            self.builder
-                .def_var(var, self.builder.block_params(func_entry)[index]);
+            let input = self.builder.block_params(func_entry)[index];
+            let layout = self.layouts.value(&arg.1, self.store)?;
+            let var = self.new_variable(arg.0, layout.scalar.unwrap_or(self.ptr_type));
+            let value = if func.prototype.modes[i] == ast::ParamMode::Mutate && !layout.indirect() {
+                self.writebacks.push((var, input));
+                self.read_at(input, &layout)
+            } else {
+                input
+            };
+            self.builder.def_var(var, value);
         }
 
         for decl in &func.body {
@@ -85,7 +93,7 @@ impl<'a> FunctionTranslator<'a> {
                     func.prototype.ty.span,
                 ));
             }
-            self.builder.ins().return_(&[]);
+            self.finish_return(&[]);
         }
         self.builder.finalize();
 
@@ -301,11 +309,30 @@ impl<'a> FunctionTranslator<'a> {
         let destination = result.indirect().then(|| self.allocate(&result));
         let mut arg_values = Vec::new();
         arg_values.extend(destination);
-        for arg in args {
+        let TypeKind::Function(signature) = callee.ty.get_kind(self.store) else {
+            unreachable!()
+        };
+        let signature = signature.clone();
+        let mut writebacks = vec![];
+        // Lambda lifting prepends borrowed captures to the original arguments.
+        let captures = args.len().saturating_sub(signature.params.len());
+        for (index, arg) in args.iter().enumerate() {
             let value = self.translate_expr(arg)?;
             let layout = self.layouts.value(&arg.ty, self.store)?;
-            // Snapshot each argument before later expressions can mutate its source.
-            arg_values.push(self.snapshot(value, &layout));
+            let mode = index
+                .checked_sub(captures)
+                .and_then(|i| signature.modes.get(i));
+            let value = match mode {
+                Some(ast::ParamMode::Mutate) if !layout.indirect() => {
+                    let addr = self.allocate(&layout);
+                    self.write_at(addr, value, &layout);
+                    writebacks.push((arg, addr, layout));
+                    addr
+                }
+                Some(ast::ParamMode::Mutate) => value,
+                _ => self.snapshot(value, &layout),
+            };
+            arg_values.push(value);
         }
 
         let func_name = match &callee.kind {
@@ -373,6 +400,10 @@ impl<'a> FunctionTranslator<'a> {
             .module
             .declare_func_in_func(*func_id, self.builder.func);
         let inst = self.builder.ins().call(func_ref, &arg_values);
+        for (arg, addr, layout) in writebacks {
+            let value = self.read_at(addr, &layout);
+            self.assign_value(arg, value)?;
+        }
         if let Some(destination) = destination {
             Ok(destination)
         } else if self.builder.inst_results(inst).is_empty() {
@@ -779,6 +810,14 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
+    fn finish_return(&mut self, values: &[Value]) {
+        for &(var, addr) in &self.writebacks {
+            let value = self.builder.use_var(var);
+            self.builder.ins().store(MemFlags::new(), value, addr, 0);
+        }
+        self.builder.ins().return_(values);
+    }
+
     fn translate_return(&mut self, expr: &Option<ast::Expr>) -> Result<(), Located<CodegenError>> {
         let value = if let Some(expr) = expr {
             let value = self.translate_expr(expr)?;
@@ -793,7 +832,7 @@ impl<'a> FunctionTranslator<'a> {
             vec![]
         };
 
-        self.builder.ins().return_(value.as_slice());
+        self.finish_return(&value);
 
         Ok(())
     }

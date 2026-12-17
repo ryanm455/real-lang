@@ -15,6 +15,8 @@ pub enum Token {
     Let,
     #[token("mut")]
     Mut,
+    #[token("consuming")]
+    Consuming,
     #[token("if")]
     If,
     #[token("else")]

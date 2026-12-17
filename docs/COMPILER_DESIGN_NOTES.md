@@ -13,11 +13,17 @@ The historical `.ll` extension can be misleading. The file contains Cranelift's 
 
 ## Following a compilation
 
-1. [The CLI](../cli/src/main.rs) reads the `.rl` files under `std/` and then the input. Each parse passes the same type store on to the next file. Standard library declarations enter the combined tree before user code.
-2. [Semantic analysis](../semantic/src/analyzer.rs) registers names, populates members, checks expressions, resolves operators into typed method calls and specializes generic structs and top-level functions on demand. The [declaration checker](GENERICS_IMPLEMENTATION_PLAN.md#checking-a-generic-function-declaration) checks unused generic functions, struct methods and protocol conformances against their declared bounds. Subscripts follow the same checking and lowering path as calls to the `[]` method.
+1. [The CLI](../cli/src/main.rs) parses embedded library sources and then the input. Each parse passes the same type store on to the next file. Standard library declarations enter the combined tree before user code.
+2. [Semantic analysis](../semantic/src/analyzer.rs) registers names, populates members, checks expressions, resolves operators into typed method calls and specializes generic structs and top-level functions on demand. The [declaration checker](GENERICS_IMPLEMENTATION_PLAN.md#checking-a-generic-function-declaration) checks unused generic functions, struct methods and protocol conformances against their declared bounds. Subscript reads resolve to `[]` and indexed assignments to `[]=`. Both use ordinary method checking.
 3. [Desugaring](../semantic/src/desugar.rs) rewrites constructors into records, invokes literal initializers and lowers method calls to ordinary calls. The [ownership pass](../semantic/src/ownership.rs) then tracks each binding through lexical scopes, checks moves and inserts destructor calls. It gives shadowed bindings distinct symbols before hoisting.
 4. [Main hoisting](../semantic/src/hoisting_main.rs) moves top-level execution into a generated entry point. [Lambda lifting](../semantic/src/lambda_lift.rs) moves functions to module scope and rewrites calls.
 5. [Code generation](../codegen/src/compiler.rs) receives the transformed syntax tree and its type store, declares symbols and compiles functions into an object file. On Linux the CLI invokes GCC to link it.
+
+## Borrowing across native calls
+
+The ownership pass checks arguments left to right. It reserves a mutable argument while evaluating later arguments, then ends the loan at the call boundary. Nested reads may finish before mutation. A borrowed array subscript keeps its root array protected when passed to a function. Consuming an owner transfers its cleanup to the receiving parameter.
+
+Mutable aggregate arguments pass their storage address. For a scalar the caller supplies a temporary slot, the callee writes it on each return, and the caller updates the original binding. The [allocation fixture](../cli/tests/fixtures/allocations.c) wraps malloc and free at link time to count actual buffer growth and cleanup.
 
 ## Why the experimental IR is separate
 

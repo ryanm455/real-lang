@@ -302,10 +302,15 @@ impl Compiler {
         } else if let Some(ty) = result.scalar {
             sig.returns.push(AbiParam::new(ty));
         }
-        for (_, ty) in &proto.args {
+        for ((_, ty), mode) in proto.args.iter().zip(&proto.modes) {
             let layout = self.layouts.value(ty, &self.store)?;
             check_abi(ty, &layout)?;
-            sig.params.push(AbiParam::new(layout.scalar.unwrap_or(ptr)));
+            let param = if *mode == ast::ParamMode::Mutate {
+                ptr
+            } else {
+                layout.scalar.unwrap_or(ptr)
+            };
+            sig.params.push(AbiParam::new(param));
         }
         Ok(sig)
     }

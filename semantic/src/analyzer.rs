@@ -127,6 +127,8 @@ impl Analyzer {
         builtin_ty_rc: &Rc<RefCell<SyntaxCompositeType>>,
     ) {
         let fn_ty = Rc::new(FunctionType {
+            modes: vec![syntax::ast::ParamMode::Borrow; params.len()],
+            borrows_result: false,
             buffer_op: None,
             params: params
                 .into_iter()
@@ -449,6 +451,19 @@ impl Analyzer {
     }
 
     fn resolve_signature(&mut self, prototype: &Prototype, resolving: &mut HashSet<Symbol>) {
+        if prototype.is_extern
+            && prototype
+                .modes
+                .iter()
+                .any(|mode| *mode != syntax::ast::ParamMode::Borrow)
+        {
+            self.errors.push(Located::new(
+                SemanticError::InvalidPrototype {
+                    message: "External functions only support borrowed parameters".into(),
+                },
+                prototype.ty.span,
+            ));
+        }
         for (_, ty) in &prototype.args {
             self.resolve_type(ty, &None, resolving);
         }
@@ -613,6 +628,19 @@ impl Analyzer {
                     .collect::<Vec<_>>()
                 {
                     if required_method.name.as_str() == provided_method.name.as_str() {
+                        if required_method.params.len() == provided_method.params.len()
+                            && required_method.modes != provided_method.modes
+                        {
+                            self.errors.push(Located::new(
+                                SemanticError::InvalidPrototype {
+                                    message: format!(
+                                        "Parameter ownership must match protocol method {}",
+                                        required_method.name
+                                    ),
+                                },
+                                span,
+                            ));
+                        }
                         if required_method.params.len() != provided_method.params.len() {
                             self.errors.push(Located::new(
                                 SemanticError::MismatchedArgumentCount {
@@ -1085,6 +1113,20 @@ impl Analyzer {
                     );
                 }
             }
+            ExprKind::BinOp(op)
+                if matches!(op.op, BinOp::Assign) && matches!(op.lhs.kind, ExprKind::Index(..)) =>
+            {
+                let ExprKind::BinOp(op) =
+                    std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil))
+                else {
+                    unreachable!()
+                };
+                let ExprKind::Index(receiver, index) = op.lhs.kind else {
+                    unreachable!()
+                };
+                expr.kind = self.subscript(receiver, *index, Some(*op.rhs));
+                return self.analyze_expr(expr, resolving);
+            }
             ExprKind::BinOp(op) => {
                 self.analyze_expr(&mut op.lhs, resolving);
                 if matches!(op.op, BinOp::Assign) {
@@ -1232,15 +1274,7 @@ impl Analyzer {
                 else {
                     unreachable!()
                 };
-                expr.kind = ExprKind::Call(CallExpr {
-                    callee: Box::new(Expr {
-                        span: receiver.span,
-                        ty: Type::new(self.type_store.add(TypeKind::Unknown), receiver.span),
-                        kind: ExprKind::Access(receiver, Symbol::intern("[]")),
-                    }),
-                    args: vec![*index],
-                    generic_args: None,
-                });
+                expr.kind = self.subscript(receiver, *index, None);
                 return self.analyze_expr(expr, resolving);
             }
             ExprKind::Ternary { cond, then, r#else } => {
@@ -1305,6 +1339,21 @@ impl Analyzer {
         &expr.ty
     }
 
+    fn subscript(&mut self, receiver: Box<Expr>, index: Expr, value: Option<Expr>) -> ExprKind {
+        let name = if value.is_some() { "[]=" } else { "[]" };
+        let mut args = vec![index];
+        args.extend(value);
+        ExprKind::Call(CallExpr {
+            callee: Box::new(Expr {
+                span: receiver.span,
+                ty: Type::new(self.type_store.add(TypeKind::Unknown), receiver.span),
+                kind: ExprKind::Access(receiver, Symbol::intern(name)),
+            }),
+            args,
+            generic_args: None,
+        })
+    }
+
     fn resolve_access(&mut self, expr: &mut Expr, resolving: &mut HashSet<Symbol>) {
         let ExprKind::Access(lhs, field_name) = &mut expr.kind else {
             unreachable!()
@@ -1314,7 +1363,9 @@ impl Analyzer {
             && let Some((base, args)) = self.specializations.get(&def.borrow().name)
             && base.as_str() == "Array"
         {
-            if field_name.as_str() == "storage" && expr.span.file_id == self.file_id {
+            if matches!(field_name.as_str(), "storage" | "count" | "reserved")
+                && expr.span.file_id == self.file_id
+            {
                 self.report_error_and_set_invalid(
                     SemanticError::InvalidAccessExpression {
                         message: "Array storage is private".into(),
@@ -1323,7 +1374,23 @@ impl Analyzer {
                 );
                 return;
             }
-            if matches!(field_name.as_str(), "[]" | "clone" | "push")
+            if field_name.as_str() == "[]"
+                && self.type_store.requires_drop(args[0])
+                && let Some((_, method)) = def
+                    .borrow()
+                    .methods
+                    .iter()
+                    .find(|(name, _)| name == field_name)
+            {
+                let mut getter = (**method).clone();
+                getter.borrows_result = true;
+                expr.ty = Type::new(
+                    self.type_store.add(TypeKind::Function(Rc::new(getter))),
+                    expr.span,
+                );
+                return;
+            }
+            if matches!(field_name.as_str(), "clone" | "push")
                 && self.type_store.requires_drop(args[0])
             {
                 self.report_error_and_set_invalid(

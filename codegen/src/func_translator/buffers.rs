@@ -190,7 +190,7 @@ impl FunctionTranslator<'_> {
         let result = self.allocate(layout);
         for (name, offset, _) in &layout.fields {
             let value = match name.as_str() {
-                "count" => count,
+                "count" | "reserved" => count,
                 "storage" => ptr,
                 _ => {
                     return Err(Located::new(

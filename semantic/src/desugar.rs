@@ -79,7 +79,7 @@ impl Desugarer {
                     span: stmt.span,
                 });
             }
-            StmtKind::ExternBlock(block) => stmts.extend(self.desugar_extern_block(block)?),
+            StmtKind::ExternBlock(block) => stmts.extend(block),
             StmtKind::Else(mut vec) => {
                 self.desugar(&mut vec)?;
                 stmts.push(Stmt {
@@ -342,29 +342,6 @@ impl Desugarer {
                 span: expr.span,
             }),
         }
-    }
-
-    fn desugar_extern_block(
-        &mut self,
-        block: Vec<Stmt>,
-    ) -> Result<Vec<Stmt>, Located<SemanticError>> {
-        for b in block.iter() {
-            match &b.kind {
-                StmtKind::Prototype(p) => {
-                    p.borrow_mut().is_extern = true;
-                }
-                _ => {
-                    return Err(Located::new(
-                        SemanticError::InvalidExternBlock {
-                            message: "Only prototypes are allowed in extern blocks".to_string(),
-                        },
-                        SimpleSpan::new(0, 0, self.file_id),
-                    ));
-                }
-            }
-        }
-
-        Ok(block)
     }
 
     fn desugar_struct_instantiation(

@@ -239,6 +239,8 @@ pub enum BufferOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionType {
+    pub modes: Vec<crate::ast::ParamMode>,
+    pub borrows_result: bool,
     pub buffer_op: Option<(BufferOp, Type)>,
     pub params: Vec<(Symbol, Type)>,
     pub return_type: Type,
@@ -250,6 +252,7 @@ pub struct FunctionType {
 
 impl Hash for FunctionType {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.modes.hash(state);
         self.params.hash(state);
         self.return_type.hash(state);
     }
@@ -262,6 +265,8 @@ pub trait ConvertFunctionType {
 impl ConvertFunctionType for Prototype {
     fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
         FunctionType {
+            modes: self.modes.clone(),
+            borrows_result: false,
             buffer_op: None,
             params: self.args.clone(),
             return_type: self.ty,

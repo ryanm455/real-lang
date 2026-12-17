@@ -19,12 +19,12 @@ cargo run -p cli -- --emit-ir examples/array.rl -o /tmp/real-array
 The examples exit silently. Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl) or [owned arrays](examples/array.rl).
 
 ```real-lang
-let numbers = [41, 42];
-let extended = numbers.push(43);
-let answer = extended[2];
+let mut numbers = [41, 42];
+numbers.append(43);
+numbers[0] = numbers[2];
 ```
 
-`push` returns a new buffer. The original still contains two elements. See [arrays and strings](SYNTAX.md#arrays-and-strings) for ownership rules and limits.
+`append` reuses spare capacity. Use `push` when you need an independent array and want to keep the original. See [arrays and strings](SYNTAX.md#arrays-and-strings) for ownership rules and limits.
 
 ## Testing
 
@@ -44,7 +44,7 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Open compiler work
 
-The [issue tracker](https://github.com/ryanm455/real-lang/issues) records the original compiler milestones. Remaining design questions include borrowing individual array elements, sharing buffers, conditional moves and foreign calling conventions for aggregates.
+The [issue tracker](https://github.com/ryanm455/real-lang/issues) records the original compiler milestones. Remaining design questions include longer-lived borrows, sharing buffers, conditional moves and foreign calling conventions for aggregates.
 
 ## Contributing
 

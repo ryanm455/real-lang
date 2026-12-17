@@ -352,3 +352,74 @@ fn arrays_reject_implicit_resource_copies() {
         );
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn element_borrows_relocation_and_replacement_preserve_single_ownership() {
+    check(
+        r#"
+fn read(item: Resource) { observe(item.id); }
+fn append<T>(mut xs: Array<T>, consuming item: T) { xs.append(item); }
+fn reset(mut xs: Array<Resource>) { xs = [new Resource { id: 5 }]; }
+fn run() {
+    let mut xs: Array<Resource> = [];
+    let a = new Resource { id: 1 };
+    append(xs, a);
+    xs.append(new Resource { id: 2 });
+    read(xs[0]);
+    xs.reserve(20);
+    xs.append(new Resource { id: 3 });
+    xs[1] = new Resource { id: 4 };
+    observe(xs[1].id);
+    xs[0];
+    reset(xs);
+    read(xs[0]);
+}
+run();
+"#,
+        "read1 drop2 read4 drop3 drop4 drop1 read5 drop5",
+        true,
+    );
+}
+
+#[test]
+fn element_borrows_cannot_escape_or_overlap_mutation() {
+    for (program, message) in [
+        (
+            "fn escape(a: Array<Resource>) -> Resource { ret a[0]; }",
+            "requires copyable elements",
+        ),
+        ("fn bad(a: Array<Int>) { a.append(1); }", "immutable"),
+        ("let a = [1]; a[0] = 2;", "immutable"),
+        (
+            "fn bad(mut a: Array<Int>) -> Array<Int> { ret a; }",
+            "Cannot move borrowed",
+        ),
+        (
+            "fn both(mut a: Int, mut b: Int) {} let mut x = 1; both(x,x);",
+            "Overlapping access",
+        ),
+        (
+            "fn both(a: Resource, mut b: Array<Resource>) {} let mut a = [new Resource {id:1}]; both(a[0],a);",
+            "Overlapping access",
+        ),
+        (
+            "fn both(mut a: Array<Resource>, b: Resource) {} let mut a = [new Resource {id:1}]; both(a,a[0]);",
+            "Overlapping access",
+        ),
+        (
+            "fn both(a: Resource, consuming b: Array<Resource>) {} let a = [new Resource {id:1}]; both(a[0],a);",
+            "Overlapping access",
+        ),
+        (
+            "let mut a: Array<Resource> = []; let r = new Resource {id:1}; a.append(r); observe(r.id);",
+            "Use of moved",
+        ),
+        ("let mut a = [1]; a.reserved = 100;", "storage is private"),
+        ("let mut a = [1]; a.count = 100;", "storage is private"),
+        ("extern { fn bad(mut x: Int); }", "External functions"),
+        ("extern fn bad(mut x: Int);", "External functions"),
+    ] {
+        check(program, message, false);
+    }
+}

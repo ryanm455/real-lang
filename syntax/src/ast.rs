@@ -153,8 +153,17 @@ pub struct Expr {
     pub span: SimpleSpan,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ParamMode {
+    #[default]
+    Borrow,
+    Mutate,
+    Consume,
+}
+
 #[derive(Clone, Debug)]
 pub struct Prototype {
+    pub modes: Vec<ParamMode>,
     pub name: Symbol,
     pub generic_params: Option<Vec<TypedIdentifier>>,
     pub args: Vec<TypedIdentifier>,
@@ -391,7 +400,15 @@ impl fmt::Display for Prototype {
         let args = self
             .args
             .iter()
-            .map(|a| format!("{}: {}", a.0, a.1))
+            .zip(&self.modes)
+            .map(|(a, mode)| {
+                let prefix = match mode {
+                    ParamMode::Borrow => "",
+                    ParamMode::Mutate => "mut ",
+                    ParamMode::Consume => "consuming ",
+                };
+                format!("{prefix}{}: {}", a.0, a.1)
+            })
             .collect::<Vec<_>>()
             .join(", ");
         write!(f, "fn {} ({}) -> {}", self.name, args, self.ty)

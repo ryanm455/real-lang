@@ -59,7 +59,7 @@ impl Analyzer {
             "allocate" => BufferOp::Allocate,
             "copy" => BufferOp::Copy,
             "load" => BufferOp::Load,
-            "store" => BufferOp::Store,
+            "store" | "initialize" => BufferOp::Store,
             "free" => BufferOp::Free,
             "destroy" => BufferOp::Destroy,
             "sizeOf" => BufferOp::SizeOf,
@@ -111,6 +111,14 @@ impl Analyzer {
         }
         let symbol = Symbol::intern(&format!("@{name}"));
         let signature = FunctionType {
+            modes: {
+                let mut modes = vec![syntax::ast::ParamMode::Borrow; params.len()];
+                if name == "initialize" {
+                    modes[3] = syntax::ast::ParamMode::Consume;
+                }
+                modes
+            },
+            borrows_result: false,
             buffer_op: Some((op, *element)),
             name: symbol,
             params: params.into_iter().map(|ty| (symbol, ty)).collect(),

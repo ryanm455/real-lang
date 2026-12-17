@@ -2,7 +2,7 @@
 //! returns are still explicit. Each local has a distinct symbol after lowering.
 use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
-use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, Stmt, StmtKind};
+use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, ParamMode, Stmt, StmtKind};
 use syntax::ty::{Type, TypeId, TypeKind};
 use syntax::type_provider::TypeStorage;
 
@@ -22,6 +22,9 @@ struct Ownership<'a> {
     store: &'a mut TypeStorage,
     bindings: Vec<Binding>,
     captures: usize,
+    // Live only while evaluating a call's arguments. A projection borrows
+    // its entire root, so growth cannot invalidate an outstanding element.
+    loans: Vec<(usize, ParamMode)>,
 }
 
 pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
@@ -29,6 +32,7 @@ pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
         store,
         bindings: vec![],
         captures: 0,
+        loans: vec![],
     }
     .block(ast)?;
     Ok(())
@@ -212,7 +216,7 @@ impl Ownership<'_> {
         };
         if !self
             .lookup(name)
-            .is_some_and(|i| self.bindings[i].mutable && !self.bindings[i].borrowed)
+            .is_some_and(|i| self.bindings[i].mutable && i >= self.captures)
         {
             return Err(Located::new(
                 SemanticError::ImmutableAssignment {
@@ -224,10 +228,59 @@ impl Ownership<'_> {
         Ok(())
     }
 
+    fn borrowed_result(&self, expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Call(c) if matches!(c.callee.ty.get_kind(self.store), TypeKind::Function(f) if f.borrows_result))
+    }
+
+    fn root(&self, expr: &Expr) -> Option<usize> {
+        match &expr.kind {
+            ExprKind::Variable(name) => self.lookup(*name),
+            ExprKind::Access(base, _) => self.root(base),
+            ExprKind::Call(c) if self.borrowed_result(expr) => self.root(c.args.first()?),
+            _ => None,
+        }
+    }
+
+    fn argument(&mut self, arg: &mut Expr, mode: ParamMode, base: usize) -> Result<()> {
+        if mode == ParamMode::Mutate {
+            self.check_write(arg)?;
+        }
+        let root = self.root(arg);
+        // The receiver is reserved until all arguments have evaluated. Nested
+        // reads such as xs.append(xs[0]) finish before mutation starts.
+        if let Some(i) = root
+            && match mode {
+                ParamMode::Mutate => self.loans.iter().any(|(j, _)| i == *j),
+                ParamMode::Borrow => self.loans[base..].contains(&(i, ParamMode::Mutate)),
+                ParamMode::Consume => false,
+            }
+        {
+            return Err(invalid(
+                arg.span,
+                "Overlapping access to a mutable argument",
+            ));
+        }
+        self.expr(arg, mode == ParamMode::Consume)?;
+        if let Some(i) = root
+            && mode != ParamMode::Consume
+        {
+            self.loans.push((i, mode));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
         let owner = self.owned(expr.ty);
         let span = expr.span;
+        let borrowed = self.borrowed_result(expr);
+        if borrowed && consume {
+            return Err(invalid(
+                span,
+                "Moving an array element requires copyable elements",
+            ));
+        }
         if owner
+            && !borrowed
             && !consume
             && matches!(
                 expr.kind,
@@ -252,6 +305,9 @@ impl Ownership<'_> {
                         span,
                         "Pass the resource as a borrowed parameter instead of capturing it",
                     ));
+                }
+                if self.loans.iter().any(|(j, _)| i == *j && owner && consume) {
+                    return Err(invalid(span, format!("Overlapping access to {name}")));
                 }
                 let b = &mut self.bindings[i];
                 if let Some(moved_at) = b.moved {
@@ -281,9 +337,15 @@ impl Ownership<'_> {
                 {
                     return Err(invalid(span, "Destructors are called automatically"));
                 }
-                for arg in &mut call.args {
-                    self.expr(arg, false)?;
+                let TypeKind::Function(f) = call.callee.ty.get_kind(self.store) else {
+                    return Err(invalid(span, "Expected a resolved function"));
+                };
+                let f = f.clone();
+                let base = self.loans.len();
+                for (index, arg) in call.args.iter_mut().enumerate() {
+                    self.argument(arg, f.modes.get(index).copied().unwrap_or_default(), base)?;
                 }
+                self.loans.truncate(base);
             }
             ExprKind::Access(base, _) => {
                 if owner && consume {
@@ -305,6 +367,11 @@ impl Ownership<'_> {
                 }
                 if matches!(op.op, BinOp::Assign) {
                     self.check_write(&op.lhs)?;
+                    if let Some(i) = self.root(&op.lhs)
+                        && self.loans.iter().any(|(j, _)| i == *j)
+                    {
+                        return Err(invalid(span, "Overlapping access during assignment"));
+                    }
                 }
                 self.expr(&mut op.lhs, false)?;
                 self.expr(&mut op.rhs, false)?;
@@ -379,7 +446,7 @@ impl Ownership<'_> {
         let i = self
             .lookup(name)
             .ok_or_else(|| invalid(lhs.span, "Cannot replace a non-local resource"))?;
-        if !self.bindings[i].mutable || self.bindings[i].borrowed {
+        if !self.bindings[i].mutable || i < self.captures {
             return Err(Located::new(
                 SemanticError::ImmutableAssignment {
                     name: name.to_string(),
@@ -389,7 +456,12 @@ impl Ownership<'_> {
         }
         self.expr(rhs, true)?;
         save(rhs, out);
-        self.release(i, out)?;
+        // A mutable borrow owns no cleanup at scope exit, but replacing
+        // its contents still releases the old value on the caller's behalf.
+        let binding = &self.bindings[i];
+        if binding.moved.is_none() {
+            self.drop_value(variable(binding.local, binding.ty, lhs.span), out)?;
+        }
         self.bindings[i].moved = None;
         lhs.kind = ExprKind::Variable(self.bindings[i].local);
         Ok(())
@@ -410,19 +482,22 @@ impl Ownership<'_> {
                     for binding in &mut bindings {
                         binding.borrowed = true;
                     }
-                    bindings.extend(f.prototype.args.iter().map(|&(name, ty)| Binding {
-                        source: name,
-                        local: name,
-                        ty,
-                        borrowed: true,
-                        mutable: false,
-                        moved: None,
-                    }));
+                    bindings.extend(f.prototype.args.iter().zip(&f.prototype.modes).map(
+                        |(&(name, ty), mode)| Binding {
+                            source: name,
+                            local: name,
+                            ty,
+                            borrowed: *mode != ParamMode::Consume,
+                            mutable: *mode == ParamMode::Mutate,
+                            moved: None,
+                        },
+                    ));
                     let return_type = f.prototype.ty;
                     let returns = Ownership {
                         store: self.store,
                         bindings,
                         captures: self.bindings.len(),
+                        loans: vec![],
                     }
                     .block(&mut f.body)?;
                     if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
@@ -470,6 +545,7 @@ impl Ownership<'_> {
                         self.assignment(&mut op.lhs, &mut op.rhs, body)?;
                     } else {
                         let discarded = self.owned(e.ty)
+                            && !self.borrowed_result(e)
                             && matches!(
                                 e.kind,
                                 ExprKind::Call(_)

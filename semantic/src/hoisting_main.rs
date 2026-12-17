@@ -31,6 +31,7 @@ impl Hoister {
                 prototype: Prototype {
                     name: Symbol::intern("main"),
                     args: vec![],
+                    modes: vec![],
                     ty: Type::new(
                         type_store.add(TypeKind::Builtin(BuiltinType::Int(64))),
                         SimpleSpan::dummy(file_id),

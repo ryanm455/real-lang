@@ -164,8 +164,6 @@ pub enum SemanticError {
     DuplicateStructMethod { name: String },
     #[error("Invalid main function: {message}")]
     InvalidMainFunction { message: String },
-    #[error("Invalid extern block: {message}")]
-    InvalidExternBlock { message: String },
     #[error("Invalid type declaration: {message}")]
     InvalidTypeDeclaration { message: String },
     #[error("Invalid variable declaration: {message}")]

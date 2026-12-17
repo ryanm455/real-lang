@@ -60,7 +60,7 @@ A collection chooses one element type through `type Element`. The [first element
 
 Keep raw pointer types, address-taking and dereferencing out of everyday syntax. Put allocation, typed loads and stores, and foreign memory access behind a restricted `Builtin` interface. A low-level library can expose explicit unsafe operations for systems code and C interop. Ordinary collection access should check bounds and preserve ownership.
 
-The compiler must enforce this boundary. Merely putting functions in a namespace gives them a name, not an access restriction. The current compiler registers `Builtin.RawPointer` but does not yet enforce a privileged library boundary.
+The compiler must enforce this boundary. Merely putting functions in a namespace gives them a name, not an access restriction. The compiler restricts typed buffer operations and direct access to array storage to the bundled library.
 
 ## Agreed ownership direction
 
@@ -74,7 +74,7 @@ Use Swift-style value semantics for everyday code. Borrow Rust's distinction bet
 | Transfer a unique resource | The previous owner cannot use it again | Move ownership and suppress cleanup at the old location |
 | Leave a scope or return early | Release each remaining owned resource exactly once | Insert cleanup on each exit and transfer returned values to the caller |
 
-The design calls for rejecting overlapping mutation and escaping borrows. General exclusivity checks remain future work. If a function needs to keep a value after returning, it must acquire ownership through a copy, retain or transfer. The exact rules for noncopyable resources such as file handles are still open.
+The compiler checks exclusivity at the binding level for call arguments. Two fields of the same binding currently count as overlapping. Borrowed array elements cannot escape the expression. If a function needs to keep a value after returning, it must acquire ownership through a copy, retain or transfer. The exact rules for noncopyable resources such as file handles are still open.
 
 ### The array test
 
@@ -90,7 +90,7 @@ Start with independent buffers to establish correctness. Later, copy-on-write ca
 
 Reference counting has costs. Retains and releases add work, the first write after sharing may copy every element, and strong reference cycles can leak. Restrict sharing initially to library-managed buffers. Revisit cycle handling before introducing arbitrary shared mutable objects or escaping captures.
 
-The current [Array implementation](../std/array.rl) moves on assignment. Its functional `push` and explicit `clone` copy only elements that require no cleanup. Array literals can move in resources. Indexing by value, cloning and pushing owning elements are rejected. A string owns a byte array and provides an explicit clone. The mutating example above describes the proposed copy-on-write API.
+The current [Array implementation](../std/array.rl) moves on assignment. Its functional `push` and explicit `clone` copy only elements that require no cleanup. Array literals, indexed writes and `append` can take ownership of resources. Reads of these elements borrow them for the expression. A unique buffer grows geometrically and `reserve` can preallocate space. A string owns a byte array and provides an explicit clone. The mutating example above describes the proposed copy-on-write API.
 
 ## First milestone — a resource that survives a return
 
@@ -107,7 +107,7 @@ The [ownership tests](../cli/tests/ownership.rs) use a single-field resource who
 
 ### Current implementation
 
-The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explicit conformance to `Drop` marks a unique resource for now. A method named `drop` alone does not opt in. Parameters borrow resources, while initializing another binding or returning a resource transfers ownership.
+The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explicit conformance to `Drop` marks a unique resource for now. A method named `drop` alone does not opt in. Plain parameters borrow resources. A `mut` parameter borrows exclusively and a `consuming` parameter takes ownership. Initializing another binding or returning a resource transfers ownership.
 
 Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
 
@@ -118,9 +118,9 @@ Run `cargo test -p cli --test ownership` from the repository root. On Linux this
 ## Decisions to make before expanding the standard library
 
 1. Decide how to express copyability independently of destruction. A future reference-counted array needs cleanup even when its logical value can be copied.
-2. Choose how to request mutation of a caller's value and how to reject overlapping access. Decide whether mutation uses `var` or `let mut`.
+2. Decide whether free function calls should mark mutable arguments explicitly. Today the declaration carries `mut` and callers pass a writable binding.
 3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
-4. Extend [array ownership](https://github.com/ryanm455/real-lang/issues/5) with safe borrowing of individual owning elements. Measure allocations before adding copy-on-write.
+4. Compare shared buffers against the unique-buffer [allocation tests](../cli/tests/driver.rs) before adopting copy-on-write.
 5. Decide which [generic constraints](https://github.com/ryanm455/real-lang/issues/4) the library actually needs. Keep decisions about classes, dynamic dispatch, public lifetime syntax and general reference counting open until there is a motivating example.
 
 For every proposed feature, write a small program that benefits from it, a misuse the compiler should reject, and an explanation of what happens at runtime. If a library can provide the same behavior with clear diagnostics, prefer the library.

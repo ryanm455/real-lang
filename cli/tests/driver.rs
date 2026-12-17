@@ -56,26 +56,76 @@ fn out_of_bounds_indices_trap() {
     let input = dir.path().join("bounds.rl");
     let exe = dir.path().join("bounds");
     for (items, index) in [("[]", "0"), ("[42]", "1"), ("[42]", "-1")] {
-        fs::write(
-            &input,
-            format!("let a: Array<Int> = {items}; let i = {index}; let n = a[i];"),
-        )
-        .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .arg(&input)
-            .arg("-o")
-            .arg(&exe)
-            .output()
+        for op in ["let n = a[i];", "a[i] = 43;"] {
+            fs::write(
+                &input,
+                format!("let mut a: Array<Int> = {items}; a.reserve(8); let i = {index}; {op}"),
+            )
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let status = Command::new(&exe).current_dir(dir.path()).status().unwrap();
-        assert!(
-            matches!(status.signal(), Some(4 | 5)),
-            "expected a bounds trap, got {status}"
-        );
+            let output = Command::new(env!("CARGO_BIN_EXE_cli"))
+                .arg(&input)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let status = Command::new(&exe).current_dir(dir.path()).status().unwrap();
+            assert!(
+                matches!(status.signal(), Some(4 | 5)),
+                "expected a bounds trap for {op}, got {status}"
+            );
+        }
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn append_allocates_only_when_the_buffer_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("allocations.rl");
+    let exe = dir.path().join("allocations");
+    fs::write(
+        &input,
+        r#"
+extern fn counts(allocations: Int, releases: Int);
+fn fill() {
+    let mut xs = [0];
+    let mut i = 1;
+    while i < 1024 { xs.append(i); i = i + 1; }
+    counts(11, 10);
+    xs.reserve(2048);
+    while i < 2048 { xs.append(i); i = i + 1; }
+    xs[0] = xs[1024];
+    counts(12, 11);
+}
+fill();
+counts(12, 12);
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .current_dir(dir.path())
+        .arg(input)
+        .args(["--include=-Wl,--wrap=malloc,--wrap=free", "-I"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/allocations.c"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        Command::new(exe)
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
 }

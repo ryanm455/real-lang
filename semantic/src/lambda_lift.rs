@@ -408,6 +408,7 @@ impl LambdaLifter {
     ) {
         for (name, ty) in free_variables {
             prototype.args.insert(0, (*name, *ty));
+            prototype.modes.insert(0, syntax::ast::ParamMode::Borrow);
         }
     }
 
