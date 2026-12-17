@@ -353,6 +353,30 @@ impl Analyzer {
                 }
                 let mut protocols: HashSet<_> = def.conformances.iter().copied().collect();
                 for implementation in &def.conditional {
+                    // Ownership of a generic value must stay consistent when
+                    // substituting a more constrained argument.
+                    if implementation.protocol.as_str() == "Drop" {
+                        self.errors.push(Located::new(
+                            SemanticError::InvalidTypeDeclaration {
+                                message: "Drop must be unconditional".into(),
+                            },
+                            implementation.bounds.span,
+                        ));
+                        continue;
+                    }
+                    for method in &implementation.methods {
+                        if let StmtKind::Fn(f) = &method.kind
+                            && f.borrow().prototype.generic_params.is_some()
+                        {
+                            self.errors.push(Located::new(
+                                SemanticError::InvalidPrototype {
+                                    message: "Conditional methods cannot introduce type parameters"
+                                        .into(),
+                                },
+                                method.span,
+                            ));
+                        }
+                    }
                     let mut variant = def.clone();
                     let Some((_, bounds)) = variant
                         .generic_params

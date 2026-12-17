@@ -26,3 +26,19 @@ protocol Drop {
 protocol ExpressibleByArrayLiteral {
     type Element;
 }
+
+protocol Equatable {
+    fn ==(self: Self, other: Self) -> Bool;
+    fn !=(self: Self, other: Self) -> Bool;
+}
+
+protocol Comparable {
+    fn <(self: Self, other: Self) -> Bool;
+    fn <=(self: Self, other: Self) -> Bool;
+    fn >(self: Self, other: Self) -> Bool;
+    fn >=(self: Self, other: Self) -> Bool;
+}
+
+protocol Describable {
+    fn describe(self: Self) -> String;
+}

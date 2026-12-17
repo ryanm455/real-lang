@@ -353,6 +353,9 @@ impl<'a> FunctionTranslator<'a> {
         };
 
         match (func_name.as_str(), arg_values.as_slice()) {
+            ("Builtin_int_to_byte", [value]) => {
+                return Ok(self.builder.ins().ireduce(types::I8, *value));
+            }
             ("Builtin_byte_to_int", [byte]) => {
                 return Ok(self.builder.ins().uextend(types::I64, *byte));
             }

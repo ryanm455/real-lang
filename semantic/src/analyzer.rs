@@ -168,6 +168,12 @@ impl Analyzer {
             int64_ty,
             &builtin_ty_rc,
         );
+        self.add_builtin_method(
+            "int_to_byte",
+            vec![("value", int64_ty)],
+            byte,
+            &builtin_ty_rc,
+        );
         self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
         self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);

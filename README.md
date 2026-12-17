@@ -44,14 +44,14 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Roadmap
 
-Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues are complete on `cranelift`. The next step is to [verify the generic copyability and builtin changes](https://github.com/ryanm455/real-lang/issues/27) on the branch.
+Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. Next up is [strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11).
 
 **Next runnable milestone** — compile a program that loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
 
 | Order | Milestone | What it enables |
 | --- | --- | --- |
-| 1 | [Associated type constraints and conditional conformance](https://github.com/ryanm455/real-lang/issues/9) | Require operations on collection elements |
-| 2 | [Equatable, Comparable and Describable](https://github.com/ryanm455/real-lang/issues/10) | Compare and describe values in generic code |
+| 1 ✓ | [Associated type constraints and conditional conformance](https://github.com/ryanm455/real-lang/issues/9) | Require operations on collection elements |
+| 2 ✓ | [Equatable, Comparable and Describable](https://github.com/ryanm455/real-lang/issues/10) | Compare and describe values in generic code |
 | 3 | [Strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11) | Print formatted output without a C fixture |
 | 4 | [Enums, optionals and pattern matching](https://github.com/ryanm455/real-lang/issues/12) | Represent missing values and check every case |
 | 5 | [Iterators, ranges and for-in loops](https://github.com/ryanm455/real-lang/issues/14) | Traverse standard and user-defined collections |

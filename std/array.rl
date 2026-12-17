@@ -83,4 +83,18 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
             Builtin.free::<T>(self.storage);
         }
     }
+
+    impl Equatable where T: Equatable {
+        pub fn ==(self: Self, other: Self) -> Bool {
+            if self.count != other.count { ret false; }
+            let mut i = 0;
+            while i < self.count {
+                if !(self[i] == other[i]) { ret false; }
+                i = i + 1;
+            }
+            ret true;
+        }
+
+        pub fn !=(self: Self, other: Self) -> Bool { ret !(self == other); }
+    }
 }

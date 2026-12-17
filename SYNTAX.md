@@ -177,6 +177,46 @@ let flag = first(flags);
 
 Inside the struct, `Element` and `Self.Element` name the same type. In `first`, the result depends on the caller’s collection. `Constant<Int>.Element` resolves to `Int` and `Constant<Bool>.Element` resolves to `Bool`. Each implementation defines which indices are valid.
 
+## Associated requirements and conditional conformance
+
+```real-lang
+fn first<C: Collection<Element: Copyable>>(items: C) -> C.Element {
+    ret items[0];
+}
+```
+
+A collection may lend an element. Returning it by value requires proof that it can be copied. The caller must provide a nonempty collection. Combine element requirements with `+`, as in `Collection<Element: Score + Copyable>`. Forwarding a generic call must preserve those guarantees.
+
+Place an `impl` block after the ordinary members of a generic struct to provide a protocol only for qualifying instances.
+
+```real-lang
+protocol Score { fn score(self: Self) -> Int; }
+struct Box<T> {
+    let value: T;
+    impl Score where T: Score {
+        pub fn score(self: Self) -> Int { ret self.value.score(); }
+    }
+}
+```
+
+The compiler checks the block under its declared condition even if unused. A block can constrain one enclosing parameter with one or more bounds. Its methods use the enclosing type parameters. They cannot introduce additional ones. Declare `Drop` unconditionally so generic code can determine ownership before specialization. See [the nested example](examples/constraints.rl).
+
+## Comparing and describing values
+
+The [standard protocols](std/protocol.rl) are independent. Use `T: Equatable + Comparable` when an algorithm needs both equality and ordering.
+
+- `Equatable` requires `==` and its inverse `!=`. Equality must be reflexive, symmetric and transitive.
+- `Comparable` requires a total order. `a > b` means `b < a`, and `a <= b` means `!(b < a)`. When both protocols apply, two values are equal exactly when neither is less than the other.
+- `Describable` requires `describe(self: Self) -> String`. It borrows the receiver and returns an owned string.
+
+| Type | Equality and order | Description |
+| --- | --- | --- |
+| `Int` | Signed numeric order | Decimal digits with a leading minus for negative values |
+| `Bool` | `false` precedes `true` | `"false"` or `"true"` |
+| `String` | Compare unsigned UTF-8 bytes lexicographically. A proper prefix comes first. No Unicode normalization. | The original text |
+
+`Array<T>` conforms to `Equatable` when `T: Equatable`. Two arrays are equal when their lengths match and each pair of elements at the same index compares equal. Two empty arrays are equal. Comparison borrows the elements and stops at the first mismatch. See [generic comparisons](examples/comparison.rl) for nested arrays and associated type constraints.
+
 ## Arrays and strings
 
 ```real-lang
@@ -236,27 +276,3 @@ A binding such as `let flag = !false;` gets its type from the initializer. Param
 ## Reading older examples
 
 Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
-
-## Associated requirements and conditional conformance
-
-```real-lang
-fn first<C: Collection<Element: Copyable>>(items: C) -> C.Element {
-    ret items[0];
-}
-```
-
-A collection may lend an element. Returning it by value requires proof that it can be copied. The caller must provide a nonempty collection. Combine element requirements with `+`, as in `Collection<Element: Score + Copyable>`. Forwarding a generic call must preserve those guarantees.
-
-Place an `impl` block after the ordinary members of a generic struct to provide a protocol only for qualifying instances.
-
-```real-lang
-protocol Score { fn score(self: Self) -> Int; }
-struct Box<T> {
-    let value: T;
-    impl Score where T: Score {
-        pub fn score(self: Self) -> Int { ret self.value.score(); }
-    }
-}
-```
-
-The compiler checks the block under its declared condition even if unused. A block can constrain one enclosing parameter with one or more bounds. See [the nested example](examples/constraints.rl).

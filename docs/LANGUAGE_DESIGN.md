@@ -38,19 +38,17 @@ Give structs, strings and arrays value semantics. Assigning a copyable value giv
 Keep ordinary protocols as named contracts with explicit conformance. The compiler infers the structural marker `Copyable` from stored fields. Combine constraints with `+`, as in `T: Named + Copyable`. A matching method name can be accidental. A type that declares conformance promises the intended behavior, and the compiler checks its signatures.
 
 ```real-lang
-protocol Describable {
-    fn describe() -> String
-}
-
 struct User: Describable {
-    let name: String
-    fn describe() -> String { ret name }
+    let name: String;
+    pub fn describe(self: Self) -> String { ret self.name; }
 }
 
-fn display<T: Describable>(item: T) {
-    print(item.describe())
+fn display<T: Describable>(item: T) -> String {
+    ret item.describe();
 }
 ```
+
+The standard library defines [equality, ordering and description](../SYNTAX.md#comparing-and-describing-values) as separate capabilities. An array can compare elements by borrowing them, so its equality implementation requires only `T: Equatable`.
 
 Start with compile-time constraints and specialize generic code for concrete types. A function accepting a mixture of unrelated conforming types at runtime needs a separate representation and dispatch decision. Leave that for a concrete use case.
 

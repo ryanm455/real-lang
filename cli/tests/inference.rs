@@ -1077,6 +1077,14 @@ fn first<C: Collection<Element: Copyable>>(xs: C) -> C.Element { ret xs[0]; }
         ),
         ("struct Bad<T> {impl Score where T: Score {}}", "score"),
         (
+            "struct Bad<T> {impl Drop where T: Score {pub fn drop(self: Self) {}}}",
+            "Drop must be unconditional",
+        ),
+        (
+            "struct Bad<T> {impl Score where T: Score {pub fn score<U>(self: Self) -> Int {ret 0;}}}",
+            "Conditional methods cannot introduce type parameters",
+        ),
+        (
             "struct Bad<T> {impl Score where U: Score {}}",
             "Unknown condition",
         ),
@@ -1086,5 +1094,38 @@ fn first<C: Collection<Element: Copyable>>(xs: C) -> C.Element { ret xs[0]; }
         ),
     ] {
         check(&format!("{defs}\n{invalid}"), Some(expected), false);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn comparison_contracts_and_conditional_equality() {
+    check(
+        &[
+            include_str!("../../examples/comparison.rl"),
+            include_str!("fixtures/comparison.rl"),
+        ]
+        .join("\n"),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn comparison_requires_witnesses_even_in_unused_generics() {
+    for (source, error) in [
+        ("struct Missing: Equatable {}", "Missing: =="),
+        ("struct Missing: Comparable {}", "Missing: <"),
+        ("struct Missing: Describable {}", "Missing: describe"),
+        (
+            "fn invalid<T>(x: Array<T>) -> Bool { ret x == x; }",
+            "Method not found",
+        ),
+        (
+            "struct Plain { let n: Int; } fn same<T: Equatable>(x: T) -> Bool { ret x == x; } let xs = [new Plain { n: 1 }]; same(xs);",
+            "Array<Plain> does not conform to protocol Equatable",
+        ),
+    ] {
+        check(source, Some(error), false);
     }
 }
