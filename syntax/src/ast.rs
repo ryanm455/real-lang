@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use symbols::interner::Symbol;
 
-use crate::ty::{Type, TypeKind};
+use crate::ty::{StandardLibraryType, Type, TypeKind};
 use crate::type_provider::TypeStorage;
 use errors::{FileId, SimpleSpan};
 
@@ -513,6 +513,51 @@ impl fmt::Display for StmtKind {
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, span: SimpleSpan) -> Self {
         Self { kind, ty, span }
+    }
+
+    fn untyped(kind: ExprKind, span: SimpleSpan, store: &mut TypeStorage) -> Self {
+        Self::new(kind, Type::new(store.add(TypeKind::Unknown), span), span)
+    }
+
+    pub(crate) fn variable(name: Symbol, span: SimpleSpan, store: &mut TypeStorage) -> Self {
+        Self::untyped(ExprKind::Variable(name), span, store)
+    }
+
+    pub(crate) fn string(text: String, span: SimpleSpan, store: &mut TypeStorage) -> Self {
+        let ty = store.add(TypeKind::StandardLibrary(StandardLibraryType::String));
+        Self::new(
+            ExprKind::Literal(Literal::Str(text)),
+            Type::new(ty, span),
+            span,
+        )
+    }
+
+    pub(crate) fn binary(lhs: Self, op: BinOp, rhs: Self, store: &mut TypeStorage) -> Self {
+        let span = SimpleSpan {
+            end: rhs.span.end,
+            ..lhs.span
+        };
+        let binary = BinOpExpr {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+        };
+        Self::untyped(ExprKind::BinOp(binary), span, store)
+    }
+
+    pub(crate) fn call(
+        callee: Self,
+        generic_args: Option<Vec<Type>>,
+        args: Vec<Self>,
+        span: SimpleSpan,
+        store: &mut TypeStorage,
+    ) -> Self {
+        let call = CallExpr {
+            callee: Box::new(callee),
+            generic_args,
+            args,
+        };
+        Self::untyped(ExprKind::Call(call), span, store)
     }
 
     pub fn new_dummy(kind: ExprKind, ty: Type, file_id: FileId) -> Self {

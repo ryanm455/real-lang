@@ -1,7 +1,6 @@
 pub mod ast;
 
 pub mod lexer;
-mod strings;
 pub mod ty;
 pub mod type_provider;
 

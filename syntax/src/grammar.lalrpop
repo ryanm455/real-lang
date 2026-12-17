@@ -423,114 +423,44 @@ Expr: Expr = {
 };
 
 AssignExpr: Expr = {
-    <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> =>
+        Expr::binary(lhs, op, rhs, type_store),
     OrExpr,
 };
 
 OrExpr: Expr = {
-    <lhs:OrExpr> "||" <rhs:AndExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op: BinOp::Or,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:OrExpr> "||" <rhs:AndExpr> =>
+        Expr::binary(lhs, BinOp::Or, rhs, type_store),
     AndExpr,
 };
 
 AndExpr: Expr = {
-    <lhs:AndExpr> "&&" <rhs:EqualityExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op: BinOp::And,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:AndExpr> "&&" <rhs:EqualityExpr> =>
+        Expr::binary(lhs, BinOp::And, rhs, type_store),
     EqualityExpr,
 };
 
 EqualityExpr: Expr = {
-    <lhs:EqualityExpr> <op:EqualityOp> <rhs:RelationalExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:EqualityExpr> <op:EqualityOp> <rhs:RelationalExpr> =>
+        Expr::binary(lhs, op, rhs, type_store),
     RelationalExpr,
 };
 
 RelationalExpr: Expr = {
-    <lhs:RelationalExpr> <op:RelationalOp> <rhs:AdditiveExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:RelationalExpr> <op:RelationalOp> <rhs:AdditiveExpr> =>
+        Expr::binary(lhs, op, rhs, type_store),
     AdditiveExpr,
 };
 
 AdditiveExpr: Expr = {
-    <lhs:AdditiveExpr> <op:AdditiveOp> <rhs:MultiplicativeExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:AdditiveExpr> <op:AdditiveOp> <rhs:MultiplicativeExpr> =>
+        Expr::binary(lhs, op, rhs, type_store),
     MultiplicativeExpr,
 };
 
 MultiplicativeExpr: Expr = {
-    <lhs:MultiplicativeExpr> <op:MultiplicativeOp> <rhs:UnaryExpr> => {
-        let span = SimpleSpan::new(lhs.span.start, rhs.span.end, file_id);
-        Expr {
-            kind: ExprKind::BinOp(BinOpExpr {
-                lhs: Box::new(lhs),
-                op,
-                rhs: Box::new(rhs),
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
-    },
+    <lhs:MultiplicativeExpr> <op:MultiplicativeOp> <rhs:UnaryExpr> =>
+        Expr::binary(lhs, op, rhs, type_store),
     UnaryExpr,
 };
 
@@ -568,14 +498,31 @@ PrimaryExpr: Expr = {
 // ownership checks see the same expressions as a handwritten concatenation.
 StringPrefix: Expr = {
     <start:@L> <text:"string start"> <end:@R> =>
-        crate::strings::literal(text, SimpleSpan::new(start, end, file_id), type_store),
-    <prefix:StringPrefix> <value:Expr> <start:@L> <text:"string middle"> <end:@R> =>
-        crate::strings::append(prefix, value, text, SimpleSpan::new(start, end, file_id), type_store),
+        Expr::string(text, SimpleSpan::new(start, end, file_id), type_store),
+    StringPart<"string middle">,
+};
+
+StringPart<Tail>: Expr = {
+    <prefix:StringPrefix> <value:Expr> <start:@L> <text:Tail> <end:@R> => {
+        let span = value.span;
+        let callee = Expr::variable(Symbol::intern("stringify"), span, type_store);
+        let formatted = Expr::call(callee, None, vec![value], span, type_store);
+        let result = if matches!(&prefix.kind, ExprKind::Literal(Literal::Str(s)) if s.is_empty()) {
+            formatted
+        } else {
+            Expr::binary(prefix, BinOp::Add, formatted, type_store)
+        };
+        if text.is_empty() {
+            result
+        } else {
+            let tail = Expr::string(text, SimpleSpan::new(start, end, file_id), type_store);
+            Expr::binary(result, BinOp::Add, tail, type_store)
+        }
+    },
 };
 
 Literal: Expr = {
-    <prefix:StringPrefix> <value:Expr> <start:@L> <text:"string end"> <end:@R> =>
-        crate::strings::append(prefix, value, text, SimpleSpan::new(start, end, file_id), type_store),
+    StringPart<"string end">,
     <start:@L> <i:"Int"> <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Expr { kind: ExprKind::Literal(Literal::Int(i)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Int(64))), span), span }
@@ -589,13 +536,13 @@ Literal: Expr = {
         Expr { kind: ExprKind::Literal(Literal::Bool(b)), ty: Type::new(type_store.add(TypeKind::Builtin(BuiltinType::Bool)), span), span }
     },
     <start:@L> <s:"String"> <end:@R> =>
-        crate::strings::literal(s, SimpleSpan::new(start, end, file_id), type_store),
+        Expr::string(s, SimpleSpan::new(start, end, file_id), type_store),
 };
 
 VariableExpr: Expr = {
     <start:@L> <i:Ident> <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
-        Expr { kind: ExprKind::Variable(i), ty: Type::new(type_store.add(TypeKind::Unknown), span), span }
+        Expr::variable(i, span, type_store)
     },
 };
 
@@ -631,27 +578,11 @@ TupleExpr: Expr = {
 CallExpr: Expr = {
     <func:PrimaryExpr> "::" <generic_args: OptGenericArgs> "(" <args:Comma<Expr>> ")" <end:@R> => {
         let span = SimpleSpan::new(func.span.start, end, file_id);
-        Expr {
-            kind: ExprKind::Call(CallExpr {
-                callee: Box::new(func),
-                generic_args,
-                args,
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
+        Expr::call(func, generic_args, args, span, type_store)
     },
     <func:PrimaryExpr> "(" <args:Comma<Expr>> ")" <end:@R> => {
         let span = SimpleSpan::new(func.span.start, end, file_id);
-        Expr {
-            kind: ExprKind::Call(CallExpr {
-                callee: Box::new(func),
-                generic_args: None,
-                args,
-            }),
-            ty: Type::new(type_store.add(TypeKind::Unknown), span),
-            span,
-        }
+        Expr::call(func, None, args, span, type_store)
     },
 };
 

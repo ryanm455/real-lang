@@ -23,7 +23,7 @@ The historical `.ll` extension can be misleading. The file contains Cranelift's 
 
 The ownership pass checks arguments left to right. It reserves a mutable argument while evaluating later arguments, then ends the loan at the call boundary. Nested reads may finish before mutation. A borrowed array subscript keeps its root array protected when passed to a function. Consuming an owner transfers its cleanup to the receiving parameter.
 
-Interpolation lowers to [ordinary concatenation and stringify calls](../syntax/src/strings.rs). The standard library implements formatting and [print](../std/print.rl) in Real. Only the byte output operation calls the host runtime.
+The [parser](../syntax/src/grammar.lalrpop) lowers interpolation to ordinary concatenation and `stringify` calls using the same [expression constructors](../syntax/src/ast.rs) as handwritten code. The standard library implements formatting and [print](../std/print.rl) in Real. Only the byte output operation calls the host runtime.
 
 A literal describes the source expression. A temporary describes the lifetime of an evaluated value. For example, `print("hello")` and `print(makeGreeting())` both borrow an owned result. Ownership lowering marks that argument with `Temporary`, a fresh local and the same field cleanup used for named bindings. Code generation binds it when its argument is evaluated and runs cleanup after the call. Hoisting the argument to the enclosing statement could reorder effects or move evaluation outside a loop. Calls returning a borrow still require an owner that survives the call.
 
