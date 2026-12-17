@@ -1,9 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::collections::HashMap;
 use symbols::interner::Symbol;
 use crate::ast::*;
-use crate::ty::{BuiltinType, StandardLibraryType, Type, TypeId, TypeKind};
+use crate::ty::{BuiltinType, StandardLibraryType, Type, TypeKind};
 use errors::{FileId, SimpleSpan};
 use crate::lexer::Token;
 use crate::type_provider::TypeStorage;
@@ -516,6 +515,10 @@ UnaryExpr: Expr = {
 };
 
 PrimaryExpr: Expr = {
+    <start:@L> "[" <items:Comma<Expr>> "]" <end:@R> => {
+        let span = SimpleSpan::new(start,end,file_id);
+        Expr { kind: ExprKind::Array(items), ty: Type::new(type_store.add(TypeKind::Unknown),span), span }
+    },
     Literal,
     VariableExpr,
     GroupedExpr,
@@ -571,7 +574,7 @@ TupleExpr: Expr = {
     // Multi-element tuple
     <start:@L> "(" <e1:Expr> "," <e2:Expr> <others:("," <Expr>)*> ")" <end:@R> => {
         let mut exprs = vec![e1, e2];
-        exprs.extend(others.into_iter()); // ✅ collect directly
+        exprs.extend(others);
         let span = SimpleSpan::new(start, end, file_id);
         Expr {
             kind: ExprKind::Tuple(exprs),
@@ -656,7 +659,7 @@ StructField: (Symbol, Expr) = {
 };
 
 IndexExpr: Expr = {
-    <lhs:PrimaryExpr> "[" <idx:PrimaryExpr> "]" <end:@R> => {
+    <lhs:PrimaryExpr> "[" <idx:Expr> "]" <end:@R> => {
         let span = SimpleSpan::new(lhs.span.start, end, file_id);
         Expr {
             kind: ExprKind::Index(Box::new(lhs), Box::new(idx)),
@@ -728,7 +731,7 @@ Type: Type = {
     // Multi-element tuple type
     <start:@L> "(" <t1:Type> "," <t2:Type> <others:("," <Type>)*> ")" <end:@R> => {
         let mut types = vec![t1, t2];
-        types.extend(others.into_iter()); // ✅ append all
+        types.extend(others);
         Type::new(
             type_store.add(TypeKind::Tuple(types.into_iter().map(|t| t.get_id()).collect())),
             SimpleSpan::new(start, end, file_id)

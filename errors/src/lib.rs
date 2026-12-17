@@ -146,9 +146,7 @@ pub enum SemanticError {
     TypeNotFound { name: String },
     #[error("Invalid type access: {message}")]
     InvalidTypeAccess { message: String },
-    #[error(
-        "Invalid number of arguments for builtin function: expected {expected}, found {found}"
-    )]
+    #[error("Invalid number of arguments for builtin function: expected {expected}, found {found}")]
     InvalidBuiltinArgumentCount { expected: usize, found: usize },
     #[error("Invalid argument type for builtin function: expected {expected}, found {found}")]
     InvalidBuiltinArgumentType { expected: String, found: String },
@@ -229,7 +227,11 @@ pub enum SemanticError {
     #[error("Type parameter {parameter} has no declared requirement for `{member}`")]
     MissingRequirement { parameter: String, member: String },
     #[error("{actual} does not conform to protocol {protocol} required by {parameter}")]
-    ProtocolConstraint { actual: String, protocol: String, parameter: String },
+    ProtocolConstraint {
+        actual: String,
+        protocol: String,
+        parameter: String,
+    },
     #[error("Type is not generic: {name}")]
     NotAGenericType { name: String },
 }

@@ -17,9 +17,17 @@ This last rule also applies recursively. A `Box<Int>` and an `Int` both fit in a
 | `Bool` | `Builtin.Bool` → `i8` | Conditions target a `Bool` instance |
 | `Box<Bool>` from the example | `i8` | Single-field representation |
 | `Nil` in a return position | No return value | Cannot serve as a stored scalar |
-| Tuples and multi-field structs | No general native layout | Some uses pass analysis |
+| Tuples and multi-field structs | Aligned inline fields in declaration order | Internal calling convention only |
 
-The [backend mapping](../codegen/src/lib.rs) also recognizes `Builtin.Float64`. A complete user-facing `Float` implementation is still missing. The [String declaration](../std/string.rl) is a placeholder.
+## Native value layout
+
+The [layout calculator](../codegen/src/layout.rs) computes size, alignment and offsets for each specialized type. Each field starts at the next offset satisfying its alignment. The final size rounds up to the largest field alignment. For example, `(Bool, Int, Bool)` has offsets 0, 8 and 16 and occupies 24 bytes. Nested values occupy their full padded size. Empty structs occupy one byte. Recursive values with no finite size are rejected.
+
+The [native backend](../codegen/src/func_translator.rs) keeps scalar wrappers in registers. For larger values it stores the fields inline in stack or global storage. It passes a pointer to a copy of each aggregate argument. For an aggregate result the caller passes a hidden first argument pointing to its own result slot. The callee writes the value there before returning. This keeps results valid after the callee exits.
+
+This is an internal convention. The compiler rejects aggregate parameters and results in `extern` signatures until it implements target-specific C calling conventions. A struct’s own destructor runs before its owned fields are released in reverse declaration order. Tuples release their elements in reverse order.
+
+The [backend mapping](../codegen/src/layout.rs) also recognizes `Builtin.Float64`. A complete user-facing `Float` implementation is still missing. The [String implementation](../std/string.rl) owns an `Array<Builtin.UInt8>`.
 
 ## Inference and coercion rules
 
@@ -56,7 +64,7 @@ For example, `let a = (1, true); let b: (Int, Bool) = a;` creates separate IDs f
 See the [language design](LANGUAGE_DESIGN.md#agreed-ownership-direction) for the agreed direction for copying, mutation and cleanup.
 
 - [Type identity and inference](https://github.com/ryanm455/real-lang/issues/1) — Which parts of a type are immutable after resolution? When should an unannotated literal default if a later use supplies an expected type?
-- [Aggregate layout](https://github.com/ryanm455/real-lang/issues/3) — How should a struct containing an integer and a boolean be aligned, passed and returned? A returned value must remain valid after the callee exits.
-- [Ownership](https://github.com/ryanm455/real-lang/issues/5) — If two bindings refer to the same array buffer, which operation copies, transfers or shares storage? That decision determines when a drop is safe.
+- [Aggregate layout](https://github.com/ryanm455/real-lang/issues/3) — How should aggregate values cross foreign call boundaries on each target?
+- [Ownership](https://github.com/ryanm455/real-lang/issues/5) — Buffers have a single owner today. Which operations should support sharing in a future copy-on-write implementation?
 
 Reference counting is planned for shared buffers where needed. Classes and general runtime metadata remain open questions. The current compiler provides no general runtime contract for them.

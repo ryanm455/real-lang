@@ -1,8 +1,1 @@
-struct Int {
-    let value: int = 0;
-
-    fn test(self: Self) -> nil {
-        self.value = 23;
-        ret;
-    }
-}
+struct Count { let value: Int; pub fn get(self: Self) -> Int { ret self.value; } }

@@ -1,3 +1,1 @@
-fn add(a: int, b: int) -> int {
-    ret a + b;
-}
+fn add(a: Int, b: Int) -> Int { ret a + b; }

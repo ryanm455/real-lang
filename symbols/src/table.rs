@@ -51,10 +51,8 @@ impl<T: std::fmt::Display> SymbolTable<T> {
             .last()
             .into_iter()
             .flat_map(|scope| scope.iter().rev())
-            .filter_map(|&sym| {
-                seen.insert(sym)
-                    .then(|| (sym, self.table.get(&sym).unwrap().last().unwrap()))
-            })
+            .filter(|&&sym| seen.insert(sym))
+            .map(|&sym| (sym, self.table.get(&sym).unwrap().last().unwrap()))
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -112,10 +110,9 @@ impl<T: std::fmt::Display> SymbolTable<T> {
     }
 
     pub fn lookup(&self, sym: &Symbol) -> Option<&T> {
-        let result = match self.table.get(sym) {
+        match self.table.get(sym) {
             Some(v) => v.last(),
             None => None,
-        };
-        result
+        }
     }
 }

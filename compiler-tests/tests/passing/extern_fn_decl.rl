@@ -1,1 +1,1 @@
-extern fn printf(one: string);
+extern fn display(one: Int);

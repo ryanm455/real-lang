@@ -1,5 +1,1 @@
-extern fn printf(one: string);
-pub fn say_hello() {
-   printf("Hello from import!\n");
-   ret;
-}
+extern fn display(n: Int); pub fn say_hello() { display(42); ret; }

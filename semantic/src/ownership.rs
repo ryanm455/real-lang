@@ -3,7 +3,7 @@
 use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{BinOp, CallExpr, Expr, ExprKind, Stmt, StmtKind};
-use syntax::ty::{Type, TypeKind};
+use syntax::ty::{Type, TypeId, TypeKind};
 use syntax::type_provider::TypeStorage;
 
 type Result<T> = std::result::Result<T, Located<SemanticError>>;
@@ -80,7 +80,7 @@ impl Ownership<'_> {
     }
 
     fn owned(&self, ty: Type) -> bool {
-        self.owner_type(ty).is_some()
+        self.store.requires_drop(ty)
     }
 
     fn lookup(&self, name: Symbol) -> Option<usize> {
@@ -96,6 +96,57 @@ impl Ownership<'_> {
     }
 
     fn drop_value(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
+        self.drop_fields(value, out, &mut Vec::new())
+    }
+
+    fn drop_fields(
+        &mut self,
+        value: Expr,
+        out: &mut Vec<Stmt>,
+        path: &mut Vec<TypeId>,
+    ) -> Result<()> {
+        let span = value.span;
+        // Cleanup runs before native layout validation. Only ancestors form a cycle.
+        let id = value.ty.get_id();
+        if path.contains(&id) {
+            return Err(invalid(span, "Recursive value has infinite size"));
+        }
+        path.push(id);
+        if self.owner_type(value.ty).is_some() {
+            self.call_destructor(value.clone(), out)?;
+        }
+        let children: Vec<_> = match value.ty.get_kind(self.store) {
+            TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d
+                .borrow()
+                .fields
+                .iter()
+                .map(|(name, ty, _)| (*name, *ty))
+                .collect(),
+            TypeKind::Tuple(items) => items
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (Symbol::intern(&index.to_string()), Type::new(*id, span)))
+                .collect(),
+            _ => vec![],
+        };
+        for (name, ty) in children.into_iter().rev() {
+            if self.owned(ty) {
+                self.drop_fields(
+                    Expr {
+                        kind: ExprKind::Access(Box::new(value.clone()), name),
+                        ty,
+                        span,
+                    },
+                    out,
+                    path,
+                )?;
+            }
+        }
+        path.pop();
+        Ok(())
+    }
+
+    fn call_destructor(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
         let span = value.span;
         let def = match value.ty.get_kind(self.store) {
             TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d.borrow(),
@@ -134,10 +185,55 @@ impl Ownership<'_> {
         Ok(())
     }
 
+    // Updating a nested field writes through every component of the path.
+    fn check_write(&self, target: &Expr) -> Result<()> {
+        let mut current = target;
+        while let ExprKind::Access(base, field) = &current.kind {
+            if let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
+                base.ty.get_kind(self.store)
+                && !def
+                    .borrow()
+                    .fields
+                    .iter()
+                    .any(|(name, _, mutable)| name == field && *mutable)
+            {
+                return Err(invalid(
+                    current.span,
+                    format!("Cannot assign to immutable field {field}"),
+                ));
+            }
+            current = base;
+        }
+        let ExprKind::Variable(name) = current.kind else {
+            return Err(invalid(
+                current.span,
+                "Assignment requires a mutable binding",
+            ));
+        };
+        if !self
+            .lookup(name)
+            .is_some_and(|i| self.bindings[i].mutable && !self.bindings[i].borrowed)
+        {
+            return Err(Located::new(
+                SemanticError::ImmutableAssignment {
+                    name: name.to_string(),
+                },
+                current.span,
+            ));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
         let owner = self.owned(expr.ty);
         let span = expr.span;
-        if owner && !consume && matches!(expr.kind, ExprKind::Call(_) | ExprKind::Record(_)) {
+        if owner
+            && !consume
+            && matches!(
+                expr.kind,
+                ExprKind::Call(_) | ExprKind::Record(_) | ExprKind::Tuple(_) | ExprKind::Array(_)
+            )
+        {
             return Err(invalid(
                 span,
                 "Bind this temporary resource to a local before borrowing it",
@@ -179,10 +275,11 @@ impl Ownership<'_> {
                 *name = b.local;
             }
             ExprKind::Call(call) => {
-                if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store) {
-                    if f.name.as_str() == "drop" && f.parent.is_some() {
-                        return Err(invalid(span, "Destructors are called automatically"));
-                    }
+                if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store)
+                    && f.name.as_str() == "drop"
+                    && f.parent.is_some()
+                {
+                    return Err(invalid(span, "Destructors are called automatically"));
                 }
                 for arg in &mut call.args {
                     self.expr(arg, false)?;
@@ -196,13 +293,7 @@ impl Ownership<'_> {
             }
             ExprKind::Record(fields) => {
                 for (_, field) in fields {
-                    if self.owned(field.ty) {
-                        return Err(invalid(
-                            field.span,
-                            "Stored resource fields require aggregate cleanup",
-                        ));
-                    }
-                    self.expr(field, false)?;
+                    self.expr(field, true)?;
                 }
             }
             ExprKind::BinOp(op) => {
@@ -211,6 +302,9 @@ impl Ownership<'_> {
                         span,
                         "Resource assignment must be a separate statement",
                     ));
+                }
+                if matches!(op.op, BinOp::Assign) {
+                    self.check_write(&op.lhs)?;
                 }
                 self.expr(&mut op.lhs, false)?;
                 self.expr(&mut op.rhs, false)?;
@@ -222,13 +316,7 @@ impl Ownership<'_> {
             ExprKind::UnaryOp(op) => self.expr(&mut op.rhs, false)?,
             ExprKind::Tuple(items) | ExprKind::Array(items) => {
                 for item in items {
-                    if self.owned(item.ty) {
-                        return Err(invalid(
-                            item.span,
-                            "Resource elements require aggregate cleanup",
-                        ));
-                    }
-                    self.expr(item, false)?;
+                    self.expr(item, true)?;
                 }
             }
             ExprKind::Literal(_) => {}
@@ -382,9 +470,16 @@ impl Ownership<'_> {
                         self.assignment(&mut op.lhs, &mut op.rhs, body)?;
                     } else {
                         let discarded = self.owned(e.ty)
-                            && matches!(e.kind, ExprKind::Call(_) | ExprKind::Record(_));
+                            && matches!(
+                                e.kind,
+                                ExprKind::Call(_)
+                                    | ExprKind::Record(_)
+                                    | ExprKind::Tuple(_)
+                                    | ExprKind::Array(_)
+                            );
                         self.expr(e, discarded)?;
                         if discarded {
+                            save(e, body);
                             let StmtKind::Expr(value) = stmt.kind else {
                                 unreachable!()
                             };

@@ -271,3 +271,84 @@ fn shadowed_globals_keep_separate_cleanup() {
         true,
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn returned_multi_field_resource_is_dropped_once() {
+    check(
+        r#"
+struct Handle: Drop {
+    let live: Bool;
+    let id: Int;
+    fn drop(self: Self) { if self.live { release(self.id); } }
+}
+fn make() -> Handle {
+    let tmp = new Resource { id: 1 };
+    let h = new Handle { live: true, id: 2 };
+    ret h;
+}
+fn run() {
+    let a = make();
+    let b = a;
+    observe(b.id);
+}
+run();
+"#,
+        "drop1 read2 drop2",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn nested_owners_move_and_drop_in_reverse_order() {
+    check(
+        r#"
+struct Group: Drop {
+    let a: Resource;
+    let rest: (Resource, Resource);
+    fn drop(self: Self) { observe(self.a.id); }
+}
+fn make() -> Group {
+    let a = new Resource { id: 1 };
+    ret new Group { a: a, rest: (new Resource { id: 2 }, new Resource { id: 3 }) };
+}
+fn run() { let x = make(); let y = x; observe(y.a.id); }
+run();
+make();
+"#,
+        "read1 read1 drop3 drop2 drop1 read1 drop3 drop2 drop1",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn arrays_consume_and_destroy_owned_elements_in_reverse_order() {
+    check(
+        r#"
+fn run() {
+    let a = new Resource { id: 1 };
+    let xs = [a, new Resource { id: 2 }];
+    let moved = xs;
+    observe(moved.len());
+}
+run();
+"#,
+        "read2 drop2 drop1",
+        true,
+    );
+}
+
+#[test]
+fn arrays_reject_implicit_resource_copies() {
+    for expr in ["xs.clone()", "xs[0]", "xs.push(y)"] {
+        check(
+            &format!(
+                "let xs = [new Resource {{ id: 1 }}]; let y = new Resource {{id:2}}; let z = {expr};"
+            ),
+            "requires copyable elements",
+            false,
+        );
+    }
+}

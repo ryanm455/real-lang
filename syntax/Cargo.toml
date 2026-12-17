@@ -12,6 +12,7 @@ lalrpop-util = { version = "0.21.0", default-features = false }
 logos = "0.14.0"
 errors = { path = "../errors" }
 ordered-float = "5.0.0"
+serde_json = "1"
 
 # Add a build-time dependency on the lalrpop library:
 [build-dependencies]

@@ -593,3 +593,165 @@ let n: Int = take(new Example { x: 43 });
         false,
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn generic_pairs_survive_calls_and_copy_by_value() {
+    let source = include_str!("../../examples/pair.rl");
+    check(
+        &format!(
+            r#"{source}
+extern fn check(n: Int, b: Bool);
+check(q.left, q.right);
+check(p.left + 1, p.right);
+check(r.right, r.left);
+check(make(43).left, q.right);
+"#
+        ),
+        None,
+        true,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nested_record_and_tuple_storage_is_independent() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+struct Row { let ready: Bool; let mut n: Int; let last: Bool; }
+struct Outer { let mut row: Row; let other: Row; }
+fn tuple(x: Outer) -> (Int, Bool) { ret (x.row.n, x.other.last); }
+fn make() -> Outer {
+    let a = new Row { n: 42, last: true, ready: false };
+    ret new Outer { row: a, other: a };
+}
+let mut original = make();
+let mut copy = original;
+copy.row.n = 43;
+let result = tuple(copy);
+check(result.0, result.1);
+check(original.row.n + 1, !original.row.ready);
+original = copy;
+copy.row = make().row;
+check(original.row.n, original.row.last);
+check(copy.row.n + 1, copy.other.last);
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn field_writes_require_a_mutable_path() {
+    let def = "struct R { let mut i: Int; let b: Bool; }";
+    for (body, error) in [
+        (
+            "let r = new R { i: 1, b: true }; r.i = 2;",
+            "immutable variable",
+        ),
+        (
+            "let mut r = new R { i: 1, b: true }; r.b = false;",
+            "immutable field",
+        ),
+        ("fn update(r: R) { r.i = 1; }", "immutable variable"),
+    ] {
+        check(&format!("{def} {body}"), Some(error), false);
+    }
+}
+
+#[test]
+fn rejects_infinite_layout_and_unsupported_foreign_aggregates() {
+    for (program, error) in [
+        ("struct R { let x: R; } fn f(x: R) {}", "infinite size"),
+        (
+            "struct R { let x: R; let label: String; } fn f(x: R) {}",
+            "infinite size",
+        ),
+        (
+            "struct R { let x: Int; let y: Bool; } extern fn f(x:R);",
+            "extern signatures",
+        ),
+        ("extern fn f() -> (Int, Bool);", "extern signatures"),
+    ] {
+        check(program, Some(error), true);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn array_storage_survives_growth_cloning_and_returns() {
+    let source = include_str!("../../examples/array.rl");
+    check(
+        &format!(
+            r#"{source}
+extern fn check(n: Int, flag: Bool);
+check(answer, enabled);
+check(values[0]+2, values.len()==2);
+struct Pair {{let flag: Bool; let n: Int;}}
+let pairs = [new Pair {{flag:true,n:43}}];
+let more = pairs.push(new Pair {{flag:false,n:42}});
+let first = more[0];
+let last = more[1];
+check(first.n, first.flag);
+check(last.n+1, !last.flag);
+fn grow() {{
+    let mut a: Array<Int> = [];
+    let mut i = 0;
+    while i < 44 {{
+        a = a.push(i);
+        i = i + 1;
+    }}
+    let b = a.clone();
+    a = [];
+    check(b[43], a.len() == 0);
+}}
+grow();
+"#
+        ),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn array_literals_require_a_consistent_element_type_and_private_storage() {
+    for (source, message) in [
+        ("let x = [];", "Cannot infer type"),
+        ("let x = [1,true];", "Type mismatch"),
+        ("let x: Array<Bool> = [1];", "Type mismatch"),
+        ("let a = [1]; let b = a.storage;", "storage is private"),
+        (
+            "let p = Builtin.allocate::<Int>(4);",
+            "private to the standard library",
+        ),
+        (
+            "let a = new Array::<Int> { count: 0 };",
+            "Use an array literal",
+        ),
+    ] {
+        check(source, Some(message), false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn string_clones_preserve_utf8_and_escaped_bytes() {
+    check(
+        r#"
+extern fn check(n: Int, b: Bool);
+fn make() -> String { let s = "+é\n"; ret s.clone(); }
+let text = make();
+check(text.byte(0),text.len()==4);
+check(text.byte(0),text.byte(1)==195);
+check(text.byte(0),text.byte(3)==10);
+let empty = "";
+check(43,empty.len()==0);
+let strings = [text,empty];
+check(43,strings.len()==2);
+check(43,sizeOf::<(Bool, Int, Bool)>() == 24);
+"#,
+        None,
+        true,
+    );
+}

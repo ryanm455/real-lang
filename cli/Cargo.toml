@@ -13,8 +13,6 @@ syntax = { path = "../syntax" }
 codegen = { path = "../codegen" }
 semantic = { path = "../semantic" }
 ariadne = "0.5.1"
-dashmap = "5.3.4"
-lazy_static = "1.4.0"
 errors = { path = "../errors" }
 
 [dev-dependencies]

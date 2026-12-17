@@ -261,7 +261,7 @@ impl Desugarer {
                         kind: ExprKind::Call(CallExpr {
                             callee: Box::new(Expr {
                                 kind: ExprKind::Variable(call_name),
-                                ty: callee.ty.clone(),
+                                ty: callee.ty,
                                 span: expr.span,
                             }),
                             args,
@@ -388,7 +388,7 @@ impl Desugarer {
                 .iter()
                 .filter_map(|stmt| {
                     if let StmtKind::VarDecl(name, _, _, default_expr) = &stmt.kind {
-                        Some((name.clone(), default_expr.clone()))
+                        Some((*name, default_expr.clone()))
                     } else {
                         None
                     }

@@ -64,16 +64,19 @@ The analyzer registers nested type names before resolving member signatures. A c
 
 Run `cargo run -p cli -- --analyze-only examples/collection.rl` to inspect the two concrete versions of `first`. Each call to `items[0]` becomes a call to the receiver’s `[]` method. The [native test](../cli/tests/inference.rs) checks both results in one executable.
 
+The [pair example](../examples/pair.rl) constructs a two-field value, updates a copy, and reverses the field types in a method result. The [native tests](../cli/tests/inference.rs) check both copies after the functions return.
+
 ## Next experiments
 
 | Experiment | What it would establish |
 | --- | --- |
 | Constrain an associated type | A collection algorithm can require a specific operation on its elements ([#4](https://github.com/ryanm455/real-lang/issues/4)) |
-| Return a two-field generic pair from a function | Layout and lifetime rules work across a call boundary ([#3](https://github.com/ryanm455/real-lang/issues/3)) |
-| Instantiate `Array<Int>` and read an element | Associated types, bounds checks and storage operations work together ([#5](https://github.com/ryanm455/real-lang/issues/5)) |
+| Pass a pair through a foreign function | The target ABI agrees with C on argument and return conventions ([#3](https://github.com/ryanm455/real-lang/issues/3)) |
 
-## Reproducing the array blocker
+## Array storage
 
-The CLI loads every top-level source in `std/`. The [Array draft](../std/drafts/array.rl) lives in a subdirectory because its methods now receive declaration-time checks even when a program never uses arrays. Check the draft explicitly with `cargo run -p cli -- --analyze-only std/drafts/array.rl`.
+The [working library](../std/array.rl) implements `Collection`, `Drop` and `ExpressibleByArrayLiteral`. The literal protocol requires an associated `Element`. Literal construction currently targets the bundled `Array<T>` with exactly one slot per initialized element. Custom literal builders remain open.
 
-Expect diagnostics for the missing array literal protocol, operators and memory builtins. The [constant collection](../examples/collection.rl) exercises the same associated type and indexing rules without requiring storage allocation.
+[Semantic analysis](../semantic/src/analyzer/arrays.rs) checks the signatures of the private buffer operations. The typed call carries its element type to [native lowering](../codegen/src/func_translator/buffers.rs). Allocation and copy use the padded element size. A checked index becomes a byte offset only after the unsigned bounds comparison succeeds. The compiler traps on impossible allocation sizes and allocation failure.
+
+The [array example](../examples/array.rl) exercises empty construction, push, cloning, return and indexing. Each push allocates an independent buffer and copies the previous elements, so repeatedly growing an array takes quadratic time. The [string implementation](../std/string.rl) uses the same allocation and destruction path for UTF-8 bytes.

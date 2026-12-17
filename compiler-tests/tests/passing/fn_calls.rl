@@ -1,8 +1,1 @@
-extern fn hey();
-extern fn printf(one: string);
-
-fn main() -> int {
-    hey();
-    printf("Test!");
-    ret 0;
-}
+extern fn hey(); extern fn display(value: Int); hey(); display(42);

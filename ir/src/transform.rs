@@ -7,23 +7,23 @@ use crate::ir::Ir;
 use errors::{FileId, IRError, Located, SimpleSpan};
 
 pub fn transform(
-    ast: &mut Vec<Stmt>,
+    ast: &[Stmt],
     file_id: FileId,
-    type_storage: TypeStorage
+    type_storage: &TypeStorage,
 ) -> Result<GlobalBuilder<Ir>, Located<IRError>> {
     let transformer = Transformer::new(file_id, type_storage);
     let global_builder = transformer.transform(ast)?;
     Ok(global_builder)
 }
 
-pub struct Transformer {
+pub struct Transformer<'a> {
     global_builder: GlobalBuilder<Ir>,
     file_id: FileId,
-    type_store: TypeStorage,
+    type_store: &'a TypeStorage,
 }
 
-impl Transformer {
-    pub fn new(file_id: FileId, type_store: TypeStorage) -> Self {
+impl<'a> Transformer<'a> {
+    pub fn new(file_id: FileId, type_store: &'a TypeStorage) -> Self {
         Transformer {
             global_builder: GlobalBuilder::new(file_id),
             file_id,
@@ -31,11 +31,8 @@ impl Transformer {
         }
     }
 
-    pub fn transform<'a>(
-        mut self,
-        ast: &'a mut Vec<Stmt>,
-    ) -> Result<GlobalBuilder<Ir>, Located<IRError>> {
-        for stmt in ast.drain(..) {
+    pub fn transform(mut self, ast: &[Stmt]) -> Result<GlobalBuilder<Ir>, Located<IRError>> {
+        for stmt in ast.iter().cloned() {
             self.transform_stmt(stmt)?;
         }
 
@@ -45,7 +42,7 @@ impl Transformer {
     fn transform_stmt(&mut self, stmt: Stmt) -> Result<(), Located<IRError>> {
         match stmt.kind {
             StmtKind::Fn(ref f) => {
-                let mut f = f.borrow_mut();
+                let f = f.borrow();
                 let fn_name = self
                     .global_builder
                     .create_function(self.transform_prototype(f.prototype.clone())?);
@@ -54,7 +51,8 @@ impl Transformer {
 
                 let builder = self.global_builder.get_current_builder()?;
 
-                func_transform(builder, &mut f.body, self.file_id, &self.type_store)?;
+                func_transform(builder, &f.body, self.type_store)?;
+                self.global_builder.seal_function(fn_name)?;
 
                 Ok(())
             }
@@ -81,17 +79,19 @@ impl Transformer {
                 Ok(())
             }
             StmtKind::GlobalDecl(global_decl) => {
-                self.global_builder.declare_global_var( IrGlobalVarWrapper::from_global(global_decl, &self.type_store));
+                self.global_builder
+                    .declare_global_var(IrGlobalVarWrapper::from_global(
+                        global_decl,
+                        self.type_store,
+                    ));
                 Ok(())
             }
-            i => {
-                return Err(Located::new(
-                    IRError::InvalidIR {
-                        message: format!("this code should've been removed in semantics: {}", i),
-                    },
-                    SimpleSpan::new(0, 0, self.file_id),
-                ));
-            }
+            i => Err(Located::new(
+                IRError::InvalidIR {
+                    message: format!("this code should've been removed in semantics: {}", i),
+                },
+                SimpleSpan::new(0, 0, self.file_id),
+            )),
         }
     }
 
@@ -107,11 +107,11 @@ impl Transformer {
                 .map(|(s, t)| {
                     (
                         *s,
-                        IrType::from_type(t.get_kind(&self.type_store), &self.type_store),
+                        IrType::from_type(t.get_kind(self.type_store), self.type_store),
                     )
                 })
                 .collect(),
-            ty: IrType::from_type(prototype.ty.get_kind(&self.type_store), &self.type_store),
+            ty: IrType::from_type(prototype.ty.get_kind(self.type_store), self.type_store),
             is_pub: prototype.is_pub,
             is_extern: prototype.is_extern,
         })

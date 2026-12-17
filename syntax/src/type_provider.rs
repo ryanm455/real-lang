@@ -104,6 +104,34 @@ impl TypeStorage {
             (Some(a), Some(b)) if a == b)
     }
 
+    /// A value owns its stored fields even without a user-defined destructor.
+    pub fn requires_drop(&self, ty: crate::ty::Type) -> bool {
+        fn visit(
+            store: &TypeStorage,
+            id: TypeId,
+            seen: &mut std::collections::HashSet<TypeId>,
+        ) -> bool {
+            if !seen.insert(id) {
+                return false;
+            }
+            match store.get(id) {
+                TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
+                    let def = def.borrow();
+                    def.conformances
+                        .iter()
+                        .any(|p| p.borrow().name.as_str() == "Drop")
+                        || def
+                            .fields
+                            .iter()
+                            .any(|(_, field, _)| visit(store, field.get_id(), seen))
+                }
+                TypeKind::Tuple(items) => items.iter().any(|id| visit(store, *id, seen)),
+                _ => false,
+            }
+        }
+        visit(self, ty.get_id(), &mut Default::default())
+    }
+
     pub fn describe(&self, kind: &TypeKind) -> String {
         match kind {
             TypeKind::CompositeDefinition(d) | TypeKind::CompositeInstance(d) => {
@@ -134,6 +162,12 @@ impl TypeStorage {
         let new_id = self.get_id(new_external_id);
 
         self.external_id_map.insert(old_extern_id, *new_id);
+    }
+}
+
+impl Default for TypeStorage {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

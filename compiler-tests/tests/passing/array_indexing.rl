@@ -1,4 +1,1 @@
-fn main() -> int {
-    let character: char = "test"[0];
-    ret 0;
-}
+let items = [42, 43]; let second: Int = items[1];

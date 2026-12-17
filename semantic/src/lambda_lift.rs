@@ -39,14 +39,16 @@ impl LambdaLifter {
             replaced_ast.extend(self.replace_stmt(stmt)?);
         }
 
-        for (_, func) in self.lifted_functions.iter() {
+        for func in self.lifted_functions.values() {
             self.replace_function(func)?;
         }
 
         *ast = replaced_ast;
 
-        ast.extend(self.lifted_functions.drain().map(|f| Stmt {
-            kind: StmtKind::Fn(f.1.0),
+        let mut functions: Vec<_> = self.lifted_functions.drain().collect();
+        functions.sort_by_key(|(name, _)| name.as_str());
+        ast.extend(functions.into_iter().map(|(_, (f, _))| Stmt {
+            kind: StmtKind::Fn(f),
             span: SimpleSpan::new(0, 0, self.file_id),
         }));
         self.symbol_table.exit_scope();
@@ -126,7 +128,7 @@ impl LambdaLifter {
             }
             StmtKind::Break | StmtKind::Continue => Ok(vec![stmt]),
             StmtKind::VarDecl(name, mutable, ty, expr) => {
-                self.symbol_table.add_symbol(name, ty.clone());
+                self.symbol_table.add_symbol(name, ty);
                 Ok(vec![Stmt {
                     kind: StmtKind::VarDecl(
                         name,
@@ -221,7 +223,7 @@ impl LambdaLifter {
             ExprKind::Tuple(fields) => ExprKind::Tuple(
                 fields
                     .into_iter()
-                    .map(|e| Ok(self.lift_expr(e)?))
+                    .map(|e| self.lift_expr(e))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             i => {
@@ -257,7 +259,7 @@ impl LambdaLifter {
         f: Rc<RefCell<Function>>,
     ) -> Result<Vec<Stmt>, Located<SemanticError>> {
         let mut func = f.borrow_mut();
-        let old_name = func.prototype.name.clone();
+        let old_name = func.prototype.name;
         let new_name = if func.prototype.is_extern {
             old_name
         } else {
@@ -268,7 +270,7 @@ impl LambdaLifter {
 
         self.symbol_table.enter_scope();
         for (name, ty) in &func.prototype.args {
-            self.symbol_table.add_symbol(*name, ty.clone());
+            self.symbol_table.add_symbol(*name, *ty);
         }
         let lifted_body = self.lift_stmts(&mut func.body)?;
         self.symbol_table.exit_scope();
@@ -295,7 +297,9 @@ impl LambdaLifter {
 
         self.find_free_variables_in_stmts(&function.body, &mut free_vars, &mut defined_vars);
 
-        free_vars.into_iter().collect()
+        let mut captures: Vec<_> = free_vars.into_iter().collect();
+        captures.sort_by_key(|(name, ty)| (name.as_str(), ty.get_id()));
+        captures
     }
 
     fn find_free_variables_in_stmts(
@@ -345,10 +349,8 @@ impl LambdaLifter {
                 self.find_free_variables_in_expr(inc, free_vars, defined_vars);
                 self.find_free_variables_in_stmts(body, free_vars, defined_vars);
             }
-            StmtKind::Return(expr) => {
-                if let Some(expr) = expr {
-                    self.find_free_variables_in_expr(expr, free_vars, defined_vars);
-                }
+            StmtKind::Return(Some(expr)) => {
+                self.find_free_variables_in_expr(expr, free_vars, defined_vars);
             }
             _ => (),
         }
@@ -362,10 +364,10 @@ impl LambdaLifter {
     ) {
         match &expr.kind {
             ExprKind::Variable(name) => {
-                if !defined_vars.contains(name) {
-                    if let Some(ty) = self.symbol_table.lookup(name) {
-                        free_vars.insert((*name, ty.clone()));
-                    }
+                if !defined_vars.contains(name)
+                    && let Some(ty) = self.symbol_table.lookup(name)
+                {
+                    free_vars.insert((*name, *ty));
                 }
             }
             ExprKind::BinOp(op) => {
@@ -405,7 +407,7 @@ impl LambdaLifter {
         free_variables: &[(Symbol, Type)],
     ) {
         for (name, ty) in free_variables {
-            prototype.args.insert(0, (*name, ty.clone()));
+            prototype.args.insert(0, (*name, *ty));
         }
     }
 
@@ -536,13 +538,16 @@ impl LambdaLifter {
             }
         };
 
-        let args = args.into_iter().map(|arg| self.replace_expr(arg)).collect::<Result<Vec<_>, _>>()?;
+        let args = args
+            .into_iter()
+            .map(|arg| self.replace_expr(arg))
+            .collect::<Result<Vec<_>, _>>()?;
         if let Some((function, free_variables)) = self.lifted_functions.get(old_name) {
             let new_name = { function.borrow().prototype.name };
 
             let new_callee = Expr {
                 kind: ExprKind::Variable(new_name),
-                ty: func.ty.clone(),
+                ty: func.ty,
                 span: func.span,
             };
 
@@ -550,7 +555,7 @@ impl LambdaLifter {
             for (name, ty) in free_variables {
                 new_args.push(Expr {
                     kind: ExprKind::Variable(*name),
-                    ty: ty.clone(),
+                    ty: *ty,
                     span: func.span,
                 });
             }
@@ -625,7 +630,7 @@ impl LambdaLifter {
             ExprKind::Tuple(fields) => ExprKind::Tuple(
                 fields
                     .into_iter()
-                    .map(|e| Ok(self.replace_expr(e)?))
+                    .map(|e| self.replace_expr(e))
                     .collect::<Result<Vec<_>, _>>()?,
             ),
             _ => {

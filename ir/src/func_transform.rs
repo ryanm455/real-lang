@@ -5,7 +5,7 @@ use syntax::type_provider::TypeStorage;
 use crate::builder::IrBuilder;
 use crate::global_builder::IrType;
 use crate::ir::{Ir, IrExpr, IrExprKind};
-use errors::{FileId, IRError, Located, SimpleSpan};
+use errors::{IRError, Located};
 
 struct IterationInfo {
     // add names in the future so you can break/continue a specific loop like Kotlin
@@ -15,11 +15,10 @@ struct IterationInfo {
 
 pub fn func_transform(
     builder: &mut IrBuilder<Ir>,
-    ast: &mut Vec<ast::Stmt>,
-    file_id: FileId,
+    ast: &[ast::Stmt],
     type_store: &TypeStorage,
 ) -> Result<(), Located<IRError>> {
-    let transformer = FuncTransformer::new(builder, file_id, type_store);
+    let transformer = FuncTransformer::new(builder, type_store);
     transformer.transform(ast)?;
     Ok(())
 }
@@ -27,29 +26,23 @@ pub fn func_transform(
 pub struct FuncTransformer<'a> {
     builder: &'a mut IrBuilder<Ir>,
     iteration_stack: Vec<IterationInfo>,
-    file_id: FileId,
     type_store: &'a TypeStorage,
 }
 
 impl<'b> FuncTransformer<'b> {
-    pub fn new(
-        builder: &'b mut IrBuilder<Ir>,
-        file_id: FileId,
-        type_store: &'b TypeStorage,
-    ) -> Self {
+    pub fn new(builder: &'b mut IrBuilder<Ir>, type_store: &'b TypeStorage) -> Self {
         Self {
             builder,
             iteration_stack: Vec::new(),
-            file_id,
             type_store,
         }
     }
 
-    pub fn transform<'a>(mut self, ast: &'a mut Vec<ast::Stmt>) -> Result<(), Located<IRError>> {
+    pub fn transform(mut self, ast: &[ast::Stmt]) -> Result<(), Located<IRError>> {
         let init_block = self.builder.create_block();
         self.builder.switch_to_block(init_block)?;
 
-        for stmt in ast.drain(..) {
+        for stmt in ast.iter().cloned() {
             self.transform_stmt(stmt)?;
         }
 
@@ -112,44 +105,44 @@ impl<'b> FuncTransformer<'b> {
                 let ir = Ir::VarDecl(
                     name,
                     mutable,
-                    IrType::from_type(ty.get_kind(&self.type_store), &self.type_store),
+                    IrType::from_type(ty.get_kind(self.type_store), self.type_store),
                     val.map(|e| self.transform_expr(e)).transpose()?,
                 );
                 self.builder.insert_stmt(ir)?;
                 Ok(())
             }
-            i => {
-                return Err(Located::new(
-                    IRError::InvalidIR {
-                        message: format!("Unsupported statement: {}", i),
-                    },
-                    stmt.span,
-                ));
-            }
+            i => Err(Located::new(
+                IRError::InvalidIR {
+                    message: format!("Unsupported statement: {}", i),
+                },
+                stmt.span,
+            )),
         }
     }
 
     fn transform_expr(&mut self, expr: ast::Expr) -> Result<IrExpr, Located<IRError>> {
-        let ty: IrType = IrType::from_type(expr.ty.get_kind(&self.type_store), &self.type_store);
+        let ty: IrType = IrType::from_type(expr.ty.get_kind(self.type_store), self.type_store);
         match expr.kind {
             ast::ExprKind::Record(fields) => Ok(IrExpr {
                 kind: IrExprKind::Record(
                     fields
                         .iter()
-                        .map(|(s, e)| (s.clone(), self.transform_expr(e.clone()).unwrap()))
+                        .map(|(s, e)| (*s, self.transform_expr(e.clone()).unwrap()))
                         .collect::<Vec<(Symbol, IrExpr)>>(),
                 ),
                 ty, // Assign the converted type
             }),
-            ast::ExprKind::StructInstantiation(ast::StructInstantiationExpr { fields, .. }) => Ok(IrExpr {
-                kind: IrExprKind::Record(
-                    fields
-                        .iter()
-                        .map(|(s, e)| (s.clone(), self.transform_expr(e.clone()).unwrap()))
-                        .collect::<Vec<(Symbol, IrExpr)>>(),
-                ),
-                ty, // Assign the converted type
-            }),
+            ast::ExprKind::StructInstantiation(ast::StructInstantiationExpr { fields, .. }) => {
+                Ok(IrExpr {
+                    kind: IrExprKind::Record(
+                        fields
+                            .iter()
+                            .map(|(s, e)| (*s, self.transform_expr(e.clone()).unwrap()))
+                            .collect::<Vec<(Symbol, IrExpr)>>(),
+                    ),
+                    ty, // Assign the converted type
+                })
+            }
             ast::ExprKind::Array(exprs) => Ok(IrExpr {
                 kind: IrExprKind::Array(
                     exprs
@@ -216,7 +209,12 @@ impl<'b> FuncTransformer<'b> {
                     fields
                         .iter()
                         .enumerate()
-                        .map(|(i, e)| (Symbol::intern(format!("{}", i).as_str()), self.transform_expr(e.clone()).unwrap()))
+                        .map(|(i, e)| {
+                            (
+                                Symbol::intern(format!("{}", i).as_str()),
+                                self.transform_expr(e.clone()).unwrap(),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ),
                 ty, // Assign the converted type
@@ -258,13 +256,13 @@ impl<'b> FuncTransformer<'b> {
 
         if let Some(ast::Stmt {
             kind: ast::StmtKind::If { cond, body, r#else },
-            span,
+            ..
         }) = r#else
         {
             self.transform_if_else(cond, body, r#else.as_ref().map(|b| *b.clone()))?;
         } else if let Some(ast::Stmt {
             kind: ast::StmtKind::Else(body),
-            span,
+            ..
         }) = r#else
         {
             for decl in body {

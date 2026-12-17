@@ -21,10 +21,17 @@ The historical `.ll` extension can be misleading. The file contains Cranelift's 
 
 ## Why the experimental IR is separate
 
-The [experimental transform](../ir/src/transform.rs) drains its input tree and function bodies. Calling it before the AST-based backend left Cranelift with an empty module, so the linker could not find `main`. The CLI currently goes straight to Cranelift.
-
-[Issue #2](https://github.com/ryanm455/real-lang/issues/2) tracks the architectural choice. A dedicated IR could centralize control flow, layout and drop decisions if the backend consumes it. Keeping the current path avoids maintaining two lowerings while those rules are changing. A useful test for either choice is that requesting an IR dump preserves program behavior.
+The native compiler lowers the typed AST directly to Cranelift. The frontend owns the type store during analysis and hands the frozen store and function bodies to code generation. `--emit-ir` records the Cranelift functions already compiled for the object file. The [experimental transform](../ir/src/transform.rs) separately borrows the syntax tree and type store and returns its own module. It has no native backend.
 
 ## Verifying changes
 
-The [CLI tests](../cli/tests/generics.rs) compile through the real driver with the bundled library. The older [snapshot harness](../compiler-tests/src/lib.rs) parses standalone files. Its expected output includes target calling conventions and symbol names. [Issue #7](https://github.com/ryanm455/real-lang/issues/7) tracks migration. Check the actual behavior before refreshing a snapshot.
+Run `cargo test --workspace --no-fail-fast`. Each [portable fixture](../compiler-tests/src/lib.rs) is a separate test. Register new files in the passing list or add a failing case with a diagnostic substring. Passing cases must emit an object. The harness writes no snapshots and has no update mode. Target-specific calling conventions and symbol spellings stay out of the expectations.
+
+The [driver tests](../cli/tests/driver.rs) run the same program with and without IR inspection, compare repeated dumps, and check shadowed bindings and bounds traps. The [ownership tests](../cli/tests/ownership.rs) use a C fixture to record destructor order. Linux native tests require GCC. Use `cargo test -p compiler-tests function_call` to filter the portable suite.
+
+For a Linux allocator check, run the following with GCC and libasan installed. This links the allocator interceptors and checks leaks. Cranelift-generated instructions do not receive sanitizer instrumentation.
+
+```sh
+cargo run -p cli -- examples/array.rl --include=-fsanitize=address -o /tmp/real-array
+ASAN_OPTIONS=detect_leaks=1 /tmp/real-array
+```

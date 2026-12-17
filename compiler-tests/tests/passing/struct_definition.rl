@@ -1,3 +1,1 @@
-struct Int {
-    let value: int = 0;
-}
+struct Count { let value: Int; }

@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt::Debug;
 use typed_arena::Arena;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,7 +19,7 @@ impl Symbol {
     }
 
     pub fn as_usize(self) -> usize {
-        self.0 as u32 as usize
+        self.0 as usize
     }
 
     fn from_usize(n: usize) -> Self {
@@ -39,7 +38,6 @@ impl std::fmt::Debug for Symbol {
         f.debug_tuple("Symbol").field(&self.as_str()).finish()
     }
 }
-
 
 struct Interner {
     strings: Arena<String>,
@@ -82,6 +80,7 @@ impl Interner {
         self.intern(&s)
     }
 
+    #[cfg(test)]
     fn contains(&self, string: &str) -> bool {
         self.string_to_symbol.contains_key(string)
     }
@@ -90,7 +89,6 @@ impl Interner {
 thread_local! {
     static INTERNER: RefCell<Interner> = RefCell::new(Interner::new());
 }
-
 
 #[cfg(test)]
 mod tests {

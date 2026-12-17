@@ -10,7 +10,7 @@ protocol ExpressibleByBooleanLiteral {
 }
 
 protocol ExpressibleByStringLiteral {
-    fn init(value: Builtin.Int64) -> Self;
+    type Storage;
 }
 
 protocol Collection {
@@ -21,4 +21,8 @@ protocol Collection {
 
 protocol Drop {
     fn drop(self: Self) -> Nil;
+}
+// The compiler initializes contiguous storage for Array literals.
+protocol ExpressibleByArrayLiteral {
+    type Element;
 }

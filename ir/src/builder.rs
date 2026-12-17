@@ -40,10 +40,6 @@ impl<Ir: fmt::Display> IrBlock<Ir> {
         self.sealed = true;
     }
 
-    pub fn is_block_sealed(self) -> bool {
-        self.sealed
-    }
-
     pub fn insert_stmt(&mut self, stmt: Ir) {
         self.stmts.push(stmt);
     }
@@ -61,9 +57,10 @@ pub struct IrBuilder<Ir> {
 
 impl<Ir: fmt::Display> fmt::Display for IrBuilder<Ir> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let blocks = self
-            .blocks
-            .values()
+        let mut blocks: Vec<_> = self.blocks.values().collect();
+        blocks.sort_by_key(|block| block.name.as_usize());
+        let blocks = blocks
+            .into_iter()
             .map(|f| format!("{}", f))
             .collect::<Vec<_>>()
             .join("\n");
@@ -77,19 +74,6 @@ impl<Ir: fmt::Display> IrBuilder<Ir> {
             pos: None,
             blocks: HashMap::new(),
             file_id,
-        }
-    }
-
-    fn get_block(&self, block: IrBlockRef) -> Result<&IrBlock<Ir>, Located<IRError>> {
-        if let Some(block) = self.blocks.get(&block) {
-            Ok(block)
-        } else {
-            Err(Located::new(
-                IRError::InvalidIR {
-                    message: "Block does not exist!".to_string(),
-                },
-                SimpleSpan::new(0, 0, self.file_id),
-            ))
         }
     }
 
@@ -113,7 +97,7 @@ impl<Ir: fmt::Display> IrBuilder<Ir> {
     pub fn create_block(&mut self) -> IrBlockRef {
         let block = IrBlock::<Ir>::new();
 
-        let block_name = block.name;
+        let block_name = block.get_ref();
 
         self.blocks.insert(block.name, block);
 
@@ -151,9 +135,5 @@ impl<Ir: fmt::Display> IrBuilder<Ir> {
 
     pub fn get_num_blocks(&self) -> usize {
         self.blocks.len()
-    }
-
-    fn export(mut self) -> Vec<IrBlock<Ir>> {
-        self.blocks.drain().map(|b| b.1).collect()
     }
 }

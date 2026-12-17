@@ -1,5 +1,1 @@
-extern fn printf(one: string, two: int);
-
-let hello = 23;
-
-printf("res %i\n", hello * 3);
+extern fn display(n: Int); let hello = 23; display(hello * 3);

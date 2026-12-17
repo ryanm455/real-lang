@@ -1,5 +1,5 @@
 use crate::global_builder::IrType;
-use std::{fmt, rc::Rc};
+use std::fmt;
 
 use symbols::interner::Symbol;
 
@@ -63,7 +63,15 @@ impl fmt::Display for IrExprKind {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            IrExprKind::Array(items) => write!(f, "[{}]", items.iter().map(|e| format!("{}", e)).collect::<Vec<_>>().join(", ")),
+            IrExprKind::Array(items) => write!(
+                f,
+                "[{}]",
+                items
+                    .iter()
+                    .map(|e| format!("{}", e))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }

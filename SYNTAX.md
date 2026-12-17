@@ -1,6 +1,6 @@
 # Writing Real Lang on the Cranelift branch
 
-The two complete programs below compile and run on Linux. Both exit silently. Run the commands from the repository root so the CLI can load [the standard library](std/).
+The examples below compile and run on Linux. The build embeds [the standard library](std/).
 
 ## Functions, bindings and conditions
 
@@ -25,7 +25,7 @@ cargo run -p cli -- /tmp/demo.rl -o /tmp/demo
 
 Use `let` for a binding. The annotation after the name gives the expected type. In the example, the compiler infers the type of `next`. Function parameters have explicit types, `->` introduces the return type, and `ret` returns a value. Top-level statements run in a compiler-generated entry point.
 
-Type names are case-sensitive. The bundled [Int](std/int.rl) defines addition. [Bool](std/bool.rl) defines equality and inequality. An operator token in the grammar alone does not guarantee an implementation for a given type.
+Type names are case-sensitive. The bundled [Int](std/int.rl) defines integer arithmetic and comparisons. [Bool](std/bool.rl) defines equality and inequality. An operator token in the grammar alone does not guarantee an implementation for a given type.
 
 ## Generic structs
 
@@ -71,6 +71,10 @@ Both calls use the same compiled function. The bound `T: Read` requires the type
 The compiler checks the body even if nobody calls the function. Replacing `value.read()` with `value.n` fails because the protocol promises a method and says nothing about stored fields. See [declaration checking](docs/GENERICS_IMPLEMENTATION_PLAN.md#checking-a-generic-function-declaration).
 
 Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only examples/read.rl`. Remove `: Read` from the struct declaration to see the constraint error.
+
+## Updating a field
+
+The [pair example](examples/pair.rl) declares `let mut left: A;` and updates a local copy with `copy.left = copy.left + 1;`. The original pair retains its value. Declare the binding and every struct field along the path with `let mut`. Parameters are borrowed, so copy a plain value into a mutable local before updating it.
 
 ## Generic instance methods
 
@@ -118,10 +122,32 @@ let flag = first(flags);
 
 Inside the struct, `Element` and `Self.Element` name the same type. In `first`, the result depends on the caller’s collection. `Constant<Int>.Element` resolves to `Int` and `Constant<Bool>.Element` resolves to `Bool`. Each implementation defines which indices are valid.
 
+## Arrays and strings
+
+```real-lang
+let empty: Array<Int> = [];
+let xs = [41, 42];
+let ys = xs.push(43);
+let copy = ys.clone();
+let last = copy[copy.len() - 1];
+
+let text = "hello";
+let bytes = text.len();
+let first = text.byte(0);
+```
+
+Array literals use the expected element type when available. Otherwise the first element determines the type. An empty literal needs context. A negative index or an index at or beyond the length traps.
+
+Binding an array or string to a new name moves it. Parameters borrow these values. `push` and `clone` produce independent buffers. Use `let mut xs = [1]; xs = xs.push(2);` to replace an array. There is no indexed assignment yet.
+
+An array literal can take ownership of resources. For elements that require cleanup, the compiler rejects indexing by value, cloning and pushing until it can borrow or clone individual elements safely. The array releases owned elements in reverse order. Bind an owning temporary before passing it to a borrowing function.
+
+Strings own UTF-8 bytes. `len()` counts bytes and `byte(i)` returns an integer from 0 to 255. String escapes follow JSON syntax. Use `clone()` for an independent string. `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.
 
 ## Reading older examples
 
-Some historical fixtures use lowercase primitive names, pointer syntax, imports and array literals. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native compilation adds further constraints, especially for tuples and multi-field records. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
+Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).

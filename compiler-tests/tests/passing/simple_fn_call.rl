@@ -1,10 +1,1 @@
-extern fn printf();
-
-fn val() -> int {
-    ret 3;
-}
-
-fn main() -> int {
-    let two: int = val();
-    ret 0;
-}
+fn val() -> Int { ret 3; } let x = val();

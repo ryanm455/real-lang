@@ -110,17 +110,17 @@ pub enum Token {
     #[regex(r"(\p{XID_Start}|_)\p{XID_Continue}*", |lex| lex.slice().to_string())]
     Ident(String),
 
-    #[regex(r"-?[0-9]+\.[0-9]+", |lex| lex.slice().parse().ok())]
+    #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().parse().ok())]
     Float(f64),
 
-    #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
+    #[regex(r"[0-9]+", |lex| lex.slice().parse().ok())]
     Int(i64),
 
     #[token("true", |_| true)]
     #[token("false", |_| false)]
     Bool(bool),
 
-    #[regex(r#""([^"\\\x00-\x1F]|\\(["\\bnfrt/]|u[a-fA-F0-9]{4}))*""#, |lex| lex.slice()[1..lex.slice().len()-1].to_string())]
+    #[regex(r#""([^"\\\x00-\x1F]|\\(["\\bnfrt/]|u[a-fA-F0-9]{4}))*""#, |lex| serde_json::from_str::<String>(lex.slice()).ok())]
     String(String),
 }
 

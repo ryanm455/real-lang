@@ -1,3 +1,4 @@
+mod arrays;
 mod generics;
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use std::cell::RefCell;
@@ -15,14 +16,7 @@ use syntax::ty::{
 };
 use syntax::type_provider::{ResolvedType, TypeStorage};
 
-/*
- * Pass 1 (`register_names`): This pass should only register the names of types and functions in the symbol table. It should not perform any type resolution or use the resolving set.
- * Pass 2 (`populate_members`): This pass populates the members of structs. When it encounters a field or method type, it should call self.resolve_type (which in turn calls resolve_type). This is where the
- *   resolving set should be used, but it needs to be passed correctly. The recursive call to populate_members for nested structs is still problematic because it's trying to modify self while self is already
- *   immutably borrowed by the outer populate_members loop.
- * Pass 3 (`analyze_stmt`): This pass performs the full type checking and analysis of expressions. It will call resolve_type and analyze_expr, which will correctly use the resolving set.
- */
-
+/// Resolve declarations and specialize templates against a shared type store.
 pub struct Analyzer {
     symbol_table: SymbolTable<Type>,
     errors: Vec<Located<SemanticError>>,
@@ -121,7 +115,7 @@ impl Analyzer {
         builtin_ty_rc
             .borrow_mut()
             .types
-            .insert(Symbol::intern(name), new_ty.clone());
+            .insert(Symbol::intern(name), new_ty);
         new_ty
     }
 
@@ -133,6 +127,7 @@ impl Analyzer {
         builtin_ty_rc: &Rc<RefCell<SyntaxCompositeType>>,
     ) {
         let fn_ty = Rc::new(FunctionType {
+            buffer_op: None,
             params: params
                 .into_iter()
                 .map(|(name, ty)| (Symbol::intern(name), ty))
@@ -163,28 +158,42 @@ impl Analyzer {
         }));
 
         let int64_ty = self.add_builtin_type("Int64", BuiltinType::Int(64), &builtin_ty_rc);
+        let byte = self.add_builtin_type("UInt8", BuiltinType::Int(8), &builtin_ty_rc);
+        self.add_builtin_method(
+            "byte_to_int",
+            vec![("byte", byte)],
+            int64_ty,
+            &builtin_ty_rc,
+        );
         self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
         self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
         self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
 
-        self.add_builtin_method(
-            "int64_add",
-            vec![("arg1", int64_ty.clone()), ("arg2", int64_ty.clone())],
-            int64_ty,
-            &builtin_ty_rc,
-        );
+        for (names, result) in [
+            (&["add", "sub", "mul", "div", "rem"][..], int64_ty),
+            (&["eq", "ne", "lt", "le", "gt", "ge"][..], bool_ty),
+        ] {
+            for name in names {
+                self.add_builtin_method(
+                    &format!("int64_{name}"),
+                    vec![("a", int64_ty), ("b", int64_ty)],
+                    result,
+                    &builtin_ty_rc,
+                );
+            }
+        }
 
         self.add_builtin_method(
             "bool_eq",
-            vec![("arg1", bool_ty.clone()), ("arg2", bool_ty.clone())],
-            bool_ty.clone(),
+            vec![("arg1", bool_ty), ("arg2", bool_ty)],
+            bool_ty,
             &builtin_ty_rc,
         );
 
         self.add_builtin_method(
             "bool_neq",
-            vec![("arg1", bool_ty.clone()), ("arg2", bool_ty.clone())],
+            vec![("arg1", bool_ty), ("arg2", bool_ty)],
             bool_ty,
             &builtin_ty_rc,
         );
@@ -307,7 +316,24 @@ impl Analyzer {
         self.analysis_depth += 1;
         self.extract_generic_methods(ast);
         // Pass 1: Register all top-level declarations (names only)
+        let mut declarations = HashSet::new();
         for stmt in ast.iter() {
+            let name = match &stmt.kind {
+                StmtKind::Struct(def) => Some(def.name),
+                StmtKind::Protocol(def) => Some(def.name),
+                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !declarations.insert(name)
+            {
+                return Err(vec![Located::new(
+                    SemanticError::InvalidTypeDeclaration {
+                        message: format!("Duplicate declaration of {name}"),
+                    },
+                    stmt.span,
+                )]);
+            }
             self.register_names(stmt);
         }
         ast.retain(|stmt| !self.register_template(stmt));
@@ -478,11 +504,10 @@ impl Analyzer {
             StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, resolving),
             StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), resolving),
             StmtKind::Struct(uncomp_ty) => {
-                let cp = match self.symbol_table.lookup(&uncomp_ty.name).unwrap().get_id() {
-                    id => match self.type_store.get(id) {
-                        TypeKind::CompositeDefinition(def) => def.clone(),
-                        _ => unreachable!(),
-                    },
+                let owner = self.symbol_table.lookup(&uncomp_ty.name).unwrap();
+                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                else {
+                    unreachable!()
                 };
 
                 for stmt in &uncomp_ty.body {
@@ -556,12 +581,7 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
         span: SimpleSpan,
     ) -> Result<(), Vec<Located<SemanticError>>> {
-        let protocols = cp
-            .borrow()
-            .conformances
-            .iter()
-            .map(|p| p.clone())
-            .collect::<Vec<_>>();
+        let protocols = cp.borrow().conformances.to_vec();
 
         for protocol in &protocols {
             let mut missing = false;
@@ -669,7 +689,7 @@ impl Analyzer {
         Ok(())
     }
 
-    fn convert_definition_to_instance<'t>(&mut self, ty: &'t Type) -> Type {
+    fn convert_definition_to_instance(&mut self, ty: &Type) -> Type {
         match self.type_store.get(ty.get_id()).clone() {
             TypeKind::CompositeDefinition(comp_def) => {
                 let new_extern_id = self
@@ -791,11 +811,7 @@ impl Analyzer {
     }
 
     fn convert_condition<'e>(&mut self, cond: &'e mut Expr) -> &'e mut Expr {
-        let target_ty = self
-            .symbol_table
-            .lookup(&Symbol::intern("Bool"))
-            .unwrap()
-            .clone();
+        let target_ty = *self.symbol_table.lookup(&Symbol::intern("Bool")).unwrap();
         let target_ty = self.convert_definition_to_instance(&target_ty);
         self.coerce_expr_error(cond, &target_ty);
         cond
@@ -951,20 +967,12 @@ impl Analyzer {
                 self.symbol_table.exit_scope();
             }
             StmtKind::Struct(uncomp_composite_ty) => {
-                let cp = match self
-                    .symbol_table
-                    .lookup(&uncomp_composite_ty.name)
-                    .unwrap()
-                    .get_id()
-                {
-                    id => match self.type_store.get(id) {
-                        TypeKind::CompositeDefinition(def) => def.clone(),
-                        i => unreachable!("{}", i),
-                    },
-                };
-
-                self.symbol_table.enter_scope();
                 let owner = *self.symbol_table.lookup(&uncomp_composite_ty.name).unwrap();
+                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                else {
+                    unreachable!()
+                };
+                self.symbol_table.enter_scope();
                 self.symbol_table.add_symbol(Symbol::intern("Self"), owner);
                 for (&name, &ty) in &cp.borrow().types {
                     self.symbol_table.add_symbol(name, ty);
@@ -1021,6 +1029,30 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
     ) -> &'a Type {
         match &mut expr.kind {
+            ExprKind::Literal(syntax::ast::Literal::Str(text)) => {
+                let string = self.symbol_table.lookup(&Symbol::intern("String")).copied();
+                if let Some(ty) = string
+                    && let TypeKind::CompositeDefinition(def) =
+                        ty.get_kind(&self.type_store).clone()
+                    && let Some(storage) =
+                        def.borrow().types.get(&Symbol::intern("Storage")).copied()
+                {
+                    let bytes = Expr {
+                        kind: ExprKind::Literal(syntax::ast::Literal::Str(std::mem::take(text))),
+                        ty: self.convert_definition_to_instance(&storage),
+                        span: expr.span,
+                    };
+                    expr.kind = ExprKind::Record(vec![(Symbol::intern("bytes"), bytes)]);
+                    expr.ty = self.convert_definition_to_instance(&ty);
+                } else {
+                    self.report_error_and_set_invalid(
+                        SemanticError::InvalidType {
+                            message: "String.Storage".into(),
+                        },
+                        expr,
+                    );
+                }
+            }
             ExprKind::Literal(lit) => {
                 let literal_type = lit.literal_type(expr.span, &mut self.type_store);
                 self.resolve_type(&literal_type, &None, resolving);
@@ -1038,7 +1070,7 @@ impl Analyzer {
                         );
                         return &expr.ty;
                     }
-                    let new_ty = ty.clone();
+                    let new_ty = *ty;
                     let new_ty = match self.type_store.get(ty.get_id()) {
                         TypeKind::Named(_) => self.resolve_type(&new_ty, &None, resolving),
                         _ => &new_ty,
@@ -1110,6 +1142,13 @@ impl Analyzer {
                 }
             }
             ExprKind::Call(call_expr) => {
+                if let Some(result) = self.buffer_call(call_expr, expr.span, resolving) {
+                    match result {
+                        Ok(ty) => expr.ty = ty,
+                        Err(error) => self.report_error_and_set_invalid(error.value, expr),
+                    }
+                    return &expr.ty;
+                }
                 let analyzed = match self.specialize_call(call_expr, expr.span, resolving) {
                     Ok(analyzed) => analyzed,
                     Err(error) => {
@@ -1222,10 +1261,16 @@ impl Analyzer {
                 }
                 self.type_store.set(expr.ty.get_id(), then_ty.get_id());
             }
+            ExprKind::Array(items) => {
+                match self.array_literal(items, expr.ty, expr.span, resolving) {
+                    Ok(ty) => expr.ty = ty,
+                    Err(error) => self.report_error_and_set_invalid(error.value, expr),
+                }
+            }
             ExprKind::Tuple(exprs) => {
                 let mut types = Vec::new();
                 for expr in exprs {
-                    types.push(self.analyze_expr(expr, resolving).clone());
+                    types.push(*self.analyze_expr(expr, resolving));
                 }
                 let tuple_type = self.type_store.add(TypeKind::Tuple(
                     types.into_iter().map(|t| t.get_id()).collect(),
@@ -1265,6 +1310,31 @@ impl Analyzer {
             unreachable!()
         };
         let lhs_ty = lhs.ty;
+        if let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store).clone()
+            && let Some((base, args)) = self.specializations.get(&def.borrow().name)
+            && base.as_str() == "Array"
+        {
+            if field_name.as_str() == "storage" && expr.span.file_id == self.file_id {
+                self.report_error_and_set_invalid(
+                    SemanticError::InvalidAccessExpression {
+                        message: "Array storage is private".into(),
+                    },
+                    expr,
+                );
+                return;
+            }
+            if matches!(field_name.as_str(), "[]" | "clone" | "push")
+                && self.type_store.requires_drop(args[0])
+            {
+                self.report_error_and_set_invalid(
+                    SemanticError::InvalidOperation {
+                        message: "This array operation requires copyable elements".into(),
+                    },
+                    expr,
+                );
+                return;
+            }
+        }
         match self.type_store.get(lhs_ty.get_id()).clone() {
             TypeKind::CompositeInstance(composite_type) => {
                 if let Some((_, field_ty, _)) = composite_type
@@ -1310,11 +1380,11 @@ impl Analyzer {
                 }
             }
             TypeKind::CompositeDefinition(composite_def) => {
-                if let Some(_) = composite_def
+                if composite_def
                     .borrow()
                     .fields
                     .iter()
-                    .find(|f| f.0 == *field_name)
+                    .any(|f| f.0 == *field_name)
                 {
                     self.report_error_and_set_invalid(
                         SemanticError::InvalidAccessExpression {
@@ -1409,6 +1479,13 @@ impl Analyzer {
 
     // Supply generic arguments before the initializer's literals default.
     fn provide_context(&mut self, expr: &mut Expr, target: Type) {
+        if matches!(expr.kind, ExprKind::Array(_)) {
+            expr.ty = Type::new(
+                self.type_store
+                    .add(target.get_kind(&self.type_store).clone()),
+                expr.span,
+            );
+        }
         if let ExprKind::Call(call) = &mut expr.kind {
             self.provide_call_context(call, target);
         }
@@ -1457,6 +1534,22 @@ impl Analyzer {
                 span,
             )
         };
+        if inst.name.as_str() == "String" && span.file_id == self.file_id {
+            return Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Use a string literal to initialize String".into(),
+                },
+                span,
+            ));
+        }
+        if inst.name.as_str() == "Array" && span.file_id == self.file_id {
+            return Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Use an array literal to initialize Array".into(),
+                },
+                span,
+            ));
+        }
         let mut concrete = self
             .symbol_table
             .lookup(&inst.name)
@@ -1553,7 +1646,7 @@ impl Analyzer {
     ) -> Result<Type, Located<SemanticError>> {
         // Look up the generic struct definition
         let generic_struct_type = match self.symbol_table.lookup(&name) {
-            Some(ty) => ty.clone(),
+            Some(ty) => *ty,
             None => {
                 return Err(Located::new(
                     SemanticError::StructNotFound {

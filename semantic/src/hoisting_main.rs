@@ -4,10 +4,15 @@ use errors::{FileId, Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::{
     ast::{self, BinOp, BinOpExpr, Expr, ExprKind, Function, Prototype, Stmt, StmtKind},
-    ty::{BuiltinType, StandardLibraryType, Type, TypeKind}, type_provider::TypeStorage,
+    ty::{BuiltinType, Type, TypeKind},
+    type_provider::TypeStorage,
 };
 
-pub fn hoist_main(ast: &mut Vec<Stmt>, file_id: FileId, type_store: TypeStorage) -> Result<TypeStorage, Located<SemanticError>> {
+pub fn hoist_main(
+    ast: &mut Vec<Stmt>,
+    file_id: FileId,
+    type_store: TypeStorage,
+) -> Result<TypeStorage, Located<SemanticError>> {
     let mut hoister = Hoister::new(file_id, type_store);
     hoister.hoist(ast)?;
     Ok(hoister.type_store)
@@ -77,7 +82,7 @@ impl Hoister {
         match stmt.kind {
             StmtKind::VarDecl(n, _, ty, e) => {
                 if let Some(rhs) = e {
-                    let main_fn_assign = self.create_main_function_assignment(n, ty.clone(), rhs);
+                    let main_fn_assign = self.create_main_function_assignment(n, ty, rhs);
                     self.main_function
                         .borrow_mut()
                         .body
@@ -85,7 +90,7 @@ impl Hoister {
                 }
 
                 Ok(vec![Stmt {
-                    kind: StmtKind::GlobalDecl((n, ty.clone())),
+                    kind: StmtKind::GlobalDecl((n, ty)),
                     span: stmt.span,
                 }])
             }
@@ -110,13 +115,16 @@ impl Hoister {
                 kind: ExprKind::BinOp(BinOpExpr {
                     lhs: Box::new(Expr {
                         kind: ExprKind::Variable(n),
-                        ty: ty.clone(),
+                        ty,
                         span,
                     }),
                     op: BinOp::Assign,
                     rhs: Box::new(rhs.clone()),
                 }),
-                ty: Type::new(self.type_store.add(TypeKind::Nil), SimpleSpan::dummy(self.file_id)),
+                ty: Type::new(
+                    self.type_store.add(TypeKind::Nil),
+                    SimpleSpan::dummy(self.file_id),
+                ),
                 span,
             }),
             span,

@@ -90,7 +90,7 @@ Start with independent buffers to establish correctness. Later, copy-on-write ca
 
 Reference counting has costs. Retains and releases add work, the first write after sharing may copy every element, and strong reference cycles can leak. Restrict sharing initially to library-managed buffers. Revisit cycle handling before introducing arbitrary shared mutable objects or escaping captures.
 
-The current [Array draft](../std/drafts/array.rl) returns a new array from `push` and uses raw byte copies. The example above proposes a mutating API. A byte copy of an owning element can leave two values responsible for freeing the same allocation. Copying an array of strings must preserve each string's ownership. Moving a buffer must leave exactly one owner responsible for its contents.
+The current [Array implementation](../std/array.rl) moves on assignment. Its functional `push` and explicit `clone` copy only elements that require no cleanup. Array literals can move in resources. Indexing by value, cloning and pushing owning elements are rejected. A string owns a byte array and provides an explicit clone. The mutating example above describes the proposed copy-on-write API.
 
 ## First milestone — a resource that survives a return
 
@@ -111,7 +111,7 @@ The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explic
 
 Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
 
-The pass rejects moves on only some paths reaching a join, resource captures and storing resources in aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction, aggregate ownership and shared buffers remain open.
+The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. Bind temporary resources to a local before borrowing them. These restrictions keep cleanup predictable while conditional destruction and shared buffers remain open.
 
 Run `cargo test -p cli --test ownership` from the repository root. On Linux this includes native execution tests for the cases above.
 
@@ -119,8 +119,8 @@ Run `cargo test -p cli --test ownership` from the repository root. On Linux this
 
 1. Decide how to express copyability independently of destruction. A future reference-counted array needs cleanup even when its logical value can be copied.
 2. Choose how to request mutation of a caller's value and how to reject overlapping access. Decide whether mutation uses `var` or `let mut`.
-3. Define [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3). Check that a returned struct remains valid after the callee exits.
-4. Implement [array ownership](https://github.com/ryanm455/real-lang/issues/5) and test copying, growth, bounds checks and destruction with both scalar and owning elements. Measure allocations before adding copy-on-write.
+3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
+4. Extend [array ownership](https://github.com/ryanm455/real-lang/issues/5) with safe borrowing of individual owning elements. Measure allocations before adding copy-on-write.
 5. Decide which [generic constraints](https://github.com/ryanm455/real-lang/issues/4) the library actually needs. Keep decisions about classes, dynamic dispatch, public lifetime syntax and general reference counting open until there is a motivating example.
 
 For every proposed feature, write a small program that benefits from it, a misuse the compiler should reject, and an explanation of what happens at runtime. If a library can provide the same behavior with clear diagnostics, prefer the library.

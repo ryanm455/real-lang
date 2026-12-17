@@ -8,25 +8,33 @@ This project has been in development for many years (on and off) with the langua
 
 ## Running the compiler
 
-Run from the repository root so the CLI can find `std/`. The workspace uses Rust nightly via rustup. Native compilation on Linux requires GCC.
+Build from the repository root with Rust nightly. Native compilation on Linux requires GCC. The build embeds the top-level sources in [std](std/), so the resulting compiler works from any directory.
 
 ```sh
-cargo run -p cli -- --parse-only test.rl
-cargo run -p cli -- --analyze-only test.rl
 cargo run -p cli -- --analyze-only examples/collection.rl
-cargo run -p cli -- examples/box.rl -o /tmp/real-box
-/tmp/real-box
-cargo test -p cli --test generics --test inference
-cargo test -p cli --test ownership
+cargo run -p cli -- --emit-ir examples/array.rl -o /tmp/real-array
+/tmp/real-array
 ```
 
-The [box example](examples/box.rl) uses `Box<Int>` for a type and `new Box::<Int> { value: 42 }` for construction. It exits silently. The Linux integration test links a C function to verify the computed integer and boolean.
+The examples exit silently. Start with [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl) or [owned arrays](examples/array.rl).
 
-The CLI sends the transformed AST directly to Cranelift. The experimental `ir` crate consumes the AST and has no native backend yet. Single-field structs use the scalar representation of their field. [Generic functions](examples/read.rl) specialize at compile time and support explicit protocol constraints. The [collection example](examples/collection.rl) uses associated types and subscript methods. The [Array draft](std/drafts/array.rl) still needs multi-field layout and memory operations. The CLI loads only the top-level `.rl` files in `std/`. The larger `test.rl` passes analysis. Native compilation stops at tuple layout.
+```real-lang
+let numbers = [41, 42];
+let extended = numbers.push(43);
+let answer = extended[2];
+```
 
-Run `cargo test --workspace --exclude compiler-tests` for unit and CLI tests. The older `compiler-tests` suite uses standalone inputs and target-specific Cranelift snapshots, including Apple ARM64 calling conventions. It still needs migration to the current language and standard library.
+`push` returns a new buffer. The original still contains two elements. See [arrays and strings](SYNTAX.md#arrays-and-strings) for ownership rules and limits.
 
-The [ownership pass](semantic/src/ownership.rs) treats structs that explicitly conform to `Drop` as unique resources. The [ownership tests](cli/tests/ownership.rs) check moves and borrowing, and use a C fixture on Linux to verify the order of reads and destructor calls.
+## Testing
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --no-fail-fast
+```
+
+The [portable fixtures](compiler-tests/src/lib.rs) compile through the same frontend as the CLI. The [integration tests](cli/tests/) also run native Linux programs and check their results, bounds traps, IR output and destructor order. See [verification](docs/COMPILER_DESIGN_NOTES.md#verifying-changes) for focused checks.
 
 ## Project vision
 
@@ -36,7 +44,7 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Open compiler work
 
-The [issue tracker](https://github.com/ryanm455/real-lang/issues) records current limitations and ways to reproduce them. The main design questions are how types keep their identity during inference, how aggregates cross function boundaries, and who owns storage when a collection is copied. The design notes distinguish what the compiler does today from options still under discussion.
+The [issue tracker](https://github.com/ryanm455/real-lang/issues) records the original compiler milestones. Remaining design questions include borrowing individual array elements, sharing buffers, conditional moves and foreign calling conventions for aggregates.
 
 ## Contributing
 

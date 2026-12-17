@@ -1,5 +1,1 @@
-struct MyArray<T> {
-    let x: T;
-}
-
-let a: MyArray<i32>;
+struct MyArray<T> { let x: T; } let a: MyArray<Int> = new MyArray { x: 1 };

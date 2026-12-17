@@ -29,8 +29,8 @@ impl From<UncompiledProtocol> for ProtocolType {
 }
 use crate::ty;
 use crate::type_provider::TypeStorage;
-use std::cell::{Ref, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -125,7 +125,7 @@ impl Hash for TypeKind {
             Self::GenericInstance(base, args) => {
                 base.hash(state);
                 args.hash(state);
-            },
+            }
             Self::Function(f) => f.hash(state),
             Self::Generic(s) => s.hash(state),
             Self::Named(s) => s.hash(state),
@@ -186,7 +186,10 @@ impl From<crate::ast::UncompiledCompositeType> for CompositeType {
     fn from(ast_composite_type: crate::ast::UncompiledCompositeType) -> Self {
         CompositeType {
             name: ast_composite_type.name,
-            template: ast_composite_type.generic_params.is_some().then_some(ast_composite_type),
+            template: ast_composite_type
+                .generic_params
+                .is_some()
+                .then_some(ast_composite_type),
             fields: Vec::new(),
             methods: Vec::new(),
             parent: None,
@@ -221,8 +224,22 @@ impl PartialEq for CompositeType {
     }
 }
 
+/// Memory intrinsics retain the resolved element type through desugaring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferOp {
+    Allocate,
+    Copy,
+    Load,
+    Store,
+    Free,
+    Destroy,
+    SizeOf,
+    NeedsDrop,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionType {
+    pub buffer_op: Option<(BufferOp, Type)>,
     pub params: Vec<(Symbol, Type)>,
     pub return_type: Type,
     pub is_static: bool,
@@ -245,9 +262,10 @@ pub trait ConvertFunctionType {
 impl ConvertFunctionType for Prototype {
     fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
         FunctionType {
+            buffer_op: None,
             params: self.args.clone(),
-            return_type: self.ty.clone(),
-            is_static: self.is_static.clone(),
+            return_type: self.ty,
+            is_static: self.is_static,
             is_pub: self.is_pub,
             name: self.name,
             parent,
@@ -365,7 +383,11 @@ impl fmt::Debug for TypeKind {
             Self::Nil => write!(f, "Nil"),
             Self::CompositeDefinition(c) => f.debug_tuple("CompositeDefinition").field(c).finish(),
             Self::CompositeInstance(c) => f.debug_tuple("CompositeInstance").field(c).finish(),
-            Self::GenericInstance(base, args) => f.debug_tuple("GenericInstance").field(base).field(args).finish(),
+            Self::GenericInstance(base, args) => f
+                .debug_tuple("GenericInstance")
+                .field(base)
+                .field(args)
+                .finish(),
             Self::Function(func) => f.debug_tuple("Function").field(func).finish(),
             Self::Generic(s) => f.debug_tuple("Generic").field(s).finish(),
             Self::Named(s) => f.debug_tuple("Named").field(s).finish(),

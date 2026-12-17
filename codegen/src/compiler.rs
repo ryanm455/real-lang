@@ -1,4 +1,3 @@
-use cranelift::prelude::*;
 use cranelift_codegen::Context;
 use cranelift_module::DataDescription;
 use cranelift_module::Linkage;
@@ -19,17 +18,30 @@ pub struct Compiler {
     builder_ctx: FunctionBuilderContext,
     fn_ctx: Context,
     fn_env: FuncEnv,
-    global_env: GlobalEnv,
     global_vars: GlobalVars,
     function_ir: HashMap<FuncId, String>,
     pub verbose: bool,
     file_id: FileId,
     store: TypeStorage,
+    layouts: Layouts,
+}
+
+fn module_error(
+    span: SimpleSpan,
+) -> impl FnOnce(cranelift_module::ModuleError) -> Located<CodegenError> {
+    move |error| {
+        Located::new(
+            CodegenError::UnsupportedOperation {
+                message: error.to_string(),
+            },
+            span,
+        )
+    }
 }
 
 impl Compiler {
-    pub fn new(opt_level: &String, verbose: bool, file_id: FileId, store: TypeStorage) -> Self {
-        let module = Self::init_module(&opt_level).expect("Failed to initialize module");
+    pub fn new(opt_level: &str, verbose: bool, file_id: FileId, store: TypeStorage) -> Self {
+        let module = Self::init_module(opt_level).expect("Failed to initialize module");
 
         if verbose {
             println!(
@@ -44,20 +56,18 @@ impl Compiler {
             builder_ctx: FunctionBuilderContext::new(),
             fn_ctx,
             fn_env: Default::default(),
-            global_env: Default::default(),
             global_vars: Default::default(),
             function_ir: HashMap::new(),
 
             verbose,
             file_id,
             store,
+            layouts: Layouts::default(),
         }
     }
 
     pub fn emit_ir(&self) -> String {
-        let mut result =
-            String::from("Thanks cranelift for making such a good method to output the IR 😀\n");
-
+        let mut result = String::new();
         for (func_id, func) in self.module.declarations().get_functions() {
             if let Some(ir) = self.function_ir.get(&func_id) {
                 result.push_str(&format!("Function {} IR:\n", func.name.clone().unwrap()));
@@ -74,7 +84,7 @@ impl Compiler {
         result
     }
 
-    fn init_module(opt_level: &String) -> Result<ObjectModule, Located<CodegenError>> {
+    fn init_module(opt_level: &str) -> Result<ObjectModule, Located<CodegenError>> {
         let triple = Triple::host();
 
         let mut flag_builder = settings::builder();
@@ -114,11 +124,14 @@ impl Compiler {
     ) -> Result<(), Located<CodegenError>> {
         for (name, ty) in globals {
             if self.global_vars.contains_key(name) {
-                return Err(Located::new(CodegenError::UnsupportedOperation {
-                    message: format!("Global shadowing is unsupported: {name}"),
-                }, ty.span));
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: format!("Global shadowing is unsupported: {name}"),
+                    },
+                    ty.span,
+                ));
             }
-            let ty = value_type(ty, &self.store)?;
+            let layout = self.layouts.value(ty, &self.store)?;
             let data_id = self
                 .module
                 .declare_data(
@@ -127,11 +140,14 @@ impl Compiler {
                     true,
                     false,
                 )
-                .unwrap();
+                .map_err(module_error(ty.span))?;
 
             let mut data_ctx = DataDescription::new();
-            data_ctx.define_zeroinit(ty.bytes() as usize);
-            self.module.define_data(data_id, &data_ctx).unwrap();
+            data_ctx.set_align(layout.align.into());
+            data_ctx.define_zeroinit(layout.size as usize);
+            self.module
+                .define_data(data_id, &data_ctx)
+                .map_err(module_error(ty.span))?;
 
             self.global_vars.insert(*name, data_id);
         }
@@ -210,14 +226,14 @@ impl Compiler {
         prototype: &ast::Prototype,
         linkage: Linkage,
     ) -> Result<Signature, Located<CodegenError>> {
-        let sig = self.translate_signature(&prototype.args, &prototype.ty)?;
+        let sig = self.translate_signature(prototype)?;
 
         let func_id = self
             .module
             .declare_function(prototype.name.as_str(), linkage, &sig)
-            .unwrap();
+            .map_err(module_error(prototype.ty.span))?;
 
-        self.fn_env.insert(prototype.name.clone(), func_id);
+        self.fn_env.insert(prototype.name, func_id);
 
         Ok(sig)
     }
@@ -234,12 +250,12 @@ impl Compiler {
             &mut self.module,
             builder,
             &self.fn_env,
-            &mut self.global_env,
             &self.global_vars,
             &self.store,
+            &mut self.layouts,
             self.file_id,
         );
-        translator.translate_func(&func)?;
+        translator.translate_func(func)?;
 
         let func_id = self.fn_env.get(&func.prototype.name).ok_or_else(|| {
             Located::new(
@@ -255,7 +271,7 @@ impl Compiler {
 
         self.module
             .define_function(*func_id, &mut self.fn_ctx)
-            .unwrap();
+            .map_err(module_error(func.prototype.ty.span))?;
         self.module.clear_context(&mut self.fn_ctx);
 
         Ok(())
@@ -263,21 +279,34 @@ impl Compiler {
 
     fn translate_signature(
         &mut self,
-        args: &[ast::TypedIdentifier],
-        ret_ty: &ty::Type,
+        proto: &ast::Prototype,
     ) -> Result<Signature, Located<CodegenError>> {
         let mut sig = self.module.make_signature();
-
-        for arg in args {
-            let abi_param =
-                AbiParam::new(value_type(&arg.1, &self.store)?);
-            sig.params.push(abi_param);
-        }
-
-        if let Some(ty) = translate_ty(ret_ty, &self.store)? {
+        let ptr = self.module.target_config().pointer_type();
+        let result = self.layouts.get(&proto.ty, &self.store)?;
+        let check_abi = |ty: &ty::Type, layout: &Layout| {
+            if proto.is_extern && layout.indirect() {
+                return Err(Located::new(
+                    CodegenError::UnsupportedOperation {
+                        message: "Aggregate values in extern signatures need a platform ABI".into(),
+                    },
+                    ty.span,
+                ));
+            }
+            Ok(())
+        };
+        check_abi(&proto.ty, &result)?;
+        // The caller owns the destination for an aggregate return.
+        if result.indirect() {
+            sig.params.push(AbiParam::new(ptr));
+        } else if let Some(ty) = result.scalar {
             sig.returns.push(AbiParam::new(ty));
         }
-
+        for (_, ty) in &proto.args {
+            let layout = self.layouts.value(ty, &self.store)?;
+            check_abi(ty, &layout)?;
+            sig.params.push(AbiParam::new(layout.scalar.unwrap_or(ptr)));
+        }
         Ok(sig)
     }
 }

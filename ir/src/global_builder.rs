@@ -150,6 +150,12 @@ impl fmt::Display for IrPrototype {
             .map(|(s, t)| format!("{}: {}", s, t))
             .collect::<Vec<_>>()
             .join(", ");
+        if self.is_pub {
+            write!(f, "pub ")?;
+        }
+        if self.is_extern {
+            write!(f, "extern ")?;
+        }
         write!(f, "fn {}({}) -> {}", self.name, args, self.ty)
     }
 }
@@ -221,7 +227,7 @@ impl<Ir: fmt::Display> IrFunction<Ir> {
         self.sealed = true;
     }
 
-    pub fn is_function_sealed(self) -> bool {
+    pub fn is_function_sealed(&self) -> bool {
         self.sealed
     }
 
@@ -247,7 +253,9 @@ impl<Ir: fmt::Display> fmt::Display for GlobalBuilder<Ir> {
 
         writeln!(f, "FUNCTIONS")?;
 
-        for func in self.functions.values() {
+        let mut functions: Vec<_> = self.functions.values().collect();
+        functions.sort_by_key(|f| f.name.as_str());
+        for func in functions {
             writeln!(f, "{}", func)?;
         }
 
@@ -265,7 +273,10 @@ impl<Ir: fmt::Display> GlobalBuilder<Ir> {
         }
     }
 
-    fn get_function(&self, function: IrFunctionRef) -> Result<&IrFunction<Ir>, Located<IRError>> {
+    pub fn get_function(
+        &self,
+        function: IrFunctionRef,
+    ) -> Result<&IrFunction<Ir>, Located<IRError>> {
         if let Some(function) = self.functions.get(&function) {
             Ok(function)
         } else {

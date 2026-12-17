@@ -1,9 +1,1 @@
-struct Int {
-    let value: int = 0;
-}
-fn main() -> int {
-   for let i = new Int { value: 0 }; i.value < 4; i.value = i.value + 1 {
-       let test = 12 * i.value;
-   }
-   ret 0;
-}
+for let mut i = 0; i < 4; i = i + 1 { let product = 12 * i; }
