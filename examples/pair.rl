@@ -1,4 +1,4 @@
-struct Pair<A,B> {
+struct Pair<A: Copyable, B: Copyable> {
     let mut left: A;
     let mut right: B;
     pub fn reverse(self: Self) -> Pair<B,A> {

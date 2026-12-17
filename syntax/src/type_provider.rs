@@ -29,6 +29,8 @@ pub enum ValueSemantics {
 #[derive(Clone)]
 pub struct TypeStorage {
     types: Vec<TypeKind>,
+    /// Ownership assumptions used only while checking generic declarations.
+    pub abstract_parameters: HashMap<Symbol, ValueSemantics>,
     /// Concrete name to template and resolved arguments, shared with ownership lowering.
     pub specializations: HashMap<Symbol, (Symbol, Vec<Type>)>,
     type_map: HashMap<TypeKind, InternalTypeId>,
@@ -39,6 +41,7 @@ impl TypeStorage {
     pub fn new() -> Self {
         Self {
             types: Vec::new(),
+            abstract_parameters: HashMap::new(),
             specializations: HashMap::new(),
             type_map: HashMap::new(),
             external_id_map: HashMap::new(),
@@ -134,6 +137,9 @@ impl TypeStorage {
                     // safely duplicate its elements. Other Drop types are unique.
                     if let Some(element) = store.array_element(def.name) {
                         return Shared.max(visit(store, element.get_id(), seen));
+                    }
+                    if let Some(semantics) = store.abstract_parameters.get(&def.name) {
+                        return *semantics;
                     }
                     if def.has_destructor() {
                         return MoveOnly;

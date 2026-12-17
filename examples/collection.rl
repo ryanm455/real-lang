@@ -1,4 +1,4 @@
-struct Constant<T>: Collection {
+struct Constant<T: Copyable>: Collection {
     let value: T;
     type Element = T;
 

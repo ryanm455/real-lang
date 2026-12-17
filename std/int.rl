@@ -1,8 +1,8 @@
 struct Int: ExpressibleByIntegerLiteral {
     let value: Builtin.Int64;
 
-    pub fn init(value: Builtin.Int64) -> Int {
-        ret new Int { value: value };
+    pub fn init(value: Int) -> Int {
+        ret value;
     }
 
     pub fn +(self: Int, other: Int) -> Int {

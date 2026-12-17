@@ -771,13 +771,20 @@ Ident: Symbol = {
     <s:"Ident"> => Symbol::intern(&s),
 };
 
-GenericParam: TypedIdentifier = {
-    <name:Ident> ":" <ty:Type> => (name, ty),
-    <start:@L> <name:Ident> <end:@R> =>
-        (name, Type::new(type_store.add(TypeKind::Generic(name)), SimpleSpan::new(start, end, file_id))),
+GenericParam: GenericParameter = {
+    <start:@L> <name:Ident> <bounds:(":" <ProtocolBounds>)?> <end:@R> =>
+        (name, GenericBounds { span: SimpleSpan::new(start, end, file_id), protocols: bounds.unwrap_or_default() }),
 };
 
-OptGenericParams: Option<Vec<TypedIdentifier>> = {
+ProtocolBounds: Vec<Type> = {
+    <first:Type> <rest:("+" <Type>)*> => {
+        let mut bounds = vec![first];
+        bounds.extend(rest);
+        bounds
+    }
+};
+
+OptGenericParams: Option<Vec<GenericParameter>> = {
     "<" <p:Comma<GenericParam>> ">" => Some(p),
     => None,
 };

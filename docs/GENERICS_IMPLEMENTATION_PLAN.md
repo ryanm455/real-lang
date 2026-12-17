@@ -42,7 +42,7 @@ A caller must supply a type that explicitly conforms to `Add`. The bundled `Int`
 
 Each parameter gets a distinct abstract type with no fields and exactly the methods of its bound. In `fn f<T: Add, U: Add>`, a method on `T` that expects `Self` needs another `T`. A `U` cannot take its place. Calling another generic function also requires enough bounds to satisfy its signature.
 
-The [declaration checker](../semantic/src/analyzer/generics.rs) runs the ordinary analyzer on copies of the declarations with an isolated type store and specialization caches. It checks signatures, expressions, return types and reachable fallthrough. Only concrete calls request emitted code. Ownership and native layout checks still run on concrete specializations.
+The [declaration checker](../semantic/src/analyzer/generics.rs) runs the ordinary analyzer on copies of the declarations with an isolated type store and specialization caches. It checks signatures, expressions, return types and reachable fallthrough. The same ownership pass checks the isolated bodies with unconstrained parameters treated as potentially unique. Concrete specializations determine native layout and which buffers require a retain. No abstract bodies reach native code.
 
 ## Specializing a function
 
@@ -50,9 +50,11 @@ In [the Read example](../examples/read.rl), `read(sample)` and `read::<Sample>(s
 
 Explicit type arguments take priority. An expected result can supply all type arguments, as in `let x: Offset = identity(42);`. Otherwise the analyzer matches argument types against parameters such as `T`, `Box<T>` and tuples. Typed arguments take priority over bare literals. Each value must still match the concrete signature.
 
-A parameter can carry one named protocol bound. The compiler resolves the protocol when registering the template, checks declared conformance at each specialization and checks method signatures on the conforming struct. This uses static dispatch. A matching method alone cannot satisfy a bound.
+A parameter can carry several bounds joined by `+`. Each ordinary protocol requires declared conformance and contributes its methods and associated types. The compiler rejects duplicate bounds and ambiguous member names. Calls use static dispatch.
 
-Generic static methods, passing an unspecialized function as a value and combining multiple bounds on one parameter remain open. The analyzer stops after 64 rounds of queued specializations to catch expanding recursion.
+[Copyable](../examples/copyable.rl) is a structural constraint. Borrowing or transferring a unique value needs no such bound. Returning a borrowed parameter by value requires proof of copyability. The compiler checks explicit arguments, inferred arguments and calls forwarded from another generic declaration. It defers checks on forward-referenced signatures until all stored fields in the declaration group are resolved.
+
+Generic static methods and passing an unspecialized function as a value remain open. The analyzer stops after 64 rounds of queued specializations to catch expanding recursion.
 
 Run `cargo test -p cli --test inference` for [native calls and diagnostics](../cli/tests/inference.rs).
 

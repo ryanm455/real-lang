@@ -6,7 +6,7 @@ Consider `let increment: Int = 1;` in [the box example](../examples/box.rl).
 
 1. The parser records the literal and its source span. The [analyzer](../semantic/src/analyzer.rs) treats the integer literal as unresolved while it looks for an expected type.
 2. The annotation resolves to the definition of [Int](../std/int.rl). The binding needs a value of that type. The analyzer converts the definition to an instance type and checks literal compatibility using `ExpressibleByIntegerLiteral`.
-3. [Desugaring](../semantic/src/desugar.rs) calls the conforming type’s one-argument `init` with the raw literal. The initializer determines how to construct the value. In `number.value + increment`, the addition resolves to the operator supplied by `Int`. Its body calls `Builtin.int64_add`.
+3. [Desugaring](../semantic/src/desugar.rs) calls the conforming type’s one-argument `init` with a public `Int` for integer literals or a public `Bool` for boolean literals. The initializer determines how to construct the value. In `number.value + increment`, the addition resolves to the operator supplied by `Int`. Its body calls `Builtin.int64_add`.
 4. [Cranelift lowering](../codegen/src/func_translator.rs) emits integer addition for that builtin. The current backend represents a single-field record with the same machine value as its field.
 
 This last rule also applies recursively. A `Box<Int>` and an `Int` both fit in an `i64`, but their source types and accessible fields differ.

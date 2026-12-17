@@ -1,4 +1,5 @@
 use super::*;
+use syntax::type_provider::ValueSemantics;
 
 fn definitely_returns(stmt: &Stmt) -> bool {
     match &stmt.kind {
@@ -16,7 +17,10 @@ fn definitely_returns(stmt: &Stmt) -> bool {
 impl Analyzer {
     // Use an isolated type store: resolving a signature redirects occurrence IDs,
     // and calls in a template may request specializations that must never be emitted.
-    pub(super) fn check_generic_declarations(&self) -> Result<(), Vec<Located<SemanticError>>> {
+    pub(super) fn check_generic_declarations(
+        &self,
+        ast: &[Stmt],
+    ) -> Result<(), Vec<Located<SemanticError>>> {
         let mut checker = Analyzer::new(self.file_id, self.type_store.clone());
         checker.symbol_table = self.symbol_table.clone();
         checker.function_templates = self.function_templates.clone();
@@ -30,6 +34,8 @@ impl Analyzer {
             .chain(&self.struct_templates)
             .collect();
         templates.sort_by_key(|stmt| stmt.span.start);
+        let mut declarations = Vec::new();
+        let mut abstract_types = Vec::new();
         for template in templates {
             let (name, params) = match &template.kind {
                 StmtKind::Struct(def) => (def.name, def.generic_params.clone()),
@@ -43,8 +49,8 @@ impl Analyzer {
             let mut resolving = HashSet::new();
             let args: Vec<_> = params
                 .iter()
-                .map(|&(param, bound)| {
-                    checker.abstract_parameter(name, param, bound, &mut resolving)
+                .map(|(param, bound)| {
+                    checker.abstract_parameter(name, *param, bound, &mut resolving)
                 })
                 .collect();
             let mut declaration = match &template.kind {
@@ -59,14 +65,8 @@ impl Analyzer {
                     checker.substitute_stmt(template, &substitutions)
                 }
             };
-            let result = checker.analyze_stmt(&mut declaration, &mut resolving);
-            // Break the temporary method -> receiver reference cycles.
-            for ty in args {
-                if let TypeKind::CompositeDefinition(def) = ty.get_kind(&checker.type_store) {
-                    def.borrow_mut().methods.clear();
-                }
-            }
-            result?;
+            checker.analyze_stmt(&mut declaration, &mut resolving)?;
+            abstract_types.extend(args);
             match &declaration.kind {
                 StmtKind::Struct(def) => {
                     for member in &def.body {
@@ -75,12 +75,34 @@ impl Analyzer {
                 }
                 _ => checker.check_return_paths(&declaration),
             }
+            declarations.push(declaration);
         }
-        if checker.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(checker.errors)
+        if !checker.errors.is_empty() {
+            return Err(checker.errors);
         }
+
+        // Check moves and borrows on the isolated declarations, using exactly
+        // the same lowering as concrete calls. Referenced layouts are needed
+        // for constructors, but their method bodies must stay untouched.
+        let mut lower = crate::desugar::Desugarer::new(self.file_id, checker.type_store);
+        lower.register_structs(
+            ast.iter().chain(
+                self.pending_stmts
+                    .iter()
+                    .chain(&checker.pending_stmts)
+                    .map(|(stmt, _)| stmt),
+            ),
+        );
+        lower.desugar(&mut declarations).map_err(|e| vec![e])?;
+        let mut store = lower.into_store();
+        let result = crate::ownership::lower(&mut declarations, &mut store);
+        // Break the temporary method -> receiver reference cycles.
+        for ty in abstract_types {
+            if let TypeKind::CompositeDefinition(def) = ty.get_kind(&store) {
+                def.borrow_mut().methods.clear();
+            }
+        }
+        result.map_err(|e| vec![e])
     }
 
     fn check_return_paths(&mut self, stmt: &Stmt) {
@@ -103,7 +125,9 @@ impl Analyzer {
         name: Symbol,
         span: SimpleSpan,
     ) -> (Type, Rc<RefCell<SyntaxCompositeType>>) {
-        self.abstract_parameters.insert(name);
+        self.type_store
+            .abstract_parameters
+            .insert(name, ValueSemantics::MoveOnly);
         let def = Rc::new(RefCell::new(SyntaxCompositeType {
             name,
             fields: Vec::new(),
@@ -127,12 +151,23 @@ impl Analyzer {
         &mut self,
         function: Symbol,
         parameter: Symbol,
-        bound: Type,
+        bounds: &GenericBounds,
         resolving: &mut HashSet<Symbol>,
     ) -> Type {
         let name = Symbol::intern(&format!("{function}.{parameter}"));
-        let (ty, def) = self.opaque_type(name, bound.span);
-        if let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() {
+        let (ty, def) = self.opaque_type(name, bounds.span);
+        for bound in &bounds.protocols {
+            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() else {
+                continue;
+            };
+            if protocol.borrow().name.as_str() == "Copyable" {
+                // No code is emitted here. The concrete specialization determines
+                // which buffers, if any, must be retained for each copy.
+                self.type_store
+                    .abstract_parameters
+                    .insert(name, ValueSemantics::Trivial);
+                continue;
+            }
             def.borrow_mut().conformances.push(protocol.clone());
             for &associated in &protocol.borrow().associated_types {
                 let qualified = Symbol::intern(&format!("{name}.{associated}"));
@@ -164,9 +199,28 @@ impl Analyzer {
         Symbol::intern(&format!("{name}<{arguments}>"))
     }
 
+    pub(super) fn check_copy_bound(
+        &self,
+        parameter: Symbol,
+        arg: Type,
+        span: SimpleSpan,
+    ) -> Result<(), Located<SemanticError>> {
+        if self.type_store.is_copyable(arg) {
+            return Ok(());
+        }
+        Err(Located::new(
+            SemanticError::ProtocolConstraint {
+                actual: self.type_store.describe(arg.get_kind(&self.type_store)),
+                protocol: "Copyable".into(),
+                parameter: parameter.to_string(),
+            },
+            span,
+        ))
+    }
+
     pub(super) fn resolve_arguments(
         &mut self,
-        generic_params: &[(Symbol, Type)],
+        generic_params: &[GenericParameter],
         generic_args: &[Type],
         span: SimpleSpan,
     ) -> Result<Vec<ResolvedType>, Located<SemanticError>> {
@@ -181,7 +235,7 @@ impl Analyzer {
         }
 
         let mut args = Vec::with_capacity(generic_args.len());
-        for ((parameter, bound), arg) in generic_params.iter().zip(generic_args) {
+        for ((parameter, bounds), arg) in generic_params.iter().zip(generic_args) {
             self.resolve_type(arg, &None, &mut HashSet::new());
             let kind = arg.get_kind(&self.type_store);
             let resolved = self.type_store.resolved(kind).ok_or_else(|| {
@@ -192,7 +246,18 @@ impl Analyzer {
                     arg.span,
                 )
             })?;
-            if let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) {
+            for bound in &bounds.protocols {
+                let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+                    continue;
+                };
+                if protocol.borrow().name.as_str() == "Copyable" {
+                    if let Some(checks) = &mut self.deferred_copy_checks {
+                        checks.push((*parameter, *arg, span));
+                    } else {
+                        self.check_copy_bound(*parameter, *arg, span)?;
+                    }
+                    continue;
+                }
                 let conforms = match kind {
                     TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => def
                         .borrow()
@@ -249,34 +314,77 @@ impl Analyzer {
             ));
         }
         let mut seen = HashSet::new();
-        for (param, bound) in params {
+        for (param, bounds) in params {
             if !seen.insert(param) {
                 self.errors.push(Located::new(
                     SemanticError::InvalidTypeDeclaration {
                         message: format!("Duplicate type parameter {param}"),
                     },
-                    bound.span,
+                    bounds.span,
                 ));
             }
-            let error = match bound.get_kind(&self.type_store) {
-                TypeKind::Generic(_) | TypeKind::Protocol(_) => continue,
-                TypeKind::Named(name) => match self.symbol_table.lookup(name) {
-                    Some(ty) if matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) => {
-                        self.type_store.set(bound.get_id(), ty.get_id());
+            let mut names = HashSet::new();
+            let mut requirements = HashSet::new();
+            for bound in bounds.protocols {
+                if let TypeKind::Named(name) = bound.get_kind(&self.type_store) {
+                    let Some(ty) = self.symbol_table.lookup(name) else {
+                        self.errors.push(Located::new(
+                            SemanticError::ProtocolNotFound {
+                                name: name.to_string(),
+                            },
+                            bound.span,
+                        ));
+                        continue;
+                    };
+                    if !matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
+                        self.errors.push(Located::new(
+                            SemanticError::NotAProtocol {
+                                name: name.to_string(),
+                            },
+                            bound.span,
+                        ));
                         continue;
                     }
-                    Some(_) => SemanticError::NotAProtocol {
-                        name: name.to_string(),
-                    },
-                    None => SemanticError::ProtocolNotFound {
-                        name: name.to_string(),
-                    },
-                },
-                other => SemanticError::NotAProtocol {
-                    name: self.type_store.describe(other),
-                },
-            };
-            self.errors.push(Located::new(error, bound.span));
+                    self.type_store.set(bound.get_id(), ty.get_id());
+                }
+                let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+                    self.errors.push(Located::new(
+                        SemanticError::NotAProtocol {
+                            name: self.type_store.describe(bound.get_kind(&self.type_store)),
+                        },
+                        bound.span,
+                    ));
+                    continue;
+                };
+                let name = protocol.borrow().name;
+                if !names.insert(name) {
+                    self.errors.push(Located::new(
+                        SemanticError::InvalidTypeDeclaration {
+                            message: format!("Duplicate bound {name} on {param}"),
+                        },
+                        bound.span,
+                    ));
+                    continue;
+                }
+                let protocol = protocol.borrow();
+                for member in protocol
+                    .associated_types
+                    .iter()
+                    .copied()
+                    .chain(protocol.methods.iter().map(|f| f.name))
+                {
+                    if !requirements.insert(member) {
+                        self.errors.push(Located::new(
+                            SemanticError::InvalidTypeDeclaration {
+                                message: format!(
+                                    "Ambiguous requirement {member} in bounds on {param}"
+                                ),
+                            },
+                            bound.span,
+                        ));
+                    }
+                }
+            }
         }
         true
     }
@@ -404,7 +512,7 @@ impl Analyzer {
         {
             let mut f = f.borrow_mut();
             f.prototype.name = Symbol::intern(&format!("{}.{}", def.name, proto.name));
-            f.prototype.generic_params = Some(outer.iter().chain(inner).copied().collect());
+            f.prototype.generic_params = Some(outer.iter().chain(inner).cloned().collect());
         }
         Ok(method)
     }
@@ -455,7 +563,7 @@ impl Analyzer {
             .collect();
     }
 
-    fn mentions_parameter(&self, id: TypeId, params: &[(Symbol, Type)]) -> bool {
+    fn mentions_parameter(&self, id: TypeId, params: &[GenericParameter]) -> bool {
         match self.type_store.get(id) {
             TypeKind::Named(name) => params.iter().any(|(p, _)| p == name),
             TypeKind::GenericInstance(_, items) | TypeKind::Tuple(items) => {

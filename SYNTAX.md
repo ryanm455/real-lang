@@ -72,6 +72,39 @@ The compiler checks the body even if nobody calls the function. Replacing `value
 
 Try [the example](examples/read.rl) with `cargo run -p cli -- --analyze-only examples/read.rl`. Remove `: Read` from the struct declaration to see the constraint error.
 
+### Copying or transferring a generic value
+
+```real-lang
+fn duplicate<T: Copyable>(value: T) -> T {
+    ret value;
+}
+
+fn transfer<T>(consuming value: T) -> T {
+    ret value;
+}
+```
+
+A plain parameter borrows its argument. Returning that argument as an owned value requires a copy. The compiler checks this when it reads the declaration, even if nobody calls it. Use `consuming` when the function should take and return ownership of a potentially unique value.
+
+Combine bounds with `+`, as in `T: Named + Copyable`. Commas separate type parameters. The [working example](examples/copyable.rl) uses both a protocol method and a copy. Combined protocols must have distinct requirement names. The compiler infers `Copyable` from the stored fields, so omit it from struct conformance lists.
+
+### Public literal initializers
+
+The compiler reserves `Builtin` and the `Builtin_` prefix for the embedded standard library. Use public types for custom literal initializers.
+
+```real-lang
+struct Offset: ExpressibleByIntegerLiteral {
+    let adjusted: Int;
+    pub fn init(value: Int) -> Offset {
+        ret new Offset { adjusted: value + 1 };
+    }
+}
+
+let answer: Offset = 42;
+```
+
+Boolean literal initializers receive a `Bool`. For strings, use `len()` and `byte(i)` to read UTF-8 bytes.
+
 ## Updating a field
 
 The [pair example](examples/pair.rl) declares `let mut left: A;` and updates a local copy with `copy.left = copy.left + 1;`. The original pair retains its value. Declare the binding and every struct field along the path with `let mut`. Parameters borrow for reading by default. Declare `mut self: Self` on a method that changes its receiver.
@@ -106,7 +139,7 @@ A method can use the struct’s type parameter and introduce another one of its 
 struct Box<T> {
     let item: T;
 
-    pub fn replace<U>(self: Self, value: U) -> Box<U> {
+    pub fn replace<U>(self: Self, consuming value: U) -> Box<U> {
         ret new Box { item: value };
     }
 }
@@ -123,7 +156,7 @@ The receiver determines `T`. The argument determines `U` in the first call. The 
 The standard [Collection protocol](std/protocol.rl) requires `type Element;` and a method named `[]`. This [constant collection](examples/collection.rl) returns the same value at every index.
 
 ```real-lang
-struct Constant<T>: Collection {
+struct Constant<T: Copyable>: Collection {
     let value: T;
     type Element = T;
 

@@ -7,8 +7,8 @@ use std::rc::Rc;
 use symbols::interner::Symbol;
 use symbols::table::SymbolTable;
 use syntax::ast::{
-    BinOp, BinOpExpr, CallExpr, Expr, ExprKind, Function, Prototype, Stmt, StmtKind,
-    StructInstantiationExpr, UnaryOpExpr, UncompiledCompositeType,
+    BinOp, BinOpExpr, CallExpr, Expr, ExprKind, Function, GenericBounds, GenericParameter,
+    Prototype, Stmt, StmtKind, StructInstantiationExpr, UnaryOpExpr, UncompiledCompositeType,
 };
 use syntax::ty::{
     BuiltinType, CompositeType as SyntaxCompositeType, ConvertFunctionType, FunctionType,
@@ -25,7 +25,7 @@ pub struct Analyzer {
     instantiation_cache: HashMap<(Symbol, Vec<ResolvedType>), TypeId>,
     struct_templates: Vec<Stmt>,
     function_templates: HashMap<TypeId, Stmt>,
-    abstract_parameters: HashSet<Symbol>,
+    deferred_copy_checks: Option<Vec<(Symbol, Type, SimpleSpan)>>,
     function_cache: HashMap<(TypeId, Vec<ResolvedType>), (Symbol, Type)>,
     pending_stmts: Vec<(Stmt, Option<Type>)>,
     analysis_depth: usize,
@@ -64,7 +64,10 @@ impl Analyzer {
         .ok_or_else(|| {
             let error = match kind {
                 TypeKind::CompositeInstance(def)
-                    if self.abstract_parameters.contains(&def.borrow().name) =>
+                    if self
+                        .type_store
+                        .abstract_parameters
+                        .contains_key(&def.borrow().name) =>
                 {
                     SemanticError::MissingRequirement {
                         parameter: def.borrow().name.to_string(),
@@ -94,7 +97,7 @@ impl Analyzer {
             instantiation_cache: HashMap::new(),
             struct_templates: Vec::new(),
             function_templates: HashMap::new(),
-            abstract_parameters: HashSet::new(),
+            deferred_copy_checks: None,
             function_cache: HashMap::new(),
             pending_stmts: Vec::new(),
             analysis_depth: 0,
@@ -341,10 +344,7 @@ impl Analyzer {
             self.register_struct_types(stmt);
         }
 
-        // Pass 2: Populate struct members
-        for stmt in ast.iter() {
-            self.populate_members(stmt, resolving);
-        }
+        self.populate_declarations(ast, resolving)?;
 
         // Pass 3: Analyze statements and expressions
         for stmt in ast.iter_mut() {
@@ -355,7 +355,7 @@ impl Analyzer {
             if self.errors.is_empty()
                 && (!self.function_templates.is_empty() || !self.struct_templates.is_empty())
             {
-                self.check_generic_declarations()?;
+                self.check_generic_declarations(ast)?;
             }
             let mut rounds = 0;
             while !self.pending_stmts.is_empty() {
@@ -490,6 +490,12 @@ impl Analyzer {
             }
         }
         for conformance in &uncomp_ty.conformances {
+            if conformance.as_str() == "Copyable" {
+                self.errors.push(Located::new(SemanticError::InvalidTypeDeclaration {
+                    message: "Copyable is inferred from stored fields and cannot be declared explicitly".into(),
+                }, stmt.span));
+                continue;
+            }
             if let Some(proto_ty) = self.symbol_table.lookup(conformance) {
                 if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store).clone() {
                     cp.borrow_mut().conformances.push(protocol);
@@ -510,6 +516,24 @@ impl Analyzer {
                 ));
             }
         }
+    }
+
+    // A signature may refer to a struct whose fields have not been resolved
+    // yet. Structural constraints must see the entire declaration group.
+    fn populate_declarations(
+        &mut self,
+        statements: &[Stmt],
+        resolving: &mut HashSet<Symbol>,
+    ) -> Result<(), Vec<Located<SemanticError>>> {
+        self.deferred_copy_checks = Some(Vec::new());
+        for stmt in statements {
+            self.populate_members(stmt, resolving);
+        }
+        for (parameter, arg, span) in self.deferred_copy_checks.take().unwrap() {
+            self.check_copy_bound(parameter, arg, span)
+                .map_err(|e| vec![e])?;
+        }
+        Ok(())
     }
 
     fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
@@ -979,8 +1003,8 @@ impl Analyzer {
 
                 for stmt in f.borrow().body.iter() {
                     self.register_struct_types(stmt);
-                    self.populate_members(stmt, resolving);
                 }
+                self.populate_declarations(&f.borrow().body, resolving)?;
 
                 let result = self.convert_definition_to_instance(&f.borrow().prototype.ty);
                 let enclosing = self.return_type.replace(result);
@@ -1357,6 +1381,21 @@ impl Analyzer {
             unreachable!()
         };
         let lhs_ty = lhs.ty;
+        if expr.span.file_id == self.file_id
+            && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
+            && matches!(
+                (def.borrow().name.as_str(), field_name.as_str()),
+                ("Int" | "Bool", "value") | ("String", "bytes")
+            )
+        {
+            self.report_error_and_set_invalid(
+                SemanticError::InvalidAccessExpression {
+                    message: "Primitive storage is private to the standard library".into(),
+                },
+                expr,
+            );
+            return;
+        }
         if let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store).clone()
             && let Some(element) = self.type_store.array_element(def.borrow().name)
         {
@@ -1430,7 +1469,7 @@ impl Analyzer {
                     }
                 } else {
                     let name = composite_type.borrow().name;
-                    let error = if self.abstract_parameters.contains(&name) {
+                    let error = if self.type_store.abstract_parameters.contains_key(&name) {
                         SemanticError::MissingRequirement {
                             parameter: name.to_string(),
                             member: field_name.to_string(),
@@ -1599,6 +1638,14 @@ impl Analyzer {
                 span,
             )
         };
+        if matches!(inst.name.as_str(), "Int" | "Bool") && span.file_id == self.file_id {
+            return Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: format!("Use a literal to initialize {}", inst.name),
+                },
+                span,
+            ));
+        }
         if inst.name.as_str() == "String" && span.file_id == self.file_id {
             return Err(Located::new(
                 SemanticError::InvalidOperation {
@@ -1800,9 +1847,7 @@ impl Analyzer {
     fn substitute_type(&mut self, ty: &Type, substitution_map: &HashMap<Symbol, &Type>) -> Type {
         let kind = ty.get_kind(&self.type_store).clone();
         match kind {
-            TypeKind::Generic(name) | TypeKind::Named(name)
-                if substitution_map.contains_key(&name) =>
-            {
+            TypeKind::Named(name) if substitution_map.contains_key(&name) => {
                 let concrete = substitution_map[&name].get_kind(&self.type_store).clone();
                 Type::new(self.type_store.add(concrete), ty.span)
             }
@@ -2173,7 +2218,19 @@ impl Analyzer {
                     self.resolve_type(&resolved_obj_type, self_struct_def, resolving);
                 match self.type_store.get(resolved_obj_type.get_id()).clone() {
                     TypeKind::CompositeDefinition(owner) | TypeKind::CompositeInstance(owner) => {
-                        if let Some(nested_type) =
+                        if ty.span.file_id == self.file_id
+                            && owner.borrow().name.as_str() == "String"
+                            && field.as_str() == "Storage"
+                        {
+                            self.errors.push(Located::new(
+                                SemanticError::InvalidType {
+                                    message: "String storage is private".into(),
+                                },
+                                ty.span,
+                            ));
+                            let invalid = self.type_store.add(TypeKind::Invalid);
+                            self.type_store.set(ty.get_id(), invalid);
+                        } else if let Some(nested_type) =
                             self.resolve_member_type(&owner, field, resolving)
                         {
                             self.type_store.set(ty.get_id(), nested_type.get_id());

@@ -525,3 +525,27 @@ run();
         true,
     );
 }
+
+#[test]
+fn copyable_bounds_reject_unique_values_and_forward_declared_wrappers() {
+    for source in [
+        "fn copy<T:Copyable>(x:T)->T {ret x;} let r=new Resource {id:1}; copy(r);",
+        "fn f<T:Copyable>() {} f::<Array<Resource>>();",
+        "fn f<T:Copyable>() {} f::<(Int,Resource)>();",
+        "struct Box<T:Copyable> {let x:T;} fn take(x:Box<Outer>) {} struct Outer {let r: Resource;}",
+        "struct Box<T:Copyable> {let x:T;} let b = new Box {x:new Resource {id:1}};",
+        "struct Box {pub fn take<T:Copyable>(self:Self, x:T) {}} let b=new Box {}; let r=new Resource{id:1}; b.take(r);",
+    ] {
+        check(source, "does not conform to protocol Copyable", false);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn generic_transfer_does_not_require_copyability() {
+    check(
+        "fn pass<T>(consuming x:T)->T {ret x;} let r = pass(new Resource {id:7}); observe(r.id);",
+        "read7 drop7",
+        true,
+    );
+}

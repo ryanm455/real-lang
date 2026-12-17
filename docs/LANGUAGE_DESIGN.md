@@ -35,7 +35,7 @@ Give structs, strings and arrays value semantics. Assigning a copyable value giv
 
 ### Protocols and generics
 
-Keep protocols as named contracts with explicit conformance. A matching method name can be accidental. A type that declares conformance promises the intended behavior, and the compiler checks its signatures.
+Keep ordinary protocols as named contracts with explicit conformance. The compiler infers the structural marker `Copyable` from stored fields. Combine constraints with `+`, as in `T: Named + Copyable`. A matching method name can be accidental. A type that declares conformance promises the intended behavior, and the compiler checks its signatures.
 
 ```real-lang
 protocol Describable {
@@ -60,7 +60,7 @@ A collection chooses one element type through `type Element`. The [first element
 
 Keep raw pointer types, address-taking and dereferencing out of everyday syntax. Put allocation, typed loads and stores, and foreign memory access behind a restricted `Builtin` interface. A low-level library can expose explicit unsafe operations for systems code and C interop. Ordinary collection access should check bounds and preserve ownership.
 
-The compiler must enforce this boundary. Merely putting functions in a namespace gives them a name, not an access restriction. The compiler restricts typed buffer operations and direct access to array storage to the bundled library.
+The compiler must enforce this boundary. Merely putting functions in a namespace gives them a name, not an access restriction. The parser reserves the entire `Builtin` namespace and the internal `Builtin_` prefix for embedded library sources. User code works with the public value types. The analyzer also hides primitive and array storage.
 
 ## Agreed ownership direction
 
@@ -115,7 +115,7 @@ Run `cargo test -p cli --test ownership` from the repository root. On Linux this
 
 ## Decisions to make before expanding the standard library
 
-1. Decide how generic declarations should express a copyability requirement. Today the concrete stored fields determine copyability at specialization.
+1. Decide how to constrain an associated type such as a collection’s element to be copyable.
 2. Decide whether free function calls should mark mutable arguments explicitly. Today the declaration carries `mut` and callers pass a writable binding.
 3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
 4. Use the [allocation tests](../cli/tests/driver.rs) as a baseline when optimizing away redundant retain and release pairs.

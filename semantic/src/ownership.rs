@@ -253,6 +253,14 @@ impl Ownership<'_> {
         Ok(())
     }
 
+    fn copy_error(&self, span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
+        let mut message = message.into();
+        if !self.store.abstract_parameters.is_empty() {
+            message.push_str(". A generic copy requires a Copyable bound");
+        }
+        invalid(span, message)
+    }
+
     fn expr(&mut self, expr: &mut Expr, consume: bool) -> Result<()> {
         let semantics = self.store.value_semantics(expr.ty);
         let owner = semantics != ValueSemantics::Trivial;
@@ -275,10 +283,7 @@ impl Ownership<'_> {
             return Ok(());
         }
         if borrowed && owner && consume {
-            return Err(invalid(
-                span,
-                "Moving an array element requires copyable elements",
-            ));
+            return Err(self.copy_error(span, "Moving an array element requires copyable elements"));
         }
         if owner
             && !borrowed
@@ -322,10 +327,9 @@ impl Ownership<'_> {
                 }
                 if owner && consume {
                     if b.borrowed {
-                        return Err(invalid(
-                            span,
-                            format!("Cannot move borrowed parameter {name}"),
-                        ));
+                        return Err(
+                            self.copy_error(span, format!("Cannot move borrowed parameter {name}"))
+                        );
                     }
                     b.moved = Some(span);
                 }
@@ -350,7 +354,7 @@ impl Ownership<'_> {
             }
             ExprKind::Access(base, _) => {
                 if owner && consume {
-                    return Err(invalid(span, "Cannot move a resource out of a field"));
+                    return Err(self.copy_error(span, "Cannot move a resource out of a field"));
                 }
                 self.expr(base, false)?;
             }

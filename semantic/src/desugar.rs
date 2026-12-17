@@ -33,14 +33,25 @@ impl Desugarer {
         }
     }
 
-    pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
-        let mut new_ast = Vec::new();
-        // A specialization can be emitted after its first use.
-        for stmt in ast.iter() {
+    pub(crate) fn into_store(self) -> TypeStorage {
+        self.type_store
+    }
+
+    pub(crate) fn register_structs<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = &'a Stmt>,
+    ) {
+        for stmt in declarations {
             if let StmtKind::Struct(def) = &stmt.kind {
                 self.composites.insert(def.name, def.clone());
             }
         }
+    }
+
+    pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+        let mut new_ast = Vec::new();
+        // A specialization can be emitted after its first use.
+        self.register_structs(ast.iter());
         for stmt in ast.drain(..) {
             let desugared_stmts = self.desugar_stmt(stmt)?;
             new_ast.extend(desugared_stmts);

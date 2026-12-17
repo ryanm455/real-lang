@@ -167,7 +167,7 @@ pub enum ParamMode {
 pub struct Prototype {
     pub modes: Vec<ParamMode>,
     pub name: Symbol,
-    pub generic_params: Option<Vec<TypedIdentifier>>,
+    pub generic_params: Option<Vec<GenericParameter>>,
     pub args: Vec<TypedIdentifier>,
     pub ty: Type,
     pub is_pub: bool,
@@ -176,6 +176,13 @@ pub struct Prototype {
 }
 
 pub type TypedIdentifier = (Symbol, Type);
+pub type GenericParameter = (Symbol, GenericBounds);
+
+#[derive(Clone, Debug)]
+pub struct GenericBounds {
+    pub span: SimpleSpan,
+    pub protocols: Vec<Type>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Function {
@@ -238,7 +245,7 @@ pub type GlobalDecl = (Symbol, Type);
 #[derive(Clone, Debug)]
 pub struct UncompiledCompositeType {
     pub name: Symbol,
-    pub generic_params: Option<Vec<TypedIdentifier>>,
+    pub generic_params: Option<Vec<GenericParameter>>,
     pub body: Vec<Stmt>,
     pub conformances: Vec<Symbol>,
 }

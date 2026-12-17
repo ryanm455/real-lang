@@ -15,14 +15,36 @@ lalrpop_mod!(
     grammar
 );
 
-pub fn parse(
+pub fn parse(filename: &'static str, source: &str, type_store: TypeStorage) -> ParseResult {
+    parse_source(filename, source, type_store, SourceOrigin::User)
+}
+
+type ParseResult = Result<(Vec<Stmt>, TypeStorage), errors::Located<errors::SyntaxError>>;
+
+/// Only the compiler's embedded sources are trusted. A filename never grants access.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceOrigin {
+    User,
+    StandardLibrary,
+}
+
+pub fn parse_source(
     filename: &'static str,
     source: &str,
     mut type_store: TypeStorage,
-) -> Result<(Vec<Stmt>, TypeStorage), errors::Located<errors::SyntaxError>> {
+    origin: SourceOrigin,
+) -> ParseResult {
     let file_id = FileId::new(filename);
     let parser = grammar::ProgramParser::new();
-    let lexer = lexer::Lexer::new(source);
+    let lexer = lexer::Lexer::new(source).map(|token| {
+        if origin == SourceOrigin::User
+            && let Ok((start, lexer::Token::Ident(name), end)) = &token
+            && (name == "Builtin" || name.starts_with("Builtin_"))
+        {
+            return Err(errors::LexerError::PrivateBuiltin(*start, *end));
+        }
+        token
+    });
 
     let ast = parser
         .parse(file_id, &mut type_store, lexer)
@@ -50,6 +72,12 @@ pub fn parse(
                 lalrpop_util::ParseError::ExtraToken { token } => (
                     format!("Extra token: {:?}", token.1),
                     errors::SimpleSpan::new(token.0, token.2, file_id),
+                ),
+                lalrpop_util::ParseError::User {
+                    error: error @ errors::LexerError::PrivateBuiltin(start, end),
+                } => (
+                    error.to_string(),
+                    errors::SimpleSpan::new(start, end, file_id),
                 ),
                 lalrpop_util::ParseError::User { error } => (
                     format!("Lexer error: {:?}", error),

@@ -83,6 +83,8 @@ pub trait IntoDiagnosticReport {
 
 #[derive(Debug, Error, Clone)]
 pub enum LexerError {
+    #[error("Builtin is private to the standard library")]
+    PrivateBuiltin(usize, usize),
     #[error("Invalid character: {character}")]
     InvalidCharacter { character: char, file_id: FileId },
     #[error("Invalid token")]

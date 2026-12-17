@@ -3,8 +3,8 @@
 struct Bool: ExpressibleByBooleanLiteral {
     let value: Builtin.Bool;
 
-    pub fn init(value: Builtin.Bool) -> Bool {
-        ret new Bool { value: value };
+    pub fn init(value: Bool) -> Bool {
+        ret value;
     }
 
     pub fn ==(self: Bool, other: Bool) -> Bool {

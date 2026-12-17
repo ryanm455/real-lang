@@ -1,12 +1,12 @@
-// std/protocol.rl
+// Structural marker. The compiler proves this from the stored fields.
+protocol Copyable {}
 
 protocol ExpressibleByIntegerLiteral {
-    fn init(value: Builtin.Int64) -> Self;
+    fn init(value: Int) -> Self;
 }
 
-
 protocol ExpressibleByBooleanLiteral {
-    fn init(value: Builtin.Bool) -> Self;
+    fn init(value: Bool) -> Self;
 }
 
 protocol ExpressibleByStringLiteral {

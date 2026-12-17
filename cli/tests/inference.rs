@@ -84,8 +84,7 @@ fn contextual_literals_call_the_declared_initializer() {
 extern fn check(n: Int, b: Bool);
 struct Offset: ExpressibleByIntegerLiteral {
     let adjusted: Int;
-    pub fn init(raw: Builtin.Int64) -> Offset {
-        let n = new Int { value: raw };
+    pub fn init(n: Int) -> Offset {
         ret new Offset { adjusted: n + 1 };
     }
 }
@@ -185,13 +184,13 @@ fn generic_calls_share_specializations_and_recurse() {
     check(
         r#"
 extern fn check(n: Int, b: Bool);
-fn pick<T>(x: T, stop: Bool) -> T {
+fn pick<T: Copyable>(x: T, stop: Bool) -> T {
     if stop { ret x; }
     ret pick(x, true);
 }
 check(id(43), id::<Bool>(true));
 check(pick(id::<Int>(43), false), id(true));
-fn id<T>(x: T) -> T { ret x; }
+fn id<T: Copyable>(x: T) -> T { ret x; }
 "#,
         None,
         true,
@@ -207,7 +206,7 @@ extern fn check(n: Int, b: Bool);
 protocol Read { fn read(self: Self) -> Int; }
 struct Box<T: Read> { let item: T; }
 fn read<T: Read>(value: T) -> Int { ret value.read(); }
-fn unbox<T: Read>(box: Box<T>) -> T { ret box.item; }
+fn unbox<T: Read + Copyable>(box: Box<T>) -> T { ret box.item; }
 fn run() {
     let box = new Box { item: new Sample { n: 43 } };
     check(read(unbox(box)), true);
@@ -297,14 +296,13 @@ fn inference_uses_typed_arguments_and_expected_results() {
 extern fn check(n: Int, b: Bool);
 struct Offset: ExpressibleByIntegerLiteral {
     let adjusted: Int;
-    pub fn init(raw: Builtin.Int64) -> Offset {
-        let n = new Int { value: raw };
+    pub fn init(n: Int) -> Offset {
         ret new Offset { adjusted: n + 1 };
     }
 }
-fn id<T>(x: T) -> T { ret x; }
-fn first<T>(a: T, b: T) -> T { ret a; }
-fn second<A, B>(a: A, b: B) -> B { ret b; }
+fn id<T: Copyable>(x: T) -> T { ret x; }
+fn first<T: Copyable>(a: T, b: T) -> T { ret a; }
+fn second<A, B: Copyable>(a: A, b: B) -> B { ret b; }
 let a: Offset = id(42);
 let b = first(42, a);
 let flag = second(43, true);
@@ -452,10 +450,10 @@ fn method_type_arguments_extend_the_receiver_arguments() {
     check(
         r#"
 extern fn check(n: Int, b: Bool);
-struct Box<T> {
+struct Box<T: Copyable> {
     let item: T;
     type Element = T;
-    pub fn replace<U>(self: Self, value: U) -> Box<U> {
+    pub fn replace<U: Copyable>(self: Self, value: U) -> Box<U> {
         ret new Box { item: value };
     }
     pub fn keep<U: ExpressibleByBooleanLiteral>(self: Box<T>, flag: U) -> Element {
@@ -517,7 +515,7 @@ struct Box<T: Read> {
 #[test]
 fn enforces_method_bounds_at_the_call_site() {
     let source = r#"
-struct Box<T> {
+struct Box<T: Copyable> {
     let value: T;
     pub fn keep<U: ExpressibleByBooleanLiteral>(self: Self, flag: U) -> T { ret self.value; }
 }
@@ -798,7 +796,7 @@ fn copied_buffers_preserve_value_semantics_for_nested_arrays_and_strings() {
     check(
         r#"
 extern fn check(n:Int,ok:Bool);
-fn copy<T>(xs: T) -> T { ret xs; }
+fn copy<T: Copyable>(xs: T) -> T { ret xs; }
 fn strings() {
     let mut xs = ["first", "second"];
     xs.reserve(8);
@@ -871,7 +869,7 @@ struct Row {
     let mut name: String;
     let mut values: Array<Int>;
 }
-fn duplicate<T>(x: T) -> T { ret x; }
+fn duplicate<T: Copyable>(x: T) -> T { ret x; }
 fn make() -> Row {
     let a = new Row { enabled:true, name:"first", values:[43] };
     let mut b = duplicate(a);
@@ -904,6 +902,120 @@ fn run() {
     check(another.len()+41,list.len()==2);
 }
 run();
+"#,
+        None,
+        true,
+    );
+}
+
+#[test]
+fn builtins_are_private_even_in_unused_declarations() {
+    for source in [
+        "fn f(value: Builtin.Int64) {}",
+        "extern fn raw() -> Builtin.RawPointer;",
+        "fn unused<T>() { Builtin.int64_add(1, 2); }",
+        "fn f() { let x = Builtin; }",
+        "extern fn Builtin_int64_add(a: Int, b: Int) -> Int;",
+        "struct Builtin {}",
+        "let x = sizeOf::<Builtin.Bool>();",
+        "let n = 1; let raw = n.value;",
+        "let b = true; let raw = b.value;",
+        "let s = \"hello\"; let raw = s.bytes;",
+    ] {
+        check(source, Some("private to the standard library"), false);
+    }
+    check(
+        "fn f(x: String.Storage) {}",
+        Some("String storage is private"),
+        false,
+    );
+    check(
+        "let text = \"Builtin.RawPointer\"; // Builtin.Int64",
+        None,
+        false,
+    );
+}
+
+#[test]
+fn generic_bodies_must_prove_each_copy_even_without_callers() {
+    for source in [
+        "fn invalid<T>(x: T) -> T { ret x; }",
+        "fn invalid<T>(x: T) -> T { ret x; } invalid(1);",
+        "fn invalid<T>(x: Array<T>) -> T { ret x[0]; }",
+        "fn invalid<T>(x: T) { let pair = (x, x); }",
+        "struct Box<T> { let item:T; pub fn get(self:Self) -> T { ret self.item; } }",
+        "fn copy<T: Copyable>(x:T) -> T { ret x; } fn invalid<U>(x:U) -> U {ret copy(x);}",
+        "protocol Read { fn read(self:Self) -> Int; } fn invalid<T:Read>(x:T)->T {ret x;}",
+    ] {
+        check(source, Some("Copyable"), false);
+    }
+    check("fn transfer<T>(consuming x:T)->T { ret x; }", None, false);
+    check(
+        "fn bad<T: Copyable + Copyable>() {}",
+        Some("Duplicate bound"),
+        false,
+    );
+    check(
+        "struct Forged: Copyable {}",
+        Some("Copyable is inferred"),
+        false,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn copyable_bounds_support_composition_and_structural_values() {
+    let source = include_str!("../../examples/copyable.rl");
+    check(
+        &format!(
+            r#"{source}
+extern fn check(n: Int, ok: Bool);
+struct Box<T: Copyable> {{
+    let item: T;
+    pub fn get(self: Self) -> T {{ ret self.item; }}
+    pub fn other<U: Copyable>(self: Self, x: U) -> U {{ ret x; }}
+}}
+let b = new Box {{ item: labels }};
+let xs = b.get();
+let input = (xs, 43);
+let pair = duplicate(input);
+let copied = b.other(pair);
+check(xs[0].len()+38, labels.len()==2);
+check(duplicate::<Int>(43), saved.title.len()==5);
+"#
+        ),
+        None,
+        true,
+    );
+}
+
+#[test]
+fn multiple_bounds_preserve_each_requirement() {
+    let protocols = "protocol A { fn a(self:Self) -> Int; } protocol B { fn b(self:Self) -> Int; }";
+    check(
+        &format!("{protocols} fn f<T: A + Copyable + B>(x:T)->T {{ let sum=x.a()+x.b(); ret x; }}"),
+        None,
+        false,
+    );
+    check(
+        &format!("{protocols} protocol C {{fn a(self:Self)->Bool;}} fn f<T:A+C>(x:T) {{}}"),
+        Some("Ambiguous requirement"),
+        false,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn custom_boolean_literals_use_the_public_bool_type() {
+    check(
+        r#"
+extern fn check(n: Int, ok: Bool);
+struct Flag: ExpressibleByBooleanLiteral {
+    let enabled: Bool;
+    pub fn init(value: Bool) -> Flag { ret new Flag {enabled: !value}; }
+}
+let flag: Flag = false;
+check(43, flag.enabled);
 "#,
         None,
         true,

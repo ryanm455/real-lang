@@ -84,7 +84,6 @@ pub enum TypeKind {
     Function(Rc<FunctionType>),
 
     // Alias or invalid types
-    Generic(Symbol),
     Named(Symbol),
     Access(TypeId, Symbol),
     Unknown,
@@ -127,7 +126,6 @@ impl Hash for TypeKind {
                 args.hash(state);
             }
             Self::Function(f) => f.hash(state),
-            Self::Generic(s) => s.hash(state),
             Self::Named(s) => s.hash(state),
             Self::Access(obj, field) => {
                 obj.hash(state);
@@ -377,7 +375,6 @@ impl std::fmt::Display for TypeKind {
             Self::Function(func) => {
                 write!(f, "{}", func)
             }
-            Self::Generic(s) => write!(f, "{}", s),
             Self::Named(s) => write!(f, "{}", s),
             Self::Access(obj_id, field) => write!(f, "TypeId({}).{}", obj_id, field),
             Self::Unknown => write!(f, "Unknown"),
@@ -405,7 +402,6 @@ impl fmt::Debug for TypeKind {
                 .field(args)
                 .finish(),
             Self::Function(func) => f.debug_tuple("Function").field(func).finish(),
-            Self::Generic(s) => f.debug_tuple("Generic").field(s).finish(),
             Self::Named(s) => f.debug_tuple("Named").field(s).finish(),
             Self::Access(obj_id, field) => {
                 f.debug_tuple("Access").field(obj_id).field(field).finish()

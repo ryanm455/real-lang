@@ -4,7 +4,7 @@ use console::{Emoji, style};
 use errors::IntoDiagnosticReport;
 use semantic::semantic_processing;
 use std::{collections::HashMap, fs, path::Path};
-use syntax::{parse, type_provider::TypeStorage};
+use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 type ReportTy = Report<'static, errors::SimpleSpan>;
 
 struct SourceCache<'a> {
@@ -66,12 +66,16 @@ pub fn compile_file(
             FILE_OUT
         );
     }
-    for (file, text) in STDLIB.iter().copied().chain([(err_fn, source.as_str())]) {
+    let library = STDLIB
+        .iter()
+        .copied()
+        .map(|(file, text)| (file, text, SourceOrigin::StandardLibrary));
+    for (file, text, origin) in library.chain([(err_fn, source.as_str(), SourceOrigin::User)]) {
         if verbose {
             println!("{} Parsing {file}", LEXICAL);
         }
         sources_map.insert(file.to_owned(), Source::from(text.to_owned()));
-        let (ast, store) = match parse(file, text, type_store) {
+        let (ast, store) = match parse_source(file, text, type_store, origin) {
             Ok(parsed) => parsed,
             Err(err) => return Err((vec![err.to_diagnostic_report()], sources_map)),
         };
