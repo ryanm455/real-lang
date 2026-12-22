@@ -141,9 +141,9 @@ impl<'b> FuncTransformer<'b> {
             ast::ExprKind::Record(fields) => Ok(IrExpr {
                 kind: IrExprKind::Record(
                     fields
-                        .iter()
-                        .map(|(s, e)| (*s, self.transform_expr(e.clone()).unwrap()))
-                        .collect::<Vec<(Symbol, IrExpr)>>(),
+                        .into_iter()
+                        .map(|(name, value)| self.transform_expr(value).map(|expr| (name, expr)))
+                        .collect::<Result<_, _>>()?,
                 ),
                 ty, // Assign the converted type
             }),
@@ -151,9 +151,11 @@ impl<'b> FuncTransformer<'b> {
                 Ok(IrExpr {
                     kind: IrExprKind::Record(
                         fields
-                            .iter()
-                            .map(|(s, e)| (*s, self.transform_expr(e.clone()).unwrap()))
-                            .collect::<Vec<(Symbol, IrExpr)>>(),
+                            .into_iter()
+                            .map(|(name, value)| {
+                                self.transform_expr(value).map(|expr| (name, expr))
+                            })
+                            .collect::<Result<_, _>>()?,
                     ),
                     ty, // Assign the converted type
                 })
@@ -161,9 +163,9 @@ impl<'b> FuncTransformer<'b> {
             ast::ExprKind::Array(exprs) => Ok(IrExpr {
                 kind: IrExprKind::Array(
                     exprs
-                        .iter()
-                        .map(|e| self.transform_expr(e.clone()).unwrap())
-                        .collect::<Vec<IrExpr>>(),
+                        .into_iter()
+                        .map(|value| self.transform_expr(value))
+                        .collect::<Result<_, _>>()?,
                 ),
                 ty, // Assign the converted type
             }),
@@ -222,15 +224,13 @@ impl<'b> FuncTransformer<'b> {
             ast::ExprKind::Tuple(fields) => Ok(IrExpr {
                 kind: IrExprKind::Record(
                     fields
-                        .iter()
+                        .into_iter()
                         .enumerate()
-                        .map(|(i, e)| {
-                            (
-                                Symbol::intern(format!("{}", i).as_str()),
-                                self.transform_expr(e.clone()).unwrap(),
-                            )
+                        .map(|(i, value)| {
+                            self.transform_expr(value)
+                                .map(|expr| (Symbol::intern(&i.to_string()), expr))
                         })
-                        .collect::<Vec<_>>(),
+                        .collect::<Result<_, _>>()?,
                 ),
                 ty, // Assign the converted type
             }),
@@ -301,9 +301,9 @@ impl<'b> FuncTransformer<'b> {
         Ok(IrExpr {
             kind: IrExprKind::Call(
                 Box::new(self.transform_expr(expr)?),
-                args.iter()
-                    .map(|v| self.transform_expr(v.clone()).unwrap())
-                    .collect::<Vec<IrExpr>>(),
+                args.into_iter()
+                    .map(|value| self.transform_expr(value))
+                    .collect::<Result<_, _>>()?,
             ),
             ty, // Assign the passed IrType
         })
