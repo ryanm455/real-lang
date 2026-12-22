@@ -279,6 +279,25 @@ fn take<T>(consuming choice: Choice<T>) -> T {
 
 A temporary subject is consumed automatically. When an arm finishes, the compiler releases any owned payload that the arm did not move. An enum is copyable only if every possible payload is copyable, even when the current case is empty.
 
+### Recoverable errors
+
+[Result<T, E>](std/result.rl) is the standard enum for an operation that can fail in an expected way. `Result.ok(value)` carries a success of type `T`; `Result.err(error)` carries a failure of type `E`. Give an uninferrable type argument through the surrounding type (for example, `let r: Result<Int, String> = Result.ok(42);`) or write both arguments explicitly: `Result.ok::<Int, String>(42)`.
+
+Handle both cases with an exhaustive `match`. To propagate a failure, return it from the `err` arm and do the next operation only in the `ok` arm:
+
+```real-lang
+fn narrow(input: Result<Int, String>) -> Result<Int, String> {
+    ret match input {
+        ok(value) => checkLimit(value),
+        err(error) => Result.err(error),
+    };
+}
+```
+
+Here `checkLimit` is another fallible function with the same result type. When the caller uses a different error type, call an ordinary conversion function in the `err` arm, such as `err(error) => Result.err(toPublicError(error))`. There is no automatic conversion between different result types or between `Result` and `Optional`, and no implicit propagation or exception handling.
+
+Ordinary ownership rules apply. A named result is borrowed by default in a match. Take ownership and use `match consuming` to forward a move-only payload. An unused owned payload is cleaned up on either path. In the [port example](examples/result.rl), a missing or invalid port returns a failure value and the programme continues. A runtime trap, such as indexing an array out of bounds, terminates execution instead; it is not a `Result.err` and cannot be recovered with `match`.
+
 ## Arrays and strings
 
 ```real-lang
