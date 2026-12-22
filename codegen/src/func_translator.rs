@@ -1,5 +1,6 @@
 mod buffers;
 mod enums;
+mod numeric;
 use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
 use cranelift_module::Module;
@@ -286,6 +287,9 @@ impl<'a> FunctionTranslator<'a> {
     ) -> Result<Value, Located<CodegenError>> {
         let rhs = self.translate_expr(&unaryop.rhs)?;
         match unaryop.op {
+            ast::UnaryOp::Neg if self.builder.func.dfg.value_type(rhs).is_float() => {
+                Ok(self.builder.ins().fneg(rhs))
+            }
             ast::UnaryOp::Neg => Ok(self.builder.ins().ineg(rhs)),
             ast::UnaryOp::Not => Ok(self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0)),
             ast::UnaryOp::Pos => Ok(rhs),
@@ -362,70 +366,29 @@ impl<'a> FunctionTranslator<'a> {
             }
         };
 
-        match (func_name.as_str(), arg_values.as_slice()) {
-            ("Builtin_write_byte", [byte]) => {
-                // C putchar accepts an unsigned byte promoted to int, including NUL.
-                let mut sig = self.module.make_signature();
-                sig.params.push(AbiParam::new(types::I32));
-                sig.returns.push(AbiParam::new(types::I32));
-                let id = self
-                    .module
-                    .declare_function("putchar", Linkage::Import, &sig)
-                    .map_err(|e| {
-                        Located::new(
-                            CodegenError::UnsupportedOperation {
-                                message: e.to_string(),
-                            },
-                            callee.span,
-                        )
-                    })?;
-                let output = self.module.declare_func_in_func(id, self.builder.func);
-                let arg = self.builder.ins().uextend(types::I32, *byte);
-                self.builder.ins().call(output, &[arg]);
-                return Ok(self.null());
-            }
-            ("Builtin_int_to_byte", [value]) => {
-                return Ok(self.builder.ins().ireduce(types::I8, *value));
-            }
-            ("Builtin_byte_to_int", [byte]) => {
-                return Ok(self.builder.ins().uextend(types::I64, *byte));
-            }
-            ("Builtin_int64_add", [a, b]) => return Ok(self.builder.ins().iadd(*a, *b)),
-            ("Builtin_int64_sub", [a, b]) => return Ok(self.builder.ins().isub(*a, *b)),
-            ("Builtin_int64_mul", [a, b]) => return Ok(self.builder.ins().imul(*a, *b)),
-            ("Builtin_int64_div", [a, b]) => return Ok(self.builder.ins().sdiv(*a, *b)),
-            ("Builtin_int64_rem", [a, b]) => return Ok(self.builder.ins().srem(*a, *b)),
-            ("Builtin_int64_eq", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::Equal, *a, *b));
-            }
-            ("Builtin_int64_ne", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::NotEqual, *a, *b));
-            }
-            ("Builtin_int64_lt", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::SignedLessThan, *a, *b));
-            }
-            ("Builtin_int64_gt", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::SignedGreaterThan, *a, *b));
-            }
-            ("Builtin_int64_le", [a, b]) => {
-                return Ok(self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedLessThanOrEqual, *a, *b));
-            }
-            ("Builtin_int64_ge", [a, b]) => {
-                return Ok(self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedGreaterThanOrEqual, *a, *b));
-            }
-            ("Builtin_bool_eq", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::Equal, *a, *b));
-            }
-            ("Builtin_bool_neq", [a, b]) => {
-                return Ok(self.builder.ins().icmp(IntCC::NotEqual, *a, *b));
-            }
-            _ => {}
+        if let Some(value) = self.translate_numeric_builtin(func_name.as_str(), &arg_values) {
+            return Ok(value);
+        }
+        if let ("Builtin_write_byte", [byte]) = (func_name.as_str(), arg_values.as_slice()) {
+            // C putchar accepts an unsigned byte promoted to int, including NUL.
+            let mut sig = self.module.make_signature();
+            sig.params.push(AbiParam::new(types::I32));
+            sig.returns.push(AbiParam::new(types::I32));
+            let id = self
+                .module
+                .declare_function("putchar", Linkage::Import, &sig)
+                .map_err(|e| {
+                    Located::new(
+                        CodegenError::UnsupportedOperation {
+                            message: e.to_string(),
+                        },
+                        callee.span,
+                    )
+                })?;
+            let output = self.module.declare_func_in_func(id, self.builder.func);
+            let arg = self.builder.ins().uextend(types::I32, *byte);
+            self.builder.ins().call(output, &[arg]);
+            return Ok(self.null());
         }
         let func_id = self.fn_env.get(func_name).ok_or_else(|| {
             Located::new(
