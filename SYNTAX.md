@@ -2,6 +2,42 @@
 
 The examples below compile and run on Linux. The build embeds [the standard library](std/).
 
+## Modules
+
+Pass one entry file to the compiler. Its containing directory is the project root,
+regardless of the working directory. The entry file runs its top-level statements:
+
+```real-lang
+// main.rl
+import {sum, Pair} from maths::pair;
+let p = new Pair { left: 20, right: 22 };
+print(sum(p));
+```
+
+```real-lang
+// maths/pair.rl
+pub struct Pair { let left: Int; let right: Int; }
+pub fn sum(value: Pair) -> Int { ret value.left + value.right; }
+```
+
+An import goes before all declarations and statements. Each `::` component
+is a directory or the final file stem; `maths::pair` loads `maths/pair.rl`.
+Paths are always relative to the entry root, and a symlink cannot lead outside it.
+A module is loaded once, even if several files import it. Cycles are rejected.
+
+Only top-level declarations marked `pub` can be imported. The import lists
+names explicitly and binds them without a prefix; names are not re-exported.
+Public functions, structs, enums, protocols and type aliases can cross file
+boundaries, including generic declarations. Private source declarations can
+reuse names in different modules, but each imported name must be unique in
+the importing file. There are no wildcard imports or aliases for import names.
+The embedded standard library remains available in each file; its intrinsics
+cannot be named by any user source.
+
+An imported file only declares functions with bodies, types and protocols.
+Put executable top-level code, globals and foreign function declarations in
+the entry file. Linking still starts at its generated entry point.
+
 ## Functions, bindings and conditions
 
 ```real-lang

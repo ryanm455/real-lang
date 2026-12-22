@@ -32,8 +32,8 @@ impl Analyzer {
     }
 
     pub(super) fn can_access_file_storage(&self, span: SimpleSpan) -> bool {
-        // Names from the bundled standard library are scoped separately from
-        // the entry file; a user file named like the internal file is not trusted.
-        span.file_id == FileId::new("<std/io.rl>") && span.file_id != self.file_id
+        // Allow access only inside the bundled implementation, not other Real
+        // modules or a user file whose path looks like the embedded name.
+        span.file_id == FileId::new("<std/io.rl>") && self.type_store.is_stdlib_file(span.file_id)
     }
 }

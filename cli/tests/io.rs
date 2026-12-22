@@ -122,3 +122,62 @@ fn file_storage_cannot_be_forged_or_extracted() {
         assert!(stderr.contains(diagnostic), "{source}: {stderr}");
     }
 }
+
+#[test]
+fn imported_modules_cannot_see_file_internals_or_raw_stdio() {
+    use std::{fs, process::Command};
+
+    for (source, diagnostic) in [
+        (
+            "pub fn bad(file: File) { let x = file.handle; }",
+            "File storage is private",
+        ),
+        (
+            "type Alias = File; pub fn bad() { let x = new Alias {}; }",
+            "Use File.openRead or File.openWrite",
+        ),
+        (
+            "type Alias = File; pub fn bad(file: Alias) { let x = file.handle; }",
+            "File storage is private",
+        ),
+        (
+            "pub fn bad() { let x = Builtin.io_null(); }",
+            "Builtin is private",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.rl"), "import {bad} from lib;").unwrap();
+        fs::write(dir.path().join("lib.rl"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_cli"))
+            .current_dir(dir.path())
+            .args(["--analyze-only", "main.rl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{source}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{source}: {stderr}");
+        assert!(stderr.contains("lib.rl:1:"), "{source}: {stderr}");
+    }
+}
+
+#[test]
+fn a_user_io_filename_cannot_impersonate_the_bundled_library() {
+    use std::{fs, process::Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = "<std/io.rl>";
+    fs::create_dir(dir.path().join("<std")).unwrap();
+    fs::write(
+        dir.path().join(source),
+        "fn bad(file: File) { let x = file.handle; }",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .current_dir(dir.path())
+        .args(["--analyze-only", source])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("File storage is private"), "{stderr}");
+}

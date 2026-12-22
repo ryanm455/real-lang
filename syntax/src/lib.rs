@@ -1,10 +1,11 @@
 pub mod ast;
 
 pub mod lexer;
+pub mod modules;
 pub mod ty;
 pub mod type_provider;
 
-use ast::Stmt;
+use ast::{SourceUnit, Stmt};
 use errors::FileId;
 use lalrpop_util::lalrpop_mod;
 use type_provider::TypeStorage;
@@ -31,10 +32,31 @@ pub enum SourceOrigin {
 pub fn parse_source(
     filename: &'static str,
     source: &str,
-    mut type_store: TypeStorage,
+    type_store: TypeStorage,
     origin: SourceOrigin,
 ) -> ParseResult {
+    let (unit, types) = parse_unit(filename, source, type_store, origin)?;
+    if let Some(import) = unit.imports.first() {
+        return Err(errors::Located::new(
+            errors::SyntaxError {
+                message: "Imports require the multi-file compiler driver".into(),
+            },
+            import.span,
+        ));
+    }
+    Ok((unit.statements, types))
+}
+
+pub fn parse_unit(
+    filename: &'static str,
+    source: &str,
+    mut type_store: TypeStorage,
+    origin: SourceOrigin,
+) -> Result<(SourceUnit, TypeStorage), errors::Located<errors::SyntaxError>> {
     let file_id = FileId::new(filename);
+    if origin == SourceOrigin::StandardLibrary {
+        type_store.mark_stdlib_file(file_id);
+    }
     let parser = grammar::ProgramParser::new();
     let lexer = lexer::Lexer::new(source).map(|token| {
         if origin == SourceOrigin::User

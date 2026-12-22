@@ -7,6 +7,10 @@ use logos::Logos;
 #[logos(skip r"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/")]
 pub enum Token {
     // Keywords
+    #[token("import")]
+    Import,
+    #[token("from")]
+    From,
     #[token("fn")]
     Fn,
     #[token("extern")]
