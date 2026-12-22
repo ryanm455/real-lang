@@ -316,6 +316,12 @@ impl ModuleNames<'_> {
                     self.expression(expr);
                 }
             }
+            ExprKind::Sequence(effects, value) => {
+                for effect in effects {
+                    self.expression(effect);
+                }
+                self.expression(value);
+            }
             ExprKind::Array(exprs) | ExprKind::Tuple(exprs) => {
                 for expr in exprs {
                     self.expression(expr);

@@ -128,6 +128,37 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         }
         let answer = make(5)(9);
         counts(3, 3);
+
+        struct Token: Drop {
+            let payload: String;
+            pub fn drop(self: Self) {}
+        }
+        fn use_token(consuming token: Token) -> Bool { ret true; }
+
+        fn conditional_capture(value: String) -> fn(Bool) -> String {
+            ret fn(flag) {
+                let token = new Token { payload: "resource" };
+                let used = flag && use_token(token);
+                ret value;
+            };
+        }
+        fn run_callbacks() -> String {
+            let f = conditional_capture("captured");
+            let copy = f;
+            counts(5, 3);
+            let first = f(true);
+            counts(6, 4);
+            let second = copy(false);
+            counts(7, 5);
+            ret second;
+        }
+        fn observe_result() {
+            let output = run_callbacks();
+            counts(7, 6);
+            print(output);
+        }
+        observe_result();
+        counts(7, 7);
     "#,
     )
     .unwrap();
@@ -150,6 +181,7 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(output.stdout, b"captured\n");
 }
 
 #[cfg(target_os = "linux")]

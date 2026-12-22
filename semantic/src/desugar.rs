@@ -182,7 +182,7 @@ impl Desugarer {
                 kind: ExprKind::Match(m.map_exprs(|e| self.desugar_expr(e))?),
                 ..expr
             }),
-            ExprKind::Temporary(..) | ExprKind::Copy(_) => {
+            ExprKind::Temporary(..) | ExprKind::Copy(_) | ExprKind::Sequence(..) => {
                 unreachable!("ownership lowering runs after desugaring")
             }
             ExprKind::StructInstantiation(struct_inst_expr) => self.desugar_struct_instantiation(

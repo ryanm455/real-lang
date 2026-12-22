@@ -3,9 +3,10 @@
 use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{
-    BinOp, CallExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt, StmtKind,
+    BinOp, BinOpExpr, CallExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt,
+    StmtKind,
 };
-use syntax::ty::{Type, TypeId, TypeKind};
+use syntax::ty::{BuiltinType, Type, TypeId, TypeKind};
 use syntax::type_provider::{TypeStorage, ValueSemantics};
 
 type Result<T> = std::result::Result<T, Located<SemanticError>>;
@@ -17,7 +18,40 @@ struct Binding {
     ty: Type,
     borrowed: bool,
     mutable: bool,
-    moved: Option<SimpleSpan>,
+    state: OwnerState,
+    drop_flag: Option<Symbol>,
+}
+
+#[derive(Clone, Copy)]
+enum OwnerState {
+    Live,
+    Moved(SimpleSpan),
+    MaybeMoved(SimpleSpan),
+}
+
+impl OwnerState {
+    fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+}
+
+struct LoopState {
+    header: Vec<Binding>,
+    exits: Vec<Vec<Binding>>,
+}
+
+struct Place {
+    root: usize,
+    fields: Vec<Symbol>,
+    // A borrowed array element loans the containing buffer, not its offset.
+    opaque: bool,
+}
+
+impl Place {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.root == other.root
+            && (self.fields.starts_with(&other.fields) || other.fields.starts_with(&self.fields))
+    }
 }
 
 struct Ownership<'a> {
@@ -26,22 +60,27 @@ struct Ownership<'a> {
     captures: usize,
     closure_captures: bool,
     // Header state and lexical depth for the innermost jump target.
-    loops: Vec<Vec<Binding>>,
-    // Live only while evaluating a call's arguments. A projection borrows
-    // its entire root, so growth cannot invalidate an outstanding element.
-    loans: Vec<(usize, ParamMode)>,
+    loops: Vec<LoopState>,
+    // Flags are declared once per function even for locals introduced in
+    // branch or match arms. Each actual initialization sets its flag live.
+    flags: Vec<Stmt>,
+    // Live only while evaluating a call's arguments. Fixed fields are
+    // independent, but a buffer loan blocks operations that can relocate it.
+    loans: Vec<(Place, ParamMode)>,
 }
 
 pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
-    Ownership {
+    let mut pass = Ownership {
         store,
         bindings: vec![],
         captures: 0,
         closure_captures: false,
         loops: vec![],
+        flags: vec![],
         loans: vec![],
-    }
-    .block(ast)?;
+    };
+    pass.block(ast)?;
+    ast.splice(..0, pass.flags);
     Ok(())
 }
 
@@ -62,6 +101,7 @@ pub(super) fn closure_cleanup(value: Expr, store: &mut TypeStorage) -> Result<Ve
         captures: 0,
         closure_captures: false,
         loops: Vec::new(),
+        flags: Vec::new(),
         loans: Vec::new(),
     }
     .drop_value(value, &mut cleanup)?;
@@ -97,12 +137,77 @@ impl Ownership<'_> {
         self.bindings.iter().rposition(|b| b.source == name)
     }
 
-    fn release(&mut self, index: usize, out: &mut Vec<Stmt>) -> Result<()> {
-        let b = &self.bindings[index];
-        if b.borrowed || b.moved.is_some() || !self.owned(b.ty) {
+    fn flag_type(&mut self, span: SimpleSpan) -> Type {
+        Type::new(self.store.add(TypeKind::Builtin(BuiltinType::Bool)), span)
+    }
+
+    fn new_flag(&mut self, ty: Type, live: bool) -> Option<Symbol> {
+        if !self.owned(ty) || self.store.value_semantics(ty) != ValueSemantics::MoveOnly {
+            return None;
+        }
+        let span = ty.span;
+        let flag = Symbol::intern("ownership_live").fresh();
+        let flag_type = self.flag_type(span);
+        let value = Expr::new(ExprKind::Literal(Literal::Bool(live)), flag_type, span);
+        self.flags.push(Stmt::new(
+            StmtKind::VarDecl(flag, true, flag_type, Some(value)),
+            span,
+        ));
+        Some(flag)
+    }
+
+    fn set_flag(&mut self, flag: Symbol, live: bool, span: SimpleSpan) -> Expr {
+        let ty = self.flag_type(span);
+        Expr::new(
+            ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(variable(flag, ty, span)),
+                op: BinOp::Assign,
+                rhs: Box::new(Expr::new(ExprKind::Literal(Literal::Bool(live)), ty, span)),
+            }),
+            ty,
+            span,
+        )
+    }
+
+    fn with_flag(&mut self, expr: &mut Expr, flag: Symbol, live: bool) {
+        let update = self.set_flag(flag, live, expr.span);
+        let value = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil));
+        expr.kind =
+            ExprKind::Sequence(vec![update], Box::new(Expr::new(value, expr.ty, expr.span)));
+    }
+
+    fn drop_binding(&mut self, binding: &Binding, out: &mut Vec<Stmt>) -> Result<()> {
+        if !self.owned(binding.ty) || matches!(binding.state, OwnerState::Moved(_)) {
             return Ok(());
         }
-        self.drop_value(variable(b.local, b.ty, b.ty.span), out)
+        let span = binding.ty.span;
+        let value = variable(binding.local, binding.ty, span);
+        if binding.state.is_live() {
+            return self.drop_value(value, out);
+        }
+        let flag = binding
+            .drop_flag
+            .ok_or_else(|| invalid(span, "Missing ownership flag"))?;
+        let mut body = vec![];
+        self.drop_value(value, &mut body)?;
+        let cond = variable(flag, self.flag_type(span), span);
+        out.push(Stmt::new(
+            StmtKind::If {
+                cond,
+                body,
+                r#else: None,
+            },
+            span,
+        ));
+        Ok(())
+    }
+
+    fn release(&mut self, index: usize, out: &mut Vec<Stmt>) -> Result<()> {
+        let b = self.bindings[index].clone();
+        if b.borrowed {
+            return Ok(());
+        }
+        self.drop_binding(&b, out)
     }
 
     fn drop_value(&mut self, value: Expr, out: &mut Vec<Stmt>) -> Result<()> {
@@ -286,11 +391,25 @@ impl Ownership<'_> {
         matches!(&expr.kind, ExprKind::Call(c) if matches!(c.callee.ty.get_kind(self.store), TypeKind::Function(f) if f.borrows_result))
     }
 
-    fn root(&self, expr: &Expr) -> Option<usize> {
+    fn place(&self, expr: &Expr) -> Option<Place> {
         match &expr.kind {
-            ExprKind::Variable(name) => self.lookup(*name),
-            ExprKind::Access(base, _) => self.root(base),
-            ExprKind::Call(c) if self.borrowed_result(expr) => self.root(c.args.first()?),
+            ExprKind::Variable(name) => Some(Place {
+                root: self.lookup(*name)?,
+                fields: vec![],
+                opaque: false,
+            }),
+            ExprKind::Access(base, field) => {
+                let mut place = self.place(base)?;
+                if !place.opaque {
+                    place.fields.push(*field);
+                }
+                Some(place)
+            }
+            ExprKind::Call(c) if self.borrowed_result(expr) => {
+                let mut place = self.place(c.args.first()?)?;
+                place.opaque = true;
+                Some(place)
+            }
             _ => None,
         }
     }
@@ -305,13 +424,15 @@ impl Ownership<'_> {
         if mode == ParamMode::Mutate {
             self.check_write(arg)?;
         }
-        let root = self.root(arg);
+        let place = self.place(arg);
         // The receiver is reserved until all arguments have evaluated. Nested
         // reads such as xs.append(xs[0]) finish before mutation starts.
-        if let Some(i) = root
+        if let Some(place) = &place
             && match mode {
-                ParamMode::Mutate => self.loans.iter().any(|(j, _)| i == *j),
-                ParamMode::Borrow => self.loans[base..].contains(&(i, ParamMode::Mutate)),
+                ParamMode::Mutate => self.loans.iter().any(|(loan, _)| place.overlaps(loan)),
+                ParamMode::Borrow => self.loans[base..]
+                    .iter()
+                    .any(|(loan, mode)| *mode == ParamMode::Mutate && place.overlaps(loan)),
                 ParamMode::Consume => false,
             }
         {
@@ -339,10 +460,10 @@ impl Ownership<'_> {
         } else {
             self.expr(arg, mode == ParamMode::Consume)?;
         }
-        if let Some(i) = root
+        if let Some(place) = place
             && mode != ParamMode::Consume
         {
-            self.loans.push((i, mode));
+            self.loans.push((place, mode));
         }
         Ok(())
     }
@@ -420,28 +541,45 @@ impl Ownership<'_> {
                         },
                     ));
                 }
-                if self.loans.iter().any(|(j, _)| i == *j && owner && consume) {
+                if owner && consume && self.loans.iter().any(|(loan, _)| loan.root == i) {
                     return Err(invalid(span, format!("Overlapping access to {name}")));
                 }
                 let b = &mut self.bindings[i];
-                if let Some(moved_at) = b.moved {
-                    return Err(Located::new(
-                        SemanticError::UseAfterMove {
-                            name: name.to_string(),
-                            moved_at,
-                        },
-                        span,
-                    ));
+                match b.state {
+                    OwnerState::Live => {}
+                    OwnerState::Moved(moved_at) => {
+                        return Err(Located::new(
+                            SemanticError::UseAfterMove {
+                                name: name.to_string(),
+                                moved_at,
+                            },
+                            span,
+                        ));
+                    }
+                    OwnerState::MaybeMoved(_) => {
+                        return Err(invalid(
+                            span,
+                            format!(
+                                "Resource {name} moved on only some paths; reinitialize it before use"
+                            ),
+                        ));
+                    }
                 }
-                if owner && consume {
+                let flag = if owner && consume {
                     if b.borrowed {
                         return Err(
                             self.copy_error(span, format!("Cannot move borrowed parameter {name}"))
                         );
                     }
-                    b.moved = Some(span);
-                }
+                    b.state = OwnerState::Moved(span);
+                    b.drop_flag
+                } else {
+                    None
+                };
                 *name = b.local;
+                if let Some(flag) = flag {
+                    self.with_flag(expr, flag, false);
+                }
             }
             ExprKind::Match(m) => self.match_expr(m, span)?,
             ExprKind::Ternary { cond, then, r#else } => {
@@ -501,8 +639,8 @@ impl Ownership<'_> {
                 }
                 if matches!(op.op, BinOp::Assign) {
                     self.check_write(&op.lhs)?;
-                    if let Some(i) = self.root(&op.lhs)
-                        && self.loans.iter().any(|(j, _)| i == *j)
+                    if let Some(place) = self.place(&op.lhs)
+                        && self.loans.iter().any(|(loan, _)| place.overlaps(loan))
                     {
                         return Err(invalid(span, "Overlapping access during assignment"));
                     }
@@ -553,6 +691,7 @@ impl Ownership<'_> {
         let mut joined: Option<Vec<Binding>> = None;
         for arm in &mut m.arms {
             self.bindings.clone_from(&before);
+            let mut arm_flag = None;
             if let Some(name) = &mut arm.binding {
                 let ty = def
                     .borrow()
@@ -562,45 +701,105 @@ impl Ownership<'_> {
                     .unwrap()
                     .1;
                 let local = name.fresh();
+                if consume {
+                    arm_flag = self.new_flag(ty, false);
+                }
                 self.bindings.push(Binding {
                     source: *name,
                     local,
                     ty,
                     mutable: false,
                     borrowed: !consume,
-                    moved: None,
+                    state: OwnerState::Live,
+                    drop_flag: arm_flag,
                 });
                 *name = local;
             }
             self.expr(&mut arm.value, true)?;
+            if let Some(flag) = arm_flag {
+                self.with_flag(&mut arm.value, flag, true);
+            }
             if arm.binding.is_some() {
                 let b = self.bindings.pop().unwrap();
-                if consume && b.moved.is_none() && self.owned(b.ty) {
+                if consume && self.owned(b.ty) && !matches!(b.state, OwnerState::Moved(_)) {
+                    let mut effects = vec![];
                     self.drop_fields(
                         variable(b.local, b.ty, span),
-                        &mut |e| arm.cleanup.push(e),
+                        &mut |e| effects.push(e),
                         &mut vec![],
                     )?;
+                    if b.state.is_live() {
+                        arm.cleanup.extend(effects);
+                    } else {
+                        let flag = b
+                            .drop_flag
+                            .ok_or_else(|| invalid(span, "Missing ownership flag"))?;
+                        let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                        let nothing = Expr::new(ExprKind::Literal(Literal::Nil), nil, span);
+                        arm.cleanup.push(Expr::new(
+                            ExprKind::Ternary {
+                                cond: Box::new(variable(flag, self.flag_type(span), span)),
+                                then: Box::new(Expr::new(
+                                    ExprKind::Sequence(effects, Box::new(nothing.clone())),
+                                    nil,
+                                    span,
+                                )),
+                                r#else: Box::new(nothing),
+                            },
+                            nil,
+                            span,
+                        ));
+                    }
                 }
             }
             if let Some(ref state) = joined {
                 self.merge(state, span)?;
-            } else {
-                joined = Some(self.bindings.clone());
             }
+            joined = Some(self.bindings.clone());
         }
+        self.bindings = joined.unwrap_or(before);
         self.loans.truncate(loans);
         Ok(())
     }
 
-    // Only paths that reach the join participate. Without runtime drop flags,
-    // an owner must be live on every incoming edge or moved on every edge.
-    fn merge(&self, other: &[Binding], span: SimpleSpan) -> Result<()> {
-        for (a, b) in self.bindings.iter().zip(other) {
-            if a.moved.is_some() != b.moved.is_some() {
+    // Only paths that reach the join participate. Maybe-moved bindings can
+    // be reinitialized or cleaned up, but cannot be read or borrowed.
+    fn merge(&mut self, other: &[Binding], span: SimpleSpan) -> Result<()> {
+        for (a, b) in self.bindings.iter_mut().zip(other) {
+            a.state = match (a.state, b.state) {
+                (OwnerState::Live, OwnerState::Live) => OwnerState::Live,
+                (OwnerState::Moved(site), OwnerState::Moved(_)) => OwnerState::Moved(site),
+                (OwnerState::MaybeMoved(site), _)
+                | (_, OwnerState::MaybeMoved(site))
+                | (OwnerState::Live, OwnerState::Moved(site))
+                | (OwnerState::Moved(site), OwnerState::Live) => {
+                    if a.drop_flag.is_none() {
+                        return Err(invalid(span, "Missing ownership flag at join"));
+                    }
+                    OwnerState::MaybeMoved(site)
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn loop_back_edge(&self, header: &[Binding], span: SimpleSpan) -> Result<()> {
+        let compatible = |expected, actual| {
+            matches!(
+                (expected, actual),
+                (OwnerState::MaybeMoved(_), _)
+                    | (OwnerState::Live, OwnerState::Live)
+                    | (OwnerState::Moved(_), OwnerState::Moved(_))
+            )
+        };
+        for (actual, expected) in self.bindings.iter().zip(header) {
+            if !compatible(expected.state, actual.state) {
                 return Err(invalid(
                     span,
-                    format!("Resource {} moved on only some paths", a.source),
+                    format!(
+                        "Resource {} has a different ownership state at the loop back edge; reinitialize it before continuing",
+                        actual.source
+                    ),
                 ));
             }
         }
@@ -633,25 +832,37 @@ impl Ownership<'_> {
     fn loop_body(&mut self, cond: &mut Expr, body: &mut Vec<Stmt>, span: SimpleSpan) -> Result<()> {
         let before = self.bindings.clone();
         self.expr(cond, false)?;
-        self.merge(&before, span)?;
-        self.loops.push(before.clone());
+        self.loop_back_edge(&before, span)?;
+        self.loops.push(LoopState {
+            header: before.clone(),
+            exits: vec![],
+        });
         let terminates = self.block(body)?;
-        self.loops.pop();
+        let loop_state = self.loops.pop().expect("innermost loop");
         if !terminates {
-            self.merge(&before, span)?;
+            self.loop_back_edge(&before, span)?;
         }
         self.bindings = before;
+        for exit in &loop_state.exits {
+            self.merge(exit, span)?;
+        }
         Ok(())
     }
 
-    fn assignment(&mut self, lhs: &mut Expr, rhs: &mut Expr, out: &mut Vec<Stmt>) -> Result<()> {
+    fn assignment(
+        &mut self,
+        lhs: &mut Expr,
+        rhs: &mut Expr,
+        out: &mut Vec<Stmt>,
+    ) -> Result<Option<Symbol>> {
         if matches!(lhs.kind, ExprKind::Access(..)) {
             self.check_write(lhs)?;
             self.expr(rhs, true)?;
             // Check the root after evaluating the replacement in case it moved.
             self.expr(lhs, false)?;
             save(rhs, out);
-            return self.drop_value(lhs.clone(), out);
+            self.drop_value(lhs.clone(), out)?;
+            return Ok(None);
         }
         let ExprKind::Variable(name) = lhs.kind else {
             return Err(invalid(lhs.span, "Only local resources can be reassigned"));
@@ -671,13 +882,28 @@ impl Ownership<'_> {
         save(rhs, out);
         // A mutable borrow owns no cleanup at scope exit, but replacing
         // its contents still releases the old value on the caller's behalf.
-        let binding = &self.bindings[i];
-        if binding.moved.is_none() {
-            self.drop_value(variable(binding.local, binding.ty, lhs.span), out)?;
+        let binding = self.bindings[i].clone();
+        self.drop_binding(&binding, out)?;
+        self.bindings[i].state = OwnerState::Live;
+        lhs.kind = ExprKind::Variable(binding.local);
+        Ok(binding.drop_flag)
+    }
+
+    fn return_value(&mut self, value: &mut Expr) -> Result<()> {
+        // The local will never be read again on this path. Transfer its
+        // existing retained reference instead of copying and releasing it.
+        // Borrowed or captured places do not own that reference.
+        if let ExprKind::Variable(name) = value.kind
+            && self.store.value_semantics(value.ty) == ValueSemantics::Shared
+            && let Some(index) = self.lookup(name)
+            && index >= self.captures
+            && !self.bindings[index].borrowed
+        {
+            self.expr(value, false)?;
+            self.bindings[index].state = OwnerState::Moved(value.span);
+            return Ok(());
         }
-        self.bindings[i].moved = None;
-        lhs.kind = ExprKind::Variable(self.bindings[i].local);
-        Ok(())
+        self.expr(value, true)
     }
 
     // Returns true when no path falls through to the next statement.
@@ -698,7 +924,8 @@ impl Ownership<'_> {
                 ty,
                 borrowed: *mode != ParamMode::Consume,
                 mutable: *mode == ParamMode::Mutate,
-                moved: None,
+                state: OwnerState::Live,
+                drop_flag: None,
             },
         ));
         let return_type = f.prototype.ty;
@@ -708,14 +935,21 @@ impl Ownership<'_> {
             captures: self.bindings.len(),
             closure_captures,
             loops: vec![],
+            flags: vec![],
             loans: vec![],
         };
+        for i in function.captures..function.bindings.len() {
+            if !function.bindings[i].borrowed {
+                function.bindings[i].drop_flag = function.new_flag(function.bindings[i].ty, true);
+            }
+        }
         let returns = function.block(&mut f.body)?;
         // Explicit returns already clean up the whole function. On
         // fallthrough the block released locals but not parameters.
         if !returns {
             function.cleanup(function.captures, &mut f.body)?;
         }
+        f.body.splice(..0, function.flags);
         if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
             return Err(invalid(span, "Missing return on a reachable path"));
         }
@@ -729,8 +963,10 @@ impl Ownership<'_> {
             if returns {
                 break;
             }
+            let span = stmt.span;
+            let mut set_live_after = None;
             match &mut stmt.kind {
-                StmtKind::Fn(f) => self.lower_function(&mut f.borrow_mut(), stmt.span, false)?,
+                StmtKind::Fn(f) => self.lower_function(&mut f.borrow_mut(), span, false)?,
                 StmtKind::VarDecl(name, mutable, ty, init) => {
                     if let Some(value) = init {
                         self.expr(value, true)?;
@@ -741,23 +977,25 @@ impl Ownership<'_> {
                     if self.lookup(source).is_some() {
                         *name = source.fresh();
                     }
+                    set_live_after = self.new_flag(*ty, false);
                     self.bindings.push(Binding {
                         source,
                         local: *name,
                         ty: *ty,
                         borrowed: false,
                         mutable: *mutable,
-                        moved: None,
+                        state: OwnerState::Live,
+                        drop_flag: set_live_after,
                     });
                 }
                 StmtKind::Return(result) => {
                     if let Some(e) = result {
-                        self.expr(e, true)?;
-                        if self
-                            .bindings
-                            .iter()
-                            .any(|b| !b.borrowed && b.moved.is_none() && self.owned(b.ty))
-                        {
+                        self.return_value(e)?;
+                        if self.bindings.iter().any(|b| {
+                            !b.borrowed
+                                && !matches!(b.state, OwnerState::Moved(_))
+                                && self.owned(b.ty)
+                        }) {
                             save(e, body);
                         }
                     }
@@ -769,7 +1007,7 @@ impl Ownership<'_> {
                         && matches!(op.op, BinOp::Assign)
                         && self.owned(op.lhs.ty)
                     {
-                        self.assignment(&mut op.lhs, &mut op.rhs, body)?;
+                        set_live_after = self.assignment(&mut op.lhs, &mut op.rhs, body)?;
                     } else {
                         let discarded = self.owned(e.ty) && self.is_temporary(e);
                         self.expr(e, discarded)?;
@@ -789,12 +1027,21 @@ impl Ownership<'_> {
                     } else {
                         "continue"
                     };
-                    let header = self
+                    let current = self
                         .loops
                         .last()
                         .ok_or_else(|| invalid(stmt.span, format!("{keyword} outside a loop")))?;
-                    self.merge(header, stmt.span)?;
-                    self.cleanup(header.len(), body)?;
+                    let depth = current.header.len();
+                    if matches!(stmt.kind, StmtKind::Continue) {
+                        self.loop_back_edge(&current.header, stmt.span)?;
+                    } else {
+                        self.loops
+                            .last_mut()
+                            .expect("innermost loop")
+                            .exits
+                            .push(self.bindings[..depth].to_vec());
+                    }
+                    self.cleanup(depth, body)?;
                     returns = true;
                 }
                 StmtKind::If { .. } => returns = self.branch(&mut stmt)?,
@@ -825,17 +1072,22 @@ impl Ownership<'_> {
                         ty: *ty,
                         borrowed: false,
                         mutable: *mutable,
-                        moved: None,
+                        state: OwnerState::Live,
+                        drop_flag: None,
                     });
                     let before = self.bindings.clone();
                     self.expr(inc, false)?;
-                    self.merge(&before, inc.span)?;
+                    self.loop_back_edge(&before, inc.span)?;
                     self.loop_body(cond, inner, stmt.span)?;
                     self.bindings.pop();
                 }
                 _ => {}
             }
             body.push(stmt);
+            if let Some(flag) = set_live_after {
+                let update = self.set_flag(flag, true, span);
+                body.push(Stmt::new(StmtKind::Expr(update), span));
+            }
         }
         if !returns {
             self.cleanup(base, body)?;

@@ -174,6 +174,12 @@ impl<'a> FunctionTranslator<'a> {
         // }
 
         match &expr.kind {
+            ast::ExprKind::Sequence(effects, value) => {
+                for effect in effects {
+                    self.translate_expr(effect)?;
+                }
+                self.translate_expr(value)
+            }
             ast::ExprKind::Copy(value) => {
                 let source = self.translate_expr(value)?;
                 let layout = self.layouts.value(&value.ty, self.store)?;
