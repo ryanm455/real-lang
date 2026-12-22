@@ -1,7 +1,7 @@
-use ariadne::{Report, ReportKind, Source};
+use ariadne::{Report, Source};
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
-use errors::IntoDiagnosticReport;
+use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
 use std::{collections::HashMap, fs, path::Path};
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
@@ -51,7 +51,7 @@ pub fn compile_file(
     let err_fn: &'static str = Box::leak(file_name.display().to_string().into_boxed_str());
     let source = fs::read_to_string(file_name).map_err(|err| {
         let span = errors::SimpleSpan::dummy(errors::FileId::new(err_fn));
-        let report = Report::build(ReportKind::Error, span)
+        let report = error_report(span)
             .with_message(format!("Cannot read {err_fn}: {err}"))
             .finish();
         (
