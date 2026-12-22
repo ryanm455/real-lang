@@ -415,6 +415,7 @@ impl Lowerer<'_> {
             | ExprKind::Literal(_)
             | ExprKind::UnaryOp(_)
             | ExprKind::Match(_)
+            | ExprKind::Try { .. }
             | ExprKind::Ternary { .. }
             | ExprKind::FunctionValue(_)
             | ExprKind::ClosureValue { .. } => true,
@@ -721,6 +722,18 @@ impl Lowerer<'_> {
                 self.lower_ternary(expr.ty, cond, then, r#else, dst_hint)
             }
             ExprKind::Match(m) => self.lower_match(expr.ty, expr.span, m, dst_hint),
+            ExprKind::Try {
+                operand,
+                return_ty,
+                cleanup,
+            } => self.lower_try(
+                expr,
+                operand,
+                return_ty
+                    .ok_or_else(|| unsupported(expr.span, "try has no resolved return type"))?,
+                cleanup,
+                dst_hint,
+            ),
             ExprKind::Call(call) => self.lower_call(call, expr.ty, expr.span, dst_hint),
             other => Err(unsupported(
                 expr.span,
@@ -824,6 +837,71 @@ impl Lowerer<'_> {
         Ok(result
             .map(Operand::Local)
             .unwrap_or_else(|| Operand::Const(Literal::Nil, ty)))
+    }
+
+    fn lower_try(
+        &mut self,
+        expr: &Expr,
+        operand: &Expr,
+        return_ty: Type,
+        cleanup: &[Stmt],
+        dst_hint: Option<LocalId>,
+    ) -> Result<Operand, Diagnostic> {
+        let subject = self.lower_expr(operand)?;
+        let subject_ty = operand.ty;
+        let ok = Symbol::intern("ok");
+        let err = Symbol::intern("err");
+        let error_ty = subject_ty
+            .get_kind(self.store)
+            .composite()
+            .and_then(|id| self.store.composite(id).field_type(err))
+            .ok_or_else(|| unsupported(expr.span, "try has no resolved error payload"))?;
+        let success = self.new_block();
+        let failure = self.new_block();
+        self.terminate(Terminator::Switch {
+            subject: subject.clone(),
+            subject_ty,
+            arms: vec![(ok, success), (err, failure)],
+            span: expr.span,
+        });
+
+        self.switch_to(failure);
+        let error = self.temp(error_ty);
+        self.emit(Inst::EnumPayload {
+            dst: error,
+            subject: subject.clone(),
+            subject_ty,
+            case: err,
+            ty: error_ty,
+            span: expr.span,
+        });
+        // Build the return value before scope cleanup, as an ordinary ret does.
+        let result = self.temp(return_ty);
+        self.emit(Inst::EnumCase {
+            dst: result,
+            ty: return_ty,
+            case: err,
+            payload: Some(Operand::Local(error)),
+        });
+        for stmt in cleanup {
+            self.lower_stmt(stmt)?;
+        }
+        self.terminate(Terminator::Return(Some(Operand::Local(result))));
+
+        self.switch_to(success);
+        if is_nil(expr.ty, self.store) {
+            return Ok(Operand::Const(Literal::Nil, expr.ty));
+        }
+        let dst = dst_hint.unwrap_or_else(|| self.temp(expr.ty));
+        self.emit(Inst::EnumPayload {
+            dst,
+            subject,
+            subject_ty,
+            case: ok,
+            ty: expr.ty,
+            span: expr.span,
+        });
+        Ok(Operand::Local(dst))
     }
 
     fn lower_match(

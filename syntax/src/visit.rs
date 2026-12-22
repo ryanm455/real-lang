@@ -175,6 +175,12 @@ macro_rules! define_walkers {
                         v.visit_expr(e)$($q)*;
                     }
                 }
+                ExprKind::Try { operand, cleanup, .. } => {
+                    v.visit_expr(operand)$($q)*;
+                    for stmt in cleanup {
+                        v.visit_stmt(stmt)$($q)*;
+                    }
+                }
                 ExprKind::Match(m) => {
                     v.visit_expr(&$($mut)* m.subject)$($q)*;
                     for arm in &$($mut)* m.arms {

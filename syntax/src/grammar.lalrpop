@@ -29,6 +29,7 @@ extern {
         "for" => Token::For,
         "in" => Token::In,
         "ret" => Token::Ret,
+        "try" => Token::Try,
         "enum" => Token::Enum,
         "case" => Token::Case,
         "match" => Token::Match,
@@ -351,6 +352,10 @@ AdditiveExpr: Expr = LeftAssoc<AdditiveOp, MultiplicativeExpr>;
 MultiplicativeExpr: Expr = LeftAssoc<MultiplicativeOp, UnaryExpr>;
 
 UnaryExpr: Expr = {
+    <start:@L> "try" <operand:UnaryExpr> => {
+        let span = SimpleSpan::new(start, operand.span.end, file_id);
+        Expr::untyped(ExprKind::Try { operand: Box::new(operand), return_ty: None, cleanup: vec![] }, span, type_store)
+    },
     <start:@L> <op:UnaryOp> <rhs:UnaryExpr> => {
         let span = SimpleSpan::new(start, rhs.span.end, file_id);
         Expr::untyped(ExprKind::UnaryOp(UnaryOpExpr { op, rhs: Box::new(rhs) }), span, type_store)

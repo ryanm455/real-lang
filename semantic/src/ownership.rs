@@ -576,6 +576,7 @@ impl<'a> Ownership<'a> {
                 | ExprKind::Tuple(_)
                 | ExprKind::Array(_)
                 | ExprKind::Match(_)
+                | ExprKind::Try { .. }
                 | ExprKind::Closure(_)
                 | ExprKind::FunctionValue(_)
                 | ExprKind::Ternary { .. }
@@ -667,6 +668,14 @@ impl<'a> Ownership<'a> {
                 }
             }
             ExprKind::Match(m) => self.match_expr(m, span)?,
+            ExprKind::Try {
+                operand, cleanup, ..
+            } => {
+                self.expr(operand, true)?;
+                // Only the failure edge exits. Successful execution keeps the
+                // post-operand owner state; generating cleanup doesn't mutate it.
+                self.cleanup(0, cleanup)?;
+            }
             ExprKind::Ternary { cond, then, r#else } => {
                 self.expr(cond, false)?;
                 let before = self.bindings.clone();

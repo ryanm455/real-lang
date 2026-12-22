@@ -202,6 +202,12 @@ impl Analyzer {
                 ));
                 self.type_store.set(expr.ty.get_id(), id);
             }
+            ExprKind::Try { .. } => {
+                self.report_error_and_set_invalid(
+                    "Use try as a complete local initializer or statement; bind its value first",
+                    expr,
+                );
+            }
             ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span) {
                 Ok(ty) => expr.ty = ty,
                 Err(err) => self.report_error_and_set_invalid(err.message, expr),
