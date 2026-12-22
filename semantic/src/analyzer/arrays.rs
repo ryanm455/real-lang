@@ -86,7 +86,7 @@ impl Analyzer {
         let bool_ty = self.lookup_type(&Symbol::intern("Bool"))?;
         let (params, result) = match op {
             BufferOp::Allocate => (vec![int], ptr),
-            BufferOp::Copy => (vec![ptr, ptr, int], nil),
+            BufferOp::Copy => (vec![ptr, int, ptr, int, int], nil),
             BufferOp::MoveWithin => (vec![ptr, int, int, int, int], nil),
             BufferOp::CheckRange => (vec![int, int, int], nil),
             BufferOp::Store => (vec![ptr, int, int, value], nil),

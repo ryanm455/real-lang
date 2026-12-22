@@ -6,7 +6,7 @@ impl Analyzer {
         &mut self,
         raw_pointer: Type,
         int64: Type,
-        byte: Type,
+        _byte: Type,
         boolean: Type,
         builtin: &Rc<RefCell<SyntaxCompositeType>>,
     ) {
@@ -19,11 +19,29 @@ impl Analyzer {
                 raw_pointer,
             ),
             ("io_stdin_byte", vec![], int64),
-            ("io_file_byte", vec![("stream", raw_pointer)], int64),
             (
-                "io_write_byte",
-                vec![("stream", raw_pointer), ("byte", byte)],
+                "io_write_bytes",
+                vec![
+                    ("stream", raw_pointer),
+                    ("data", raw_pointer),
+                    ("len", int64),
+                ],
                 boolean,
+            ),
+            (
+                "io_write_stdout",
+                vec![("data", raw_pointer), ("len", int64)],
+                boolean,
+            ),
+            (
+                "io_read_at",
+                vec![
+                    ("stream", raw_pointer),
+                    ("buf", raw_pointer),
+                    ("offset", int64),
+                    ("cap", int64),
+                ],
+                int64,
             ),
             ("io_close", vec![("stream", raw_pointer)], boolean),
         ] {

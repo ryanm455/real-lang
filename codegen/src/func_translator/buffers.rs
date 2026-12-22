@@ -6,8 +6,59 @@ use syntax::ty::BufferOp;
 // A single allocation holds an i64 owner count followed by aligned data.
 // All supported native element alignments are at most eight bytes.
 const HEADER: i32 = 8;
+const IMMORTAL: i64 = -1;
 
 impl FunctionTranslator<'_> {
+    fn empty_buffer(&mut self, span: SimpleSpan) -> Result<Value, Diagnostic> {
+        let id = match self.module.get_name(".Lempty_buffer") {
+            Some(cranelift_module::FuncOrDataId::Data(id)) => id,
+            Some(_) => {
+                return Err(unsupported(
+                    span,
+                    "Symbol .Lempty_buffer is already declared as a function",
+                ));
+            }
+            None => {
+                let id = self
+                    .module
+                    .declare_data(".Lempty_buffer", Linkage::Local, false, false)
+                    .map_err(module_error(span))?;
+                let mut data = DataDescription::new();
+                data.set_align(8);
+                data.define(IMMORTAL.to_le_bytes().as_slice().into());
+                self.module
+                    .define_data(id, &data)
+                    .map_err(module_error(span))?;
+                id
+            }
+        };
+        let global = self.module.declare_data_in_func(id, self.builder.func);
+        let base = self.builder.ins().global_value(self.ptr_type, global);
+        Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
+    }
+
+    fn immortal_buffer(&mut self, bytes: &[u8], span: SimpleSpan) -> Result<Value, Diagnostic> {
+        if bytes.is_empty() {
+            return self.empty_buffer(span);
+        }
+        let id = self
+            .module
+            .declare_anonymous_data(false, false)
+            .map_err(module_error(span))?;
+        let mut raw = Vec::with_capacity(HEADER as usize + bytes.len());
+        raw.extend_from_slice(&IMMORTAL.to_le_bytes());
+        raw.extend_from_slice(bytes);
+        let mut data = DataDescription::new();
+        data.set_align(8);
+        data.define(raw.into_boxed_slice());
+        self.module
+            .define_data(id, &data)
+            .map_err(module_error(span))?;
+        let global = self.module.declare_data_in_func(id, self.builder.func);
+        let base = self.builder.ins().global_value(self.ptr_type, global);
+        Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
+    }
+
     pub(super) fn free_buffer(
         &mut self,
         ptr: Value,
@@ -41,13 +92,34 @@ impl FunctionTranslator<'_> {
         layout: &Layout,
         span: SimpleSpan,
     ) -> Result<Value, Diagnostic> {
+        let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, count, 0);
+        let empty_bb = self.builder.create_block();
+        let alloc_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+        let result = self.builder.append_block_param(done_bb, self.ptr_type);
+        self.builder
+            .ins()
+            .brif(is_empty, empty_bb, &[], alloc_bb, &[]);
+
+        self.builder.seal_block(empty_bb);
+        self.builder.switch_to_block(empty_bb);
+        let empty = self.empty_buffer(span)?;
+        self.builder.ins().jump(done_bb, &[empty]);
+
+        self.builder.seal_block(alloc_bb);
+        self.builder.switch_to_block(alloc_bb);
         let bytes = self.bytes(count, layout);
         let size = self.builder.ins().iadd_imm(bytes, i64::from(HEADER));
         let base = self.call_imported_val("malloc", &[size], self.ptr_type, span)?;
         self.builder.ins().trapz(base, TrapCode::User(1));
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(MemFlags::new(), one, base, 0);
-        Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
+        let data = self.builder.ins().iadd_imm(base, i64::from(HEADER));
+        self.builder.ins().jump(done_bb, &[data]);
+
+        self.builder.seal_block(done_bb);
+        self.builder.switch_to_block(done_bb);
+        Ok(result)
     }
 
     pub(super) fn copy_value(&mut self, source: Value, layout: &Layout) -> Value {
@@ -89,21 +161,50 @@ impl FunctionTranslator<'_> {
             .builder
             .ins()
             .load(types::I64, MemFlags::new(), ptr, -HEADER);
-        let delta = match op {
-            BufferOp::Retain => 1,
-            BufferOp::Release => -1,
-            BufferOp::IsUnique => return self.builder.ins().icmp_imm(IntCC::Equal, owners, 1),
+        match op {
+            BufferOp::IsUnique => self.builder.ins().icmp_imm(IntCC::Equal, owners, 1),
+            BufferOp::Retain => {
+                let is_heap = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedGreaterThan, owners, 0);
+                self.emit_if(is_heap, |this| {
+                    let next = this.builder.ins().iadd_imm(owners, 1);
+                    this.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
+                    this.builder
+                        .ins()
+                        .store(MemFlags::new(), next, ptr, -HEADER);
+                });
+                self.null()
+            }
+            BufferOp::Release => {
+                let is_heap = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::SignedGreaterThan, owners, 0);
+                let heap_bb = self.builder.create_block();
+                let done_bb = self.builder.create_block();
+                let released = self.builder.append_block_param(done_bb, types::I8);
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                self.builder
+                    .ins()
+                    .brif(is_heap, heap_bb, &[], done_bb, &[zero]);
+
+                self.builder.seal_block(heap_bb);
+                self.builder.switch_to_block(heap_bb);
+                let next = self.builder.ins().iadd_imm(owners, -1);
+                self.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), next, ptr, -HEADER);
+                let is_zero = self.builder.ins().icmp_imm(IntCC::Equal, next, 0);
+                self.builder.ins().jump(done_bb, &[is_zero]);
+
+                self.builder.seal_block(done_bb);
+                self.builder.switch_to_block(done_bb);
+                released
+            }
             _ => unreachable!("expected an ownership operation"),
-        };
-        let next = self.builder.ins().iadd_imm(owners, delta);
-        self.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
-        self.builder
-            .ins()
-            .store(MemFlags::new(), next, ptr, -HEADER);
-        if op == BufferOp::Release {
-            self.builder.ins().icmp_imm(IntCC::Equal, next, 0)
-        } else {
-            self.null()
         }
     }
 
@@ -150,10 +251,21 @@ impl FunctionTranslator<'_> {
                 .builder
                 .ins()
                 .iconst(types::I64, i64::from(layout.size))),
-            (BufferOp::Copy, [dest, src, count]) => {
+            (BufferOp::Copy, [dest, dest_offset, src, src_offset, count]) => {
+                let dest_bytes = self.bytes(*dest_offset, &layout);
+                let src_bytes = self.bytes(*src_offset, &layout);
                 let bytes = self.bytes(*count, &layout);
-                self.builder
-                    .call_memcpy(self.module.target_config(), *dest, *src, bytes);
+                let nonempty = self.builder.ins().icmp_imm(IntCC::NotEqual, *count, 0);
+                self.emit_if(nonempty, |this| {
+                    let dest_addr = this.builder.ins().iadd(*dest, dest_bytes);
+                    let src_addr = this.builder.ins().iadd(*src, src_bytes);
+                    this.builder.call_memcpy(
+                        this.module.target_config(),
+                        dest_addr,
+                        src_addr,
+                        bytes,
+                    );
+                });
                 Ok(self.null())
             }
             (BufferOp::CheckRange, [start, end, limit]) => {
@@ -224,7 +336,11 @@ impl FunctionTranslator<'_> {
         let element = def.borrow().types[&Symbol::intern("Element")];
         let item = self.layouts.value(&element, self.store)?;
         let count = self.builder.ins().iconst(types::I64, items.len() as i64);
-        let ptr = self.buffer(count, &item, expr.span)?;
+        let ptr = if items.is_empty() {
+            self.empty_buffer(expr.span)?
+        } else {
+            self.buffer(count, &item, expr.span)?
+        };
         for (i, expr) in items.iter().enumerate() {
             let value = self.translate_expr(expr)?;
             let addr = self
@@ -243,23 +359,7 @@ impl FunctionTranslator<'_> {
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let count = self.builder.ins().iconst(types::I64, bytes.len() as i64);
-        let ptr = self.buffer(count, &Layout::scalar(types::I8), expr.span)?;
-        if !bytes.is_empty() {
-            let id = self
-                .module
-                .declare_anonymous_data(false, false)
-                .map_err(module_error(expr.span))?;
-            let mut data = DataDescription::new();
-            data.define(bytes.into());
-            self.module
-                .define_data(id, &data)
-                .map_err(module_error(expr.span))?;
-            let global = self.module.declare_data_in_func(id, self.builder.func);
-            let src = self.builder.ins().global_value(self.ptr_type, global);
-            let size = self.builder.ins().iconst(self.ptr_type, bytes.len() as i64);
-            self.builder
-                .call_memcpy(self.module.target_config(), ptr, src, size);
-        }
+        let ptr = self.immortal_buffer(bytes, expr.span)?;
         self.finish_array(expr, &layout, ptr, count)
     }
 

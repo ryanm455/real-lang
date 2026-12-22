@@ -97,20 +97,20 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         fn trial() {
             let value = "capture";
             let f = take_snapshot(value);
-            counts(2, 0);
+            counts(1, 0);
             if true {
                 let copy = f;
                 ret;
             }
         }
         trial();
-        counts(2, 2);
+        counts(1, 1);
 
         fn make(n: Int) -> fn(Int) -> Int {
             ret fn(x) { ret x + n; };
         }
         let answer = make(5)(9);
-        counts(3, 3);
+        counts(2, 2);
 
         struct Token: Drop {
             let payload: String;
@@ -128,20 +128,20 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         fn run_callbacks() -> String {
             let f = conditional_capture("captured");
             let copy = f;
-            counts(5, 3);
+            counts(3, 2);
             let first = f(true);
-            counts(6, 4);
+            counts(3, 2);
             let second = copy(false);
-            counts(7, 5);
+            counts(3, 2);
             ret second;
         }
         fn observe_result() {
             let output = run_callbacks();
-            counts(7, 6);
+            counts(3, 3);
             print(output);
         }
         observe_result();
-        counts(7, 7);
+        counts(3, 3);
     "#,
         b"captured\n",
     );

@@ -26,24 +26,29 @@ struct File: Drop {
     pub fn readText(mut self: Self) -> Result<String, IOError> {
         if Builtin_fileIsNull(self.handle) { ret Result.err(IOError.closed()); }
         if self.writable { ret Result.err(IOError.wrongMode()); }
-        ret match Builtin_textInput(self.handle, false) {
-            ok(value) => Result.ok(match value {some(text) => text, none => ""}),
-            err(error) => Result.err(error),
-        };
+        let mut data: Array<Builtin.UInt8> = [];
+        while true {
+            if data.count == data.reserved {
+                let mut next = data.reserved * 2;
+                if next < data.count + 4096 { next = data.count + 4096; }
+                data.reserve(next);
+            }
+            let avail = data.reserved - data.count;
+            let n = new Int { value: Builtin.io_read_at(self.handle, data.storage, data.count.value, avail.value) };
+            if n < 0 { ret Result.err(IOError.readFailed()); }
+            if n == 0 { break; }
+            data.count = data.count + n;
+        }
+        if !Builtin_validInputUtf8(data) { ret Result.err(IOError.invalidUtf8()); }
+        ret Result.ok(new String { bytes: data });
     }
 
     pub fn writeText(mut self: Self, text: String) -> Result<Int, IOError> {
         if Builtin_fileIsNull(self.handle) { ret Result.err(IOError.closed()); }
         if !self.writable { ret Result.err(IOError.wrongMode()); }
-        let mut index = 0;
-        while index < text.len() {
-            let written = new Bool { value: Builtin.io_write_byte(self.handle, text.bytes[index]) };
-            if !written {
-                ret Result.err(IOError.writeFailed());
-            }
-            index = index + 1;
-        }
-        ret Result.ok(index);
+        let written = new Bool { value: Builtin.io_write_bytes(self.handle, text.bytes.storage, text.len().value) };
+        if !written { ret Result.err(IOError.writeFailed()); }
+        ret Result.ok(text.len());
     }
 
     pub fn close(mut self: Self) -> Result<FileClosed, IOError> {
@@ -61,8 +66,28 @@ struct File: Drop {
     }
 }
 
+// Raw byte values are 0..255, with -1 for clean EOF and -2 for an I/O error.
 fn readLine() -> Result<String?, IOError> {
-    ret Builtin_textInput(Builtin.io_null(), true);
+    let mut data: Array<Builtin.UInt8> = [];
+    let mut stoppedAtNewline = false;
+    while true {
+        let raw = Builtin.io_stdin_byte();
+        let byte = new Int { value: raw };
+        if byte == -2 { ret Result.err(IOError.readFailed()); }
+        if byte == -1 { break; }
+        if byte == 10 {
+            stoppedAtNewline = true;
+            break;
+        }
+        data.append(Builtin.int_to_byte(raw));
+    }
+    if data.len() == 0 && !stoppedAtNewline { ret Result.ok(Optional.none()); }
+    if stoppedAtNewline && data.len() > 0 {
+        let last = new Int { value: Builtin.byte_to_int(data[data.len() - 1]) };
+        if last == 13 { data.count = data.count - 1; }
+    }
+    if !Builtin_validInputUtf8(data) { ret Result.err(IOError.invalidUtf8()); }
+    ret Result.ok(Optional.some(new String { bytes: data }));
 }
 
 fn Builtin_fileIsNull(handle: Builtin.RawPointer) -> Bool {
@@ -83,34 +108,6 @@ fn Builtin_openTextFile(path: String, writable: Bool) -> Result<File, IOError> {
     let handle = Builtin.io_open(filename.storage, modeBytes.storage);
     if Builtin_fileIsNull(handle) { ret Result.err(IOError.openFailed()); }
     ret Result.ok(new File {handle: handle, writable: writable});
-}
-
-// Raw byte values are 0..255, with -1 for clean EOF and -2 for an I/O error.
-fn Builtin_textInput(handle: Builtin.RawPointer, line: Bool) -> Result<String?, IOError> {
-    let mut data: Array<Builtin.UInt8> = [];
-    let mut stoppedAtNewline = false;
-    while true {
-        let raw = if Builtin_fileIsNull(handle) {
-            Builtin.io_stdin_byte()
-        } else {
-            Builtin.io_file_byte(handle)
-        };
-        let byte = new Int { value: raw };
-        if byte == -2 { ret Result.err(IOError.readFailed()); }
-        if byte == -1 { break; }
-        if line && byte == 10 {
-            stoppedAtNewline = true;
-            break;
-        }
-        data.append(Builtin.int_to_byte(raw));
-    }
-    if data.len() == 0 && !stoppedAtNewline { ret Result.ok(Optional.none()); }
-    if stoppedAtNewline && data.len() > 0 {
-        let last = new Int { value: Builtin.byte_to_int(data[data.len() - 1]) };
-        if last == 13 { data.count = data.count - 1; }
-    }
-    if !Builtin_validInputUtf8(data) { ret Result.err(IOError.invalidUtf8()); }
-    ret Result.ok(Optional.some(new String {bytes: data}));
 }
 
 fn Builtin_validInputUtf8(data: Array<Builtin.UInt8>) -> Bool {

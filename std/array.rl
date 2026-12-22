@@ -27,7 +27,7 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
             }
         } else {
             // Relocate live elements without dropping them, or bitwise copy trivial elements.
-            Builtin.copy::<T>(data, self.storage, self.count);
+            Builtin.copy::<T>(data, 0, self.storage, 0, self.count);
         }
         if Builtin.release::<T>(self.storage) { Builtin.free::<T>(self.storage); }
         self.storage = data;
@@ -35,8 +35,14 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
     }
 
     pub fn append(mut self: Self, consuming item: T) {
-        let index = self.count;
-        self.insert(index, item);
+        let mut next = self.reserved;
+        if self.count == next {
+            next = self.reserved * 2;
+            if next <= self.reserved { next = self.count + 1; }
+        }
+        self.reserve(next);
+        Builtin.initialize::<T>(self.storage, self.count, self.reserved, item);
+        self.count = self.count + 1;
     }
 
     pub fn insert(mut self: Self, index: Int, consuming item: T) {
@@ -123,6 +129,7 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
     // Each callback receives a borrowed item, including non-Copyable elements.
     pub fn map<U>(self: Self, transform: fn(T) -> U) -> Array<U> {
         let mut output: Array<U> = [];
+        if self.len() > 0 { output.reserve(self.len()); }
         let mut index = 0;
         while index < self.len() {
             output.append(transform(self[index]));
@@ -156,12 +163,19 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
 
         pub fn slice(self: Self, start: Int, end: Int) -> Array<T> {
             Builtin.checkRange::<T>(start, end, self.count);
+            let length = end - start;
+            if length == 0 { ret []; }
             let mut result: Array<T> = [];
-            result.reserve(end - start);
-            let mut index = start;
-            while index < end {
-                result.append(self[index]);
-                index = index + 1;
+            result.reserve(length);
+            if !Builtin.needsDrop::<T>() {
+                Builtin.copy::<T>(result.storage, 0, self.storage, start, length);
+                result.count = length;
+            } else {
+                let mut index = start;
+                while index < end {
+                    result.append(self[index]);
+                    index = index + 1;
+                }
             }
             ret result;
         }

@@ -14,15 +14,14 @@ struct Dictionary<K: Equatable + Hashable + Copyable, V> {
 
     pub fn Builtin_probe(self: Self, key: K) -> Int {
         let capacity = self.Builtin_slots.len();
-        let mut slot = key.hash() % capacity;
-        if slot < 0 { slot = slot + capacity; }
+        let mask = capacity - 1;
+        let mut slot = key.hash().bitAnd(mask);
         let mut remaining = capacity;
         while remaining > 0 {
             let index = self.Builtin_slots[slot];
             if index < 0 { ret slot; }
             if self.Builtin_keys[index] == key { ret slot; }
-            slot = slot + 1;
-            if slot == capacity { slot = 0; }
+            slot = (slot + 1).bitAnd(mask);
             remaining = remaining - 1;
         }
         // Growth always leaves empty buckets. Fail through a checked index
@@ -40,9 +39,14 @@ struct Dictionary<K: Equatable + Hashable + Copyable, V> {
                 empty = empty + 1;
             }
         }
+        let mask = capacity - 1;
+        let count = self.len();
         let mut index = 0;
-        while index < self.len() {
-            let slot = self.Builtin_probe(self.Builtin_keys[index]);
+        while index < count {
+            let mut slot = self.Builtin_keys[index].hash().bitAnd(mask);
+            while self.Builtin_slots[slot] >= 0 {
+                slot = (slot + 1).bitAnd(mask);
+            }
             self.Builtin_slots[slot] = index;
             index = index + 1;
         }
@@ -72,13 +76,39 @@ struct Dictionary<K: Equatable + Hashable + Copyable, V> {
     }
 
     pub fn remove(mut self: Self, key: K) -> V? {
-        let index = self.Builtin_slots[self.Builtin_probe(key)];
+        let hole_start = self.Builtin_probe(key);
+        let index = self.Builtin_slots[hole_start];
         if index < 0 { ret Optional.none(); }
         let value = self.Builtin_values.remove(index);
         self.Builtin_keys.remove(index);
-        // Removal shifts dense indices and must not leave probe-chain gaps.
+        self.Builtin_slots[hole_start] = -1;
         let capacity = self.Builtin_slots.len();
-        self.Builtin_rehash(capacity);
+        if index < self.len() {
+            let mut s = 0;
+            while s < capacity {
+                let entry = self.Builtin_slots[s];
+                if entry > index {
+                    self.Builtin_slots[s] = entry - 1;
+                }
+                s = s + 1;
+            }
+        }
+        // Backward-shift deletion preserves probe-chain invariants without a full rehash.
+        let mask = capacity - 1;
+        let mut hole = hole_start;
+        let mut cursor = (hole + 1).bitAnd(mask);
+        while true {
+            let candidate = self.Builtin_slots[cursor];
+            if candidate < 0 { break; }
+            let home = self.Builtin_keys[candidate].hash().bitAnd(mask);
+            // Move candidate into hole iff hole lies in [home, cursor) cyclically.
+            if (hole - home).bitAnd(mask) < (cursor - home).bitAnd(mask) {
+                self.Builtin_slots[hole] = candidate;
+                self.Builtin_slots[cursor] = -1;
+                hole = cursor;
+            }
+            cursor = (cursor + 1).bitAnd(mask);
+        }
         ret Optional.some(value);
     }
 

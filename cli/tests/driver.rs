@@ -136,15 +136,15 @@ fn edit() {
     xs.reserve(12);
     let mut ys = xs;
     let saved = ys[0];
-    counts(3, 1);
+    counts(2, 1);
     ys[0] = "changed";
-    counts(5, 1);
+    counts(3, 1);
     xs.append(saved);
     ys[1] = first;
-    counts(5, 1);
+    counts(3, 1);
 }
 edit();
-counts(5, 5);
+counts(3, 3);
 "#,
     );
 }
@@ -160,17 +160,17 @@ fn run() {
     let mut b = a;
     let t = (a, b, a.title);
     let u = t;
-    counts(2, 0);
+    counts(1, 0);
     b.values.append(2);
     b.title = b.title;
-    counts(3, 0);
+    counts(2, 0);
     let mut entries = [t, u];
     let snapshot = entries;
     entries[0] = entries[1];
-    counts(5, 0);
+    counts(4, 0);
 }
 run();
-counts(5, 5);
+counts(4, 4);
 "#,
     );
 }

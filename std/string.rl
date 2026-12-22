@@ -13,12 +13,10 @@ struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable, H
         if self.len() == 0 { ret other; }
         if other.len() == 0 { ret self; }
         let mut data = self.bytes;
-        data.reserve(self.len() + other.len());
-        let mut i = 0;
-        while i < other.len() {
-            data.append(other.bytes[i]);
-            i = i + 1;
-        }
+        let total = self.len() + other.len();
+        data.reserve(total);
+        Builtin.copy::<Builtin.UInt8>(data.storage, self.len(), other.bytes.storage, 0, other.len());
+        data.count = total;
         ret new String { bytes: data };
     }
 
@@ -73,12 +71,12 @@ struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable, H
     pub fn >(self: Self, other: Self) -> Bool { ret self.compare(other) > 0; }
     pub fn >=(self: Self, other: Self) -> Bool { ret self.compare(other) >= 0; }
 
-    // Bounded non-cryptographic hash over the same UTF-8 bytes as equality.
+    // Division-free 64-bit FNV-1a hash over the same UTF-8 bytes as equality.
     pub fn hash(self: Self) -> Int {
-        let mut value = 0;
+        let mut value = 1469598103934665603;
         let mut index = 0;
         while index < self.len() {
-            value = (value * 131 + self.byte(index)) % 2147483647;
+            value = value.bitXor(self.byte(index)) * 1099511628211;
             index = index + 1;
         }
         ret value;
