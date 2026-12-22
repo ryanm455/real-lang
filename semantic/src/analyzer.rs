@@ -740,6 +740,19 @@ impl Analyzer {
                         stmt.span,
                     )]);
                 };
+                if matches!(target.get_kind(&self.type_store), TypeKind::Unknown) {
+                    // An anonymous closure without a contextual result learns
+                    // it from its first return, then checks later returns normally.
+                    let inferred = if let Some(expr) = value {
+                        self.analyze_expr(expr, resolving);
+                        self.default_unresolved_in_expr(expr);
+                        expr.ty
+                    } else {
+                        Type::new(self.type_store.add(TypeKind::Nil), stmt.span)
+                    };
+                    self.return_type = Some(inferred);
+                    return Ok(());
+                }
                 let mismatch = if let Some(expr) = value {
                     self.analyze_expected(expr, target, resolving);
                     if matches!(expr.ty.get_kind(&self.type_store), TypeKind::Invalid)
@@ -819,8 +832,17 @@ impl Analyzer {
                 for stmt in f.borrow_mut().body.iter_mut() {
                     self.analyze_stmt(stmt, resolving)?;
                 }
-                self.return_type = enclosing;
-                self.default_unresolved_literals(&mut f.borrow_mut().body);
+                let inferred = std::mem::replace(&mut self.return_type, enclosing).unwrap();
+                let mut f = f.borrow_mut();
+                if matches!(result.get_kind(&self.type_store), TypeKind::Unknown) {
+                    f.prototype.ty =
+                        if matches!(inferred.get_kind(&self.type_store), TypeKind::Unknown) {
+                            Type::new(self.type_store.add(TypeKind::Nil), f.prototype.ty.span)
+                        } else {
+                            self.argument_type(inferred)
+                        };
+                }
+                self.default_unresolved_literals(&mut f.body);
 
                 self.symbol_table.exit_scope();
             }
@@ -931,13 +953,6 @@ impl Analyzer {
                         expr,
                     );
                     return &expr.ty;
-                }
-                {
-                    let mut f = function.borrow_mut();
-                    if f.prototype.ty.get_kind(&self.type_store) == &TypeKind::Unknown {
-                        let id = self.type_store.add(TypeKind::Nil);
-                        f.prototype.ty = Type::new(id, f.prototype.ty.span);
-                    }
                 }
                 let outer_symbols = self.symbol_table.clone();
                 let outer_return = self.return_type;
@@ -1149,7 +1164,8 @@ impl Analyzer {
                     }
                     return &expr.ty;
                 }
-                let analyzed = match self.specialize_call(call_expr, expr.span, resolving) {
+                let analyzed = match self.specialize_call(call_expr, expr.ty, expr.span, resolving)
+                {
                     Ok(analyzed) => analyzed,
                     Err(error) => {
                         self.errors.push(error);
@@ -1573,7 +1589,17 @@ impl Analyzer {
             return;
         }
         if let ExprKind::Call(call) = &mut expr.kind {
-            self.provide_call_context(call, target);
+            if matches!(call.callee.kind, ExprKind::Access(..)) {
+                // The receiver must be resolved before looking up its method
+                // template, but the expected result is already available.
+                expr.ty = Type::new(
+                    self.type_store
+                        .add(target.get_kind(&self.type_store).clone()),
+                    expr.span,
+                );
+            } else {
+                self.provide_call_context(call, target);
+            }
         }
         if let (ExprKind::Tuple(values), TypeKind::Tuple(types)) =
             (&mut expr.kind, target.get_kind(&self.type_store).clone())

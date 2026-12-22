@@ -594,6 +594,28 @@ alias. An alias whose structure exposes a function type parameter (for example
 `Bag<T>`) can participate in generic argument inference. The compiler does not
 infer arguments by reversing associated type projections. Use the original type
 name in a `new` expression.
+## Higher-order Array methods
+
+`values.map(transform)` returns a new array in input order, and its element
+type can differ from the original array's.
+`values.filter(predicate)` yields the retained values in that same order;
+it is available for `Copyable` elements because it copies them into the result.
+`values.reduce(initial, combine)` combines left to right and returns the
+initial value unchanged if the input is empty. The initial value is consumed.
+
+Callbacks borrow their inputs. `map` and `reduce` can traverse a borrowed
+array of move-only elements as long as the callbacks do not move them.
+None of the callbacks runs for empty input. A named function or a `fn`
+expression can be used as a callback.
+
+```real-lang
+let values = [1, 2, 3];
+let doubled = values.map(fn(value) { ret value * 2; });
+let large = doubled.filter(fn(value) { ret value > 2; });
+let total = large.reduce(0, fn(acc, value) { ret acc + value; });
+print(total);
+```
+
 ## Function values
 
 A named, non-generic function with borrowed parameters can be used as a
@@ -612,8 +634,10 @@ Capturing local functions are currently callable by name only. This initial
 callable ABI does not erase mutable or consuming argument modes into a
 borrowed-parameter type.
 
-An anonymous closure uses the same callable type. When the expected type is
-known, the compiler supplies omitted parameter and result annotations.
+An anonymous closure uses the same callable type. When argument and result
+types are known from context, the compiler supplies omitted annotations.
+If the result is not known, it is inferred from the first return and later
+returns must match; a closure with no return produces `Nil`.
 
 ```real-lang
 fn incrementBy(amount: Int) -> fn(Int) -> Int {

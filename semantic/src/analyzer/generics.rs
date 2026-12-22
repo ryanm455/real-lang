@@ -786,6 +786,7 @@ impl Analyzer {
     pub(super) fn specialize_call(
         &mut self,
         call: &mut CallExpr,
+        expected: Type,
         span: SimpleSpan,
         resolving: &mut HashSet<Symbol>,
     ) -> Result<HashSet<usize>, Located<SemanticError>> {
@@ -840,8 +841,16 @@ impl Analyzer {
             args
         } else {
             let mut inferred = HashMap::new();
+            if !matches!(
+                expected.get_kind(&self.type_store),
+                TypeKind::Unknown | TypeKind::Invalid
+            ) {
+                self.infer_from(proto.ty, expected, &mut inferred);
+            }
             for (index, ((_, pattern), arg)) in proto.args.iter().zip(&mut call.args).enumerate() {
-                if !self.mentions_parameter(pattern.get_id(), params) {
+                if !self.mentions_parameter(pattern.get_id(), params)
+                    || matches!(arg.kind, ExprKind::Closure(_))
+                {
                     continue;
                 }
                 if analyzed.insert(index) {
@@ -862,6 +871,44 @@ impl Analyzer {
                     && !inferred.contains_key(name)
                 {
                     self.default_unresolved_in_expr(arg);
+                    self.infer_from(*pattern, arg.ty, &mut inferred);
+                }
+            }
+            // Infer from ordinary arguments first, then use those types to
+            // check lambdas. Their results may fix still-unknown parameters.
+            for (index, ((_, pattern), arg)) in proto.args.iter().zip(&mut call.args).enumerate() {
+                if !self.mentions_parameter(pattern.get_id(), params) {
+                    continue;
+                }
+                let ExprKind::Closure(closure) = &arg.kind else {
+                    continue;
+                };
+                let concrete = self.substitute_type(
+                    pattern,
+                    &inferred.iter().map(|(&name, ty)| (name, ty)).collect(),
+                );
+                if let TypeKind::Callable(inputs, output) =
+                    concrete.get_kind(&self.type_store).clone()
+                {
+                    let mut closure = closure.borrow_mut();
+                    let span = concrete.span;
+                    let mut supply = |slot: &mut Type, id| {
+                        if matches!(slot.get_kind(&self.type_store), TypeKind::Unknown)
+                            && !self.mentions_parameter(id, params)
+                        {
+                            let target = Type::new(id, span);
+                            self.resolve_type(&target, &None, resolving);
+                            *slot = self.argument_type(target);
+                        }
+                    };
+                    for ((_, ty), id) in closure.prototype.args.iter_mut().zip(inputs) {
+                        supply(ty, id);
+                    }
+                    supply(&mut closure.prototype.ty, output);
+                }
+                self.analyze_expr(arg, resolving);
+                analyzed.insert(index);
+                if !matches!(arg.ty.get_kind(&self.type_store), TypeKind::Invalid) {
                     self.infer_from(*pattern, arg.ty, &mut inferred);
                 }
             }
