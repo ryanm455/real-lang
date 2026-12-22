@@ -20,6 +20,15 @@ fn strings_and_interpolation_print_exact_utf8_without_a_fixture() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn greet_adults_filters_by_age_and_prints_exact_utf8() {
+    assert_stdout(
+        include_str!("../../examples/greet-users.rl"),
+        "Hello, Ada!\nHello, Zoë!\n",
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn temporary_arguments_live_through_the_call_and_drop_in_reverse_order() {
     assert_stdout(
         include_str!("fixtures/temporaries.rl"),

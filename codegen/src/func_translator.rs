@@ -11,11 +11,16 @@ use syntax::ast;
 use crate::*;
 use errors::{CodegenError, FileId, Located, SimpleSpan};
 
+struct LoopTargets {
+    exit: Block,
+    next: Block,
+}
+
 pub(crate) struct FunctionTranslator<'a> {
     module: &'a mut ObjectModule,
     builder: FunctionBuilder<'a>,
     value_env: ValueEnv,
-    loop_env: Vec<Block>,
+    loop_env: Vec<LoopTargets>,
     fn_env: &'a FuncEnv,
     global_vars: &'a GlobalVars,
     store: &'a TypeStorage,
@@ -114,13 +119,8 @@ impl<'a> FunctionTranslator<'a> {
                 inc,
                 body,
             } => self.translate_for(init, cond, inc, body),
-            ast::StmtKind::Break => self.translate_break(),
-            ast::StmtKind::Continue => Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: "Continue statement not supported".to_string(),
-                },
-                decl.span,
-            )),
+            ast::StmtKind::Break => self.translate_loop_jump(true, decl.span),
+            ast::StmtKind::Continue => self.translate_loop_jump(false, decl.span),
             ast::StmtKind::VarDecl(var_name, _, _, value) => self.translate_let(
                 var_name,
                 value.as_ref().ok_or_else(|| {
@@ -201,12 +201,9 @@ impl<'a> FunctionTranslator<'a> {
             ast::ExprKind::Access(lvalue, field) => self.translate_field_access(lvalue, field),
             ast::ExprKind::Index(lvalue, index) => self.translate_index(lvalue, index),
             ast::ExprKind::Array(items) => self.array_literal(expr, items),
-            ast::ExprKind::Ternary { .. } => Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: "Ternary expressions not supported".to_string(),
-                },
-                expr.span,
-            )),
+            ast::ExprKind::Ternary { cond, then, r#else } => {
+                self.translate_conditional(expr, cond, then, r#else)
+            }
             i => Err(Located::new(
                 CodegenError::UnsupportedOperation {
                     message: format!("Unsupported expression: {:?}", i),
@@ -591,7 +588,7 @@ impl<'a> FunctionTranslator<'a> {
     fn translate_while(
         &mut self,
         cond: &ast::Expr,
-        body: &Vec<ast::Stmt>,
+        body: &[ast::Stmt],
     ) -> Result<(), Located<CodegenError>> {
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
@@ -603,13 +600,17 @@ impl<'a> FunctionTranslator<'a> {
         let cond = self.translate_expr(cond)?;
         self.builder.ins().brif(cond, body_bb, &[], end_bb, &[]);
 
-        self.loop_env.push(end_bb);
+        self.loop_env.push(LoopTargets {
+            exit: end_bb,
+            next: header_bb,
+        });
         self.builder.seal_block(body_bb);
         self.builder.switch_to_block(body_bb);
-
+        self.value_env.enter_scope();
         for decl in body {
             self.translate_decl(decl)?;
         }
+        self.value_env.exit_scope();
 
         if !self.terminated() {
             self.builder.ins().jump(header_bb, &[]);
@@ -628,11 +629,12 @@ impl<'a> FunctionTranslator<'a> {
         init: &ast::Stmt,
         cond: &ast::Expr,
         inc: &ast::Expr,
-        body: &Vec<ast::Stmt>,
+        body: &[ast::Stmt],
     ) -> Result<(), Located<CodegenError>> {
         self.value_env.enter_scope();
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
+        let increment_bb = self.builder.create_block();
         let end_bb = self.builder.create_block();
 
         self.translate_decl(init)?;
@@ -645,19 +647,28 @@ impl<'a> FunctionTranslator<'a> {
 
         self.builder.ins().brif(cond_, body_bb, &[], end_bb, &[]);
 
-        self.loop_env.push(end_bb);
+        self.loop_env.push(LoopTargets {
+            exit: end_bb,
+            next: increment_bb,
+        });
         self.builder.seal_block(body_bb);
         self.builder.switch_to_block(body_bb);
-
+        self.value_env.enter_scope();
         for decl in body {
             self.translate_decl(decl)?;
         }
+        self.value_env.exit_scope();
 
         if !self.terminated() {
+            self.builder.ins().jump(increment_bb, &[]);
+        }
+        self.loop_env.pop();
+        self.builder.seal_block(increment_bb);
+        self.builder.switch_to_block(increment_bb);
+        if !self.builder.is_unreachable() {
             self.translate_expr(inc)?;
             self.builder.ins().jump(header_bb, &[]);
         }
-        self.loop_env.pop();
 
         self.builder.seal_block(header_bb);
         self.builder.seal_block(end_bb);
@@ -684,22 +695,57 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_break(&mut self) -> Result<(), Located<CodegenError>> {
-        let end_bb = self.loop_env.last().ok_or_else(|| {
+    fn translate_loop_jump(
+        &mut self,
+        exit: bool,
+        span: SimpleSpan,
+    ) -> Result<(), Located<CodegenError>> {
+        let targets = self.loop_env.last().ok_or_else(|| {
             Located::new(
                 CodegenError::UnsupportedOperation {
-                    message: "Break statement outside of loop".to_string(),
+                    message: "Loop jump outside a loop".to_string(),
                 },
-                SimpleSpan::new(0, 0, self.file_id),
+                span,
             )
         })?;
-        self.builder.ins().jump(*end_bb, &[]);
-
-        let new_bb = self.builder.create_block();
-        self.builder.seal_block(new_bb);
-        self.builder.switch_to_block(new_bb);
-
+        self.builder
+            .ins()
+            .jump(if exit { targets.exit } else { targets.next }, &[]);
         Ok(())
+    }
+
+    fn translate_conditional(
+        &mut self,
+        expr: &ast::Expr,
+        cond: &ast::Expr,
+        then: &ast::Expr,
+        other: &ast::Expr,
+    ) -> Result<Value, Located<CodegenError>> {
+        let layout = self.layouts.get(&expr.ty, self.store)?;
+        let slot = (layout.size > 0).then(|| self.allocate(&layout));
+        let then_bb = self.builder.create_block();
+        let else_bb = self.builder.create_block();
+        let end_bb = self.builder.create_block();
+        let condition = self.translate_expr(cond)?;
+        self.builder
+            .ins()
+            .brif(condition, then_bb, &[], else_bb, &[]);
+        for (block, arm) in [(then_bb, then), (else_bb, other)] {
+            self.builder.seal_block(block);
+            self.builder.switch_to_block(block);
+            let value = self.translate_expr(arm)?;
+            if let Some(slot) = slot {
+                self.write_at(slot, value, &layout);
+            }
+            self.builder.ins().jump(end_bb, &[]);
+        }
+        self.builder.seal_block(end_bb);
+        self.builder.switch_to_block(end_bb);
+        Ok(if let Some(slot) = slot {
+            self.read_at(slot, &layout)
+        } else {
+            self.null()
+        })
     }
 
     fn translate_logical_expr(
@@ -711,14 +757,16 @@ impl<'a> FunctionTranslator<'a> {
         let b1 = self.builder.create_block();
         let merge_bb = self.builder.create_block();
 
-        let merge_param = self.builder.append_block_param(merge_bb, self.ptr_type);
-
         let lhs_value = self.translate_expr(lhs)?;
+        let value_type = self.builder.func.dfg.value_type(lhs_value);
+        let merge_param = self.builder.append_block_param(merge_bb, value_type);
+        // Real's Bool is a single-field scalar wrapper around Builtin.Bool.
+        let truth = lhs_value;
 
         let cond = if is_and {
-            self.builder.ins().icmp_imm(IntCC::Equal, lhs_value, 0)
+            truth
         } else {
-            self.builder.ins().icmp_imm(IntCC::NotEqual, lhs_value, 0)
+            self.builder.ins().icmp_imm(IntCC::Equal, truth, 0)
         };
 
         self.builder

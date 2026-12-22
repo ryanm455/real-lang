@@ -24,7 +24,10 @@ extern {
         "if" => Token::If,
         "else" => Token::Else,
         "while" => Token::While,
+        "break" => Token::Break,
+        "continue" => Token::Continue,
         "for" => Token::For,
+        "in" => Token::In,
         "ret" => Token::Ret,
         "enum" => Token::Enum,
         "case" => Token::Case,
@@ -100,6 +103,7 @@ TopLevelStmt: Stmt = {
     TopLevelPrototypeStmt,
     TypeStmt,
     VarDecl,
+    LoopJump,
     WhileStmt,
     ForStmt,
     IfStmt,
@@ -113,6 +117,7 @@ Stmt: Stmt = {
     TypeStmt,
     VarDecl,
     ReturnStmt,
+    LoopJump,
     WhileStmt,
     ForStmt,
     IfStmt,
@@ -379,6 +384,11 @@ ReturnStmt: Stmt = {
     <start:@L> "ret" <expr:Expr?> ";" <end:@R> => Stmt { kind: StmtKind::Return(expr), span: SimpleSpan::new(start, end, file_id) },
 };
 
+LoopJump: Stmt = {
+    <start:@L> "break" ";" <end:@R> => Stmt::new(StmtKind::Break, SimpleSpan::new(start, end, file_id)),
+    <start:@L> "continue" ";" <end:@R> => Stmt::new(StmtKind::Continue, SimpleSpan::new(start, end, file_id)),
+};
+
 WhileStmt: Stmt = {
     <start:@L> "while" <cond:Expr> "{" <body: Stmt*> "}" <end:@R> => {
        Stmt { kind: StmtKind::While(cond, body), span: SimpleSpan::new(start, end, file_id) }
@@ -386,6 +396,11 @@ WhileStmt: Stmt = {
 };
 
 ForStmt: Stmt = {
+
+    <start:@L> "for" <binding:Ident> "in" <source:Expr> "{" <body:Stmt*> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Stmt::for_in(binding, source, body, span, type_store)
+    },
     <start:@L> "for" <init:VarDecl> <cond:Expr> ";" <inc:Expr> "{" <body: Stmt*> "}" <end:@R> => {
         Stmt {
             kind: StmtKind::For {
@@ -504,6 +519,12 @@ MatchArm: MatchArm = {
 };
 
 PrimaryExpr: Expr = {
+    <start:@L> "if" <cond:Expr> "{" <then:Expr> "}" "else" "{" <other:Expr> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        Expr::new(ExprKind::Ternary {
+            cond: Box::new(cond), then: Box::new(then), r#else: Box::new(other),
+        }, Type::new(type_store.add(TypeKind::Unknown), span), span)
+    },
     <start:@L> "match" <consume:"consuming"?> <subject:Expr> "{" <arms:Comma<MatchArm>> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Expr::new(ExprKind::Match(MatchExpr { subject: Box::new(subject), consuming: consume.is_some(), arms }),

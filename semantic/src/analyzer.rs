@@ -934,29 +934,17 @@ impl Analyzer {
                 body,
             } => {
                 self.symbol_table.enter_scope();
-                // Pass 1 for for-loop scope
                 self.register_names(init);
-                for stmt in body.iter() {
-                    self.register_names(stmt);
-                }
-
-                // Pass 2 for for-loop scope
                 self.populate_members(init, resolving);
-                for stmt in body.iter() {
-                    self.populate_members(stmt, resolving);
-                }
-
-                // Pass 3 for for-loop scope
-                self.analyze_stmt(init, resolving)?;
-                self.analyze_expr(cond, resolving);
-                self.analyze_expr(inc, resolving);
-                self.convert_condition(cond);
-                for stmt in body.iter_mut() {
-                    self.analyze_stmt(stmt, resolving)?;
-                }
-                self.default_unresolved_literals(body);
-
+                let result = (|| {
+                    self.analyze_stmt(init, resolving)?;
+                    self.analyze_expr(cond, resolving);
+                    self.analyze_expr(inc, resolving);
+                    self.convert_condition(cond);
+                    self.do_analysis(body, resolving)
+                })();
                 self.symbol_table.exit_scope();
+                result?;
             }
             StmtKind::Return(value) => {
                 let Some(target) = self.return_type else {
@@ -1201,6 +1189,11 @@ impl Analyzer {
                     self.analyze_expected(&mut op.rhs, op.lhs.ty, resolving);
                     self.coerce_expr_error(&mut op.rhs, &op.lhs.ty);
                     self.type_store.set(expr.ty.get_id(), op.lhs.ty.get_id());
+                } else if matches!(op.op, BinOp::And | BinOp::Or) {
+                    self.convert_condition(&mut op.lhs);
+                    self.analyze_expr(&mut op.rhs, resolving);
+                    self.convert_condition(&mut op.rhs);
+                    self.type_store.set(expr.ty.get_id(), op.lhs.ty.get_id());
                 } else {
                     self.analyze_expr(&mut op.rhs, resolving);
                     let method = match self.operator(op, expr.span) {
@@ -1347,21 +1340,20 @@ impl Analyzer {
             }
             ExprKind::Ternary { cond, then, r#else } => {
                 self.analyze_expr(cond, resolving);
-                let then_ty = self.analyze_expr(then, resolving);
-                let else_ty = self.analyze_expr(r#else, resolving);
-                if !self.type_store.equivalent(
-                    then_ty.get_kind(&self.type_store),
-                    else_ty.get_kind(&self.type_store),
-                ) {
-                    self.errors.push(Located::new(
-                        SemanticError::TypeMismatch {
-                            expected: format!("{}", then_ty.get_kind(&self.type_store)),
-                            found: format!("{}", else_ty.get_kind(&self.type_store)),
-                        },
-                        expr.span,
-                    ));
+                self.convert_condition(cond);
+                let expected = expr.ty;
+                if matches!(expected.get_kind(&self.type_store), TypeKind::Unknown) {
+                    self.analyze_expr(then, resolving);
+                    self.default_unresolved_in_expr(then);
+                    self.analyze_expected(r#else, then.ty, resolving);
+                    self.coerce_expr_error(r#else, &then.ty);
+                    self.type_store.set(expr.ty.get_id(), then.ty.get_id());
+                } else {
+                    self.analyze_expected(then, expected, resolving);
+                    self.analyze_expected(r#else, expected, resolving);
+                    self.coerce_expr_error(then, &expected);
+                    self.coerce_expr_error(r#else, &expected);
                 }
-                self.type_store.set(expr.ty.get_id(), then_ty.get_id());
             }
             ExprKind::Array(items) => {
                 match self.array_literal(items, expr.ty, expr.span, resolving) {
@@ -1639,8 +1631,10 @@ impl Analyzer {
 
     // Supply generic arguments before the initializer's literals default.
     fn provide_context(&mut self, expr: &mut Expr, target: Type) {
-        if matches!(expr.kind, ExprKind::Match(_) | ExprKind::Array(_))
-            || self.enum_call(expr).is_some()
+        if matches!(
+            expr.kind,
+            ExprKind::Match(_) | ExprKind::Array(_) | ExprKind::Ternary { .. }
+        ) || self.enum_call(expr).is_some()
         {
             expr.ty = Type::new(
                 self.type_store

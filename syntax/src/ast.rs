@@ -243,6 +243,64 @@ pub struct Function {
     pub body: Vec<Stmt>,
 }
 
+impl Stmt {
+    /// Lower a for-in to ordinary calls and a scoped while. The compiler-only
+    /// iterator binding cannot collide with a name written in source.
+    pub fn for_in(
+        binding: Symbol,
+        source: Expr,
+        body: Vec<Stmt>,
+        span: SimpleSpan,
+        types: &mut TypeStorage,
+    ) -> Self {
+        let state = Symbol::intern(&format!("$for_iter_{}", span.start));
+        let source_span = source.span;
+        let create = Self::iterator_call("Builtin_iteratorFor", source, types);
+        let init = Self::inferred_binding(state, true, create, source_span, types);
+        let state_expr = Expr::variable(state, source_span, types);
+        let condition = Self::iterator_call("Builtin_iteratorHasNext", state_expr, types);
+        let state_expr = Expr::variable(state, source_span, types);
+        let next = Self::iterator_call("Builtin_iteratorNext", state_expr, types);
+        let bind = Self::inferred_binding(binding, false, next, span, types);
+        let mut loop_body = vec![bind];
+        loop_body.extend(body);
+        let loop_stmt = Self::new(StmtKind::While(condition, loop_body), span);
+        let cond = Expr::new(
+            ExprKind::Literal(Literal::Bool(true)),
+            Type::new(
+                types.add(TypeKind::Builtin(crate::ty::BuiltinType::Bool)),
+                span,
+            ),
+            span,
+        );
+        Self::new(
+            StmtKind::If {
+                cond,
+                body: vec![init, loop_stmt],
+                r#else: None,
+            },
+            span,
+        )
+    }
+
+    fn iterator_call(name: &str, argument: Expr, types: &mut TypeStorage) -> Expr {
+        let span = argument.span;
+        let func = Expr::variable(Symbol::intern(name), span, types);
+        Expr::call(func, None, vec![argument], span, types)
+    }
+
+    fn inferred_binding(
+        name: Symbol,
+        mutable: bool,
+        value: Expr,
+        span: SimpleSpan,
+        types: &mut TypeStorage,
+    ) -> Stmt {
+        let ty = Type::new(types.add(TypeKind::Unknown), span);
+        Self::new(StmtKind::VarDecl(name, mutable, ty, Some(value)), span)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum StmtKind {
     If {

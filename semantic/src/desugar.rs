@@ -210,7 +210,7 @@ impl Desugarer {
             }
             ExprKind::BinOp(BinOpExpr {
                 lhs,
-                op: ast::BinOp::Assign,
+                op: op @ (ast::BinOp::Assign | ast::BinOp::And | ast::BinOp::Or),
                 rhs,
             }) => {
                 let lhs = self.desugar_expr(*lhs)?;
@@ -219,7 +219,7 @@ impl Desugarer {
                 Ok(Expr {
                     kind: ExprKind::BinOp(BinOpExpr {
                         lhs: Box::new(lhs),
-                        op: ast::BinOp::Assign,
+                        op,
                         rhs: Box::new(rhs),
                     }),
                     ty: expr.ty,
@@ -309,7 +309,13 @@ impl Desugarer {
                 span: expr.span,
             }),
             ExprKind::Ternary { cond, then, r#else } => {
-                let cond = self.desugar_expr(*cond)?;
+                let cond_span = cond.span;
+                let bool_id = self.type_store.add(TypeKind::Builtin(BuiltinType::Bool));
+                let cond = self.desugar_expr(Expr::new(
+                    ExprKind::Access(cond, Symbol::intern("value")),
+                    Type::new(bool_id, cond_span),
+                    cond_span,
+                ))?;
                 let then = self.desugar_expr(*then)?;
                 let r#else = self.desugar_expr(*r#else)?;
                 Ok(Expr {

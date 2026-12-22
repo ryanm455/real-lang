@@ -19,6 +19,22 @@ protocol Collection {
     fn [](self: Self, index: Int) -> Element;
 }
 
+// hasNext must not advance the iterator. next consumes one element and
+// may only be called after hasNext returns true on the same state.
+protocol Iterator {
+    type Element;
+
+    fn hasNext(self: Self) -> Bool;
+    fn next(mut self: Self) -> Element;
+}
+
+protocol Iterable {
+    type Element;
+    type Iter;
+
+    fn makeIterator(self: Self) -> Iter;
+}
+
 protocol Drop {
     fn drop(self: Self) -> Nil;
 }

@@ -1,6 +1,7 @@
 // A buffer owns its first count initialized slots. Shared buffers are read-only.
 struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
     type Element = T;
+    type Iter = ArrayIterator<T>;
     let mut storage: Builtin.RawPointer;
     let mut count: Int;
     let mut reserved: Int;
@@ -81,6 +82,12 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
                 }
             }
             Builtin.free::<T>(self.storage);
+        }
+    }
+
+    impl Iterable where T: Copyable {
+        pub fn makeIterator(self: Self) -> Iter {
+            ret new ArrayIterator::<T> { array: self.clone(), index: 0 };
         }
     }
 

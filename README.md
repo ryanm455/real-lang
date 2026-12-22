@@ -16,6 +16,8 @@ cargo run -p cli -- --emit-ir examples/array.rl -o /tmp/real-array
 /tmp/real-array
 cargo run -p cli -- examples/greeting.rl -o /tmp/real-greeting
 /tmp/real-greeting
+cargo run -p cli -- examples/greet-users.rl -o /tmp/real-greet-users
+/tmp/real-greet-users
 ```
 
 The [greeting example](examples/greeting.rl) prints `Hello, Zoë (29)!` using [string interpolation and print](SYNTAX.md#strings-interpolation-and-output). The [enum example](examples/enums.rl) handles a missing name with `String?` and `match`. Other examples cover [generic structs](examples/box.rl), [protocol constraints](examples/read.rl), [copyability bounds](examples/copyable.rl), [associated types](examples/collection.rl), [multi-field values](examples/pair.rl), [copying structs](examples/copy.rl) or [owned arrays](examples/array.rl).
@@ -27,6 +29,13 @@ extended.append(43);
 ```
 
 `numbers` still contains two elements. Both arrays share storage until `extended.append(43)` requests a writable buffer. See [arrays and strings](SYNTAX.md#arrays-and-strings) for ownership rules and limits.
+
+The [user-list example](examples/greet-users.rl) runs the same `for-in` loop over an empty array and a list of users. It skips Lin (17), includes Zoë (18), and prints these lines without a C fixture:
+
+```text
+Hello, Ada!
+Hello, Zoë!
+```
 
 ## Testing
 
@@ -46,9 +55,9 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Roadmap
 
-Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. Next up is [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13), which supports [iteration](https://github.com/ryanm455/real-lang/issues/14).
+Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. The runnable greeting builds on [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13) and [iteration](https://github.com/ryanm455/real-lang/issues/14).
 
-**Next runnable milestone** — compile a program that loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
+**Runnable milestone** — [greet-users.rl](examples/greet-users.rl) loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
 
 | Order | Milestone | What it enables |
 | --- | --- | --- |
@@ -56,7 +65,7 @@ Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for 
 | 2 ✓ | [Equatable, Comparable and Describable](https://github.com/ryanm455/real-lang/issues/10) | Compare and describe values in generic code |
 | 3 ✓ | [Strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11) | Print formatted output without a C fixture |
 | 4 ✓ | [Enums, optionals and pattern matching](https://github.com/ryanm455/real-lang/issues/12) | Represent missing values and check every case |
-| 5 | [Iterators, ranges and for-in loops](https://github.com/ryanm455/real-lang/issues/14) | Traverse standard and user-defined collections |
+| 5 ✓ | [Iterators, ranges and for-in loops](https://github.com/ryanm455/real-lang/issues/14) | Traverse standard and user-defined collections |
 | 6 | [Array operations](https://github.com/ryanm455/real-lang/issues/15) | Search, insert, remove, pop and slice |
 | 7 | [Closures and higher-order functions](https://github.com/ryanm455/real-lang/issues/16) | Use map, filter and reduce |
 | 8 | [Hashable, Dictionary and Set](https://github.com/ryanm455/real-lang/issues/17) | Look up values by key and track membership |

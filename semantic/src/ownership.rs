@@ -24,6 +24,8 @@ struct Ownership<'a> {
     store: &'a mut TypeStorage,
     bindings: Vec<Binding>,
     captures: usize,
+    // Header state and lexical depth for the innermost jump target.
+    loops: Vec<Vec<Binding>>,
     // Live only while evaluating a call's arguments. A projection borrows
     // its entire root, so growth cannot invalidate an outstanding element.
     loans: Vec<(usize, ParamMode)>,
@@ -34,6 +36,7 @@ pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
         store,
         bindings: vec![],
         captures: 0,
+        loops: vec![],
         loans: vec![],
     }
     .block(ast)?;
@@ -339,6 +342,7 @@ impl Ownership<'_> {
                 | ExprKind::Tuple(_)
                 | ExprKind::Array(_)
                 | ExprKind::Match(_)
+                | ExprKind::Ternary { .. }
         ) && !self.borrowed_result(expr)
     }
 
@@ -410,6 +414,14 @@ impl Ownership<'_> {
                 *name = b.local;
             }
             ExprKind::Match(m) => self.match_expr(m, span)?,
+            ExprKind::Ternary { cond, then, r#else } => {
+                self.expr(cond, false)?;
+                let before = self.bindings.clone();
+                self.expr(then, true)?;
+                let then_state = std::mem::replace(&mut self.bindings, before);
+                self.expr(r#else, true)?;
+                self.merge(&then_state, span)?;
+            }
             ExprKind::Call(call) => {
                 if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store)
                     && f.name.as_str() == "drop"
@@ -459,7 +471,13 @@ impl Ownership<'_> {
                     }
                 }
                 self.expr(&mut op.lhs, false)?;
-                self.expr(&mut op.rhs, false)?;
+                if matches!(op.op, BinOp::And | BinOp::Or) {
+                    let skipped = self.bindings.clone();
+                    self.expr(&mut op.rhs, false)?;
+                    self.merge(&skipped, span)?;
+                } else {
+                    self.expr(&mut op.rhs, false)?;
+                }
             }
             ExprKind::Index(a, b) => {
                 self.expr(a, false)?;
@@ -575,9 +593,13 @@ impl Ownership<'_> {
     }
 
     fn loop_body(&mut self, cond: &mut Expr, body: &mut Vec<Stmt>, span: SimpleSpan) -> Result<()> {
-        self.expr(cond, false)?;
         let before = self.bindings.clone();
-        if !self.block(body)? {
+        self.expr(cond, false)?;
+        self.merge(&before, span)?;
+        self.loops.push(before.clone());
+        let terminates = self.block(body)?;
+        self.loops.pop();
+        if !terminates {
             self.merge(&before, span)?;
         }
         self.bindings = before;
@@ -650,6 +672,7 @@ impl Ownership<'_> {
                         store: self.store,
                         bindings,
                         captures: self.bindings.len(),
+                        loops: vec![],
                         loans: vec![],
                     };
                     let returns = function.block(&mut f.body)?;
@@ -714,6 +737,20 @@ impl Ownership<'_> {
                         }
                     }
                 }
+                StmtKind::Break | StmtKind::Continue => {
+                    let keyword = if matches!(stmt.kind, StmtKind::Break) {
+                        "break"
+                    } else {
+                        "continue"
+                    };
+                    let header = self
+                        .loops
+                        .last()
+                        .ok_or_else(|| invalid(stmt.span, format!("{keyword} outside a loop")))?;
+                    self.merge(header, stmt.span)?;
+                    self.cleanup(header.len(), body)?;
+                    returns = true;
+                }
                 StmtKind::If { .. } => returns = self.branch(&mut stmt)?,
                 StmtKind::While(cond, inner) => self.loop_body(cond, inner, stmt.span)?,
                 StmtKind::For {
@@ -744,7 +781,9 @@ impl Ownership<'_> {
                         mutable: *mutable,
                         moved: None,
                     });
+                    let before = self.bindings.clone();
                     self.expr(inc, false)?;
+                    self.merge(&before, inc.span)?;
                     self.loop_body(cond, inner, stmt.span)?;
                     self.bindings.pop();
                 }

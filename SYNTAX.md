@@ -27,6 +27,19 @@ Use `let` for a binding. The annotation after the name gives the expected type. 
 
 Type names are case-sensitive. The bundled [Int](std/int.rl) defines integer arithmetic and comparisons. [Bool](std/bool.rl) defines equality and inequality. An operator token in the grammar alone does not guarantee an implementation for a given type.
 
+### Loop exits and conditional values
+
+`break;` exits the nearest loop. `continue;` starts its next iteration:
+a `while` checks its condition again, while a three-part `for` runs its
+increment first. Locals in the scopes being exited are destroyed in reverse
+declaration order before either jump.
+
+Write `if ready { 42 } else { 0 }` to select a value. Both arms must be
+expressions of the same type (or convert to the expected type), and only
+the selected arm runs. This does not change the statement form of `if`.
+`a && b` skips `b` when `a` is false, and `a || b` skips `b` when
+`a` is true. Both operands are checked as `Bool`.
+
 ## Generic structs
 
 ```real-lang
@@ -318,7 +331,38 @@ An array containing a unique resource moves on assignment. You can borrow an ele
 
 `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
 
-### Strings, interpolation and output
+### Iteration
+
+```real-lang
+for item in [10, 20, 30] {
+    print(item);
+}
+
+for index in range(0, 3) {
+    print(index);
+}
+```
+
+`range(start, end)` visits the integers from `start` up to but not including
+`end`. If `end <= start`, iteration is empty. The for-in source is evaluated
+once. The loop's immutable binding owns the value yielded for that iteration and
+is not visible after the loop. Nested loops get independent iterator state.
+
+`Array<T>` supports iteration when `T: Copyable`. Iteration takes a copy-on-write
+snapshot of the array and copies each element as it is yielded. The original
+array remains usable; mutating it in the body does not change what this loop
+visits. Borrowed or consuming traversal of move-only array elements is not
+supported by this interface.
+
+A custom `Iterable` declares `Element` and `Iter` and makes an owned iterator
+with `makeIterator()`. Its `Iterator` declares the yielded `Element` and provides
+read-only `hasNext()` and mutating `next()`. The loop calls `next()` once per
+successful `hasNext()`; calling it after exhaustion is outside the iterator
+contract. Custom iterators can yield owned move-only values if their implementation
+can produce one without moving a field out of a borrow. Generic traversal declares
+the iterator constraint explicitly, as in `C: Iterable<Iter: Iterator>`.
+
+## Strings, interpolation and output
 
 ```real-lang
 let name = "Zoë";
