@@ -162,10 +162,20 @@ fn cannot_move_borrowed_parameter() {
 }
 
 #[test]
-fn rejects_conditional_move() {
+fn a_maybe_moved_resource_cannot_be_used_until_reinitialized() {
     check(
-        "fn bad(flag: Bool) { let x = new Resource { id: 1 }; if flag { let y = x; } }",
+        "fn bad(flag: Bool) { let x = new Resource { id: 1 }; if flag { let y = x; } observe(x.id); }",
         "moved on only some paths",
+        false,
+    );
+    check(
+        "fn bad(flag: Bool) { let x = new Resource { id: 1 }; while flag { let y = x; break; } observe(x.id); }",
+        "moved on only some paths",
+        false,
+    );
+    check(
+        "fn bad(flag: Bool) { let x = new Resource { id: 1 }; while flag { let y = x; continue; } }",
+        "loop back edge",
         false,
     );
 }
@@ -555,6 +565,234 @@ fn associated_copy_bound_rejects_a_unique_array_element() {
     check(
         "fn first<C: Collection<Element: Copyable>>(xs:C) -> C.Element { ret xs[0]; } let items = [new Resource {id:1}]; let r = first(items);",
         "Copyable required by C.Element",
+        false,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn disjoint_mutable_fields_can_be_passed_together_and_still_drop_once() {
+    check(
+        r#"
+struct Pair { let mut left: Resource; let mut right: Resource; }
+struct Outer { let mut pair: Pair; }
+fn change(mut first: Resource, mut second: Resource) {
+    first = new Resource { id: 3 };
+    second = new Resource { id: 4 };
+}
+fn run() {
+    let mut state = new Outer {
+        pair: new Pair { left: new Resource {id:1}, right: new Resource {id:2} }
+    };
+    change(state.pair.left, state.pair.right);
+    observe(state.pair.left.id);
+    observe(state.pair.right.id);
+}
+run();
+"#,
+        "drop1 drop2 read3 read4 drop4 drop3",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn borrowing_an_array_element_does_not_block_a_sibling_array_mutation() {
+    check(
+        r#"
+struct Pair { let mut left: Array<Resource>; let right: Array<Resource>; }
+fn append(mut target: Array<Resource>, existing: Resource) {
+    target.append(new Resource { id: existing.id + 10 });
+}
+fn run() {
+    let mut state = new Pair {
+        left: [new Resource { id: 1 }], right: [new Resource { id: 2 }]
+    };
+    append(state.left, state.right[0]);
+    observe(state.left[1].id);
+}
+run();
+"#,
+        "read12 drop2 drop12 drop1",
+        true,
+    );
+}
+
+#[test]
+fn overlapping_fields_and_borrows_of_the_same_buffer_stay_rejected() {
+    for source in [
+        r#"
+struct Inner { let mut left: Resource; let mut right: Resource; }
+struct Outer { let mut pair: Inner; }
+fn inspect(mut whole: Inner, part: Resource) {}
+let mut value = new Outer {
+    pair: new Inner {left: new Resource {id:1}, right: new Resource {id:2}}
+};
+inspect(value.pair, value.pair.left);
+"#,
+        r#"
+struct Outer { let mut array: Array<Resource>; }
+fn inspect(mut whole: Array<Resource>, part: Resource) {}
+let mut value = new Outer {array: [new Resource {id:1}]};
+inspect(value.array, value.array[0]);
+"#,
+    ] {
+        check(source, "Overlapping access", false);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn conditional_move_joins_cleanup_in_reverse_declaration_order() {
+    check(
+        r#"
+fn demo(flag: Bool) {
+    let original = new Resource {id:1};
+    if flag { let transferred = original; observe(transferred.id); }
+    observe(7);
+    let last = new Resource {id:2};
+}
+demo(true);
+demo(false);
+"#,
+        "read1 drop1 read7 drop2 read7 drop2 drop1",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reinitialization_and_return_drop_only_the_old_owner_if_live() {
+    check(
+        r#"
+fn choose(flag: Bool) -> Resource {
+    let mut result = new Resource {id:1};
+    if flag { let taken = result; observe(5); }
+    result = new Resource {id:2};
+    ret result;
+}
+fn demo(flag: Bool) {
+    let owned = choose(flag);
+    observe(owned.id);
+}
+demo(true);
+demo(false);
+"#,
+        "read5 drop1 read2 drop2 drop1 read2 drop2",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn loop_breaks_may_move_an_outer_owner_but_back_edges_restore_it() {
+    check(
+        r#"
+fn maybe(flag: Bool) {
+    let original = new Resource {id:1};
+    while flag { let taken = original; break; }
+    observe(7);
+}
+fn again() {
+    let mut state = new Resource {id:2};
+    let mut i = 0;
+    while i < 2 {
+        i = i + 1;
+        if i == 1 {
+            let old = state;
+            state = new Resource {id:3};
+            continue;
+        }
+        observe(state.id);
+    }
+}
+maybe(true);
+maybe(false);
+again();
+"#,
+        "drop1 read7 read7 drop1 drop2 read3 drop3",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn conditional_argument_evaluation_and_match_payloads_drop_exactly_once() {
+    check(
+        r#"
+fn useUp(consuming item: Resource) -> Bool { observe(item.id); ret true; }
+fn short(flag: Bool) {
+    let value = new Resource {id:1};
+    let result = flag && useUp(value);
+    observe(8);
+}
+enum Toggle { case on; case off; }
+fn arms(mode: Toggle) {
+    let value = new Resource {id:2};
+    let result = match mode { on => useUp(value), off => false };
+    observe(8);
+}
+fn payload(consuming opt: Resource?, flag: Bool) {
+    let result = match consuming opt {
+        some(value) => if flag { useUp(value) } else { false },
+        none => false
+    };
+    observe(8);
+}
+short(true); short(false);
+arms(Toggle.on()); arms(Toggle.off());
+payload(Optional.some(new Resource {id:3}), true);
+payload(Optional.some(new Resource {id:3}), false);
+"#,
+        "read1 drop1 read8 read8 drop1 read2 drop2 read8 read8 drop2 read3 drop3 read8 drop3 read8",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn conditional_cleanup_runs_after_the_return_expression_and_works_at_top_level() {
+    check(
+        r#"
+fn result() -> Int { observe(8); ret 2; }
+fn select(flag: Bool) -> Int {
+    let original = new Resource {id:1};
+    if flag { let moved = original; }
+    ret result();
+}
+observe(select(true));
+observe(select(false));
+let top = new Resource {id:3};
+if select(true) == 2 { let moved = top; }
+observe(9);
+"#,
+        "drop1 read8 read2 read8 drop1 read2 drop1 read8 drop3 read9",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn borrowed_temporary_lasts_through_the_call_and_no_longer() {
+    check(
+        r#"
+fn inspect(value: Resource) -> Int { observe(value.id); ret 4; }
+let result = inspect(new Resource {id:1});
+observe(result);
+"#,
+        "read1 drop1 read4",
+        true,
+    );
+}
+
+#[test]
+fn a_borrowed_subscript_result_needs_a_named_resource_owner() {
+    check(
+        r#"
+fn inspect(value: Resource) { observe(value.id); }
+inspect([new Resource {id:1}][0]);
+"#,
+        "Bind this temporary resource to a local",
         false,
     );
 }

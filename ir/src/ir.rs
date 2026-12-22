@@ -6,6 +6,7 @@ use symbols::interner::Symbol;
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrExprKind {
     Copy(Box<IrExpr>),
+    Sequence(Vec<IrExpr>, Box<IrExpr>),
     Temporary(Box<IrExpr>, Symbol, Vec<IrExpr>),
     Literal(syntax::ast::Literal),
     Variable(Symbol),
@@ -43,6 +44,13 @@ impl fmt::Display for IrExprKind {
         match self {
             IrExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             IrExprKind::Copy(value) => write!(f, "copy({value})"),
+            IrExprKind::Sequence(effects, value) => {
+                write!(f, "sequence(")?;
+                for effect in effects {
+                    write!(f, "{effect}; ")?;
+                }
+                write!(f, "{value})")
+            }
             IrExprKind::Literal(literal) => write!(f, "{}", literal),
             IrExprKind::Variable(symbol) => write!(f, "{}", symbol),
             IrExprKind::BinOpAssign(ir_expr, ir_expr1) => write!(f, "{} = {}", ir_expr, ir_expr1),

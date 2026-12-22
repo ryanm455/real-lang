@@ -182,7 +182,7 @@ impl Desugarer {
                 kind: ExprKind::Match(m.map_exprs(|e| self.desugar_expr(e))?),
                 ..expr
             }),
-            ExprKind::Temporary(..) | ExprKind::Copy(_) => {
+            ExprKind::Temporary(..) | ExprKind::Copy(_) | ExprKind::Sequence(..) => {
                 unreachable!("ownership lowering runs after desugaring")
             }
             ExprKind::StructInstantiation(struct_inst_expr) => self.desugar_struct_instantiation(
@@ -356,6 +356,15 @@ impl Desugarer {
                     ty: expr.ty,
                     span: expr.span,
                 })
+            }
+            ExprKind::Closure(f) => {
+                let mut fun = f.borrow_mut();
+                self.desugar(&mut fun.body)?;
+                drop(fun);
+                Ok(Expr::new(ExprKind::Closure(f), expr.ty, expr.span))
+            }
+            ExprKind::ClosureValue { .. } | ExprKind::DropClosure(_) => {
+                unreachable!("lowering-only closure node")
             }
             ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => Ok(expr),
             ExprKind::Tuple(exprs) => Ok(Expr {

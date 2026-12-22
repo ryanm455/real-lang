@@ -57,7 +57,7 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Roadmap
 
-Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status, dependencies and acceptance criteria. The first seven compiler issues and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. The runnable greeting builds on [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13) and [iteration](https://github.com/ryanm455/real-lang/issues/14).
+Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status and acceptance criteria. The runnable language milestones below and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. The runnable greeting builds on [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13) and [iteration](https://github.com/ryanm455/real-lang/issues/14).
 
 **Runnable milestone** — [greet-users.rl](examples/greet-users.rl) loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
 
@@ -68,18 +68,19 @@ Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for 
 | 3 ✓ | [Strings, interpolation and print](https://github.com/ryanm455/real-lang/issues/11) | Print formatted output without a C fixture |
 | 4 ✓ | [Enums, optionals and pattern matching](https://github.com/ryanm455/real-lang/issues/12) | Represent missing values and check every case |
 | 5 ✓ | [Iterators, ranges and for-in loops](https://github.com/ryanm455/real-lang/issues/14) | Traverse standard and user-defined collections |
-| 6 | [Array operations](https://github.com/ryanm455/real-lang/issues/15) | Search, insert, remove, pop and slice |
-| 7 | [Closures and higher-order functions](https://github.com/ryanm455/real-lang/issues/16) | Use map, filter and reduce |
-| 8 | [Hashable, Dictionary and Set](https://github.com/ryanm455/real-lang/issues/17) | Look up values by key and track membership |
-| 9 | [Result and recoverable errors](https://github.com/ryanm455/real-lang/issues/18) | Handle and propagate failures |
-| 10 | [Modules and imports](https://github.com/ryanm455/real-lang/issues/19) | Build multi-file programs |
+| 6 ✓ | [Array operations](https://github.com/ryanm455/real-lang/issues/15) | Search, insert, remove, pop and slice |
+| 7 ✓ | [Closures and higher-order functions](https://github.com/ryanm455/real-lang/issues/16) | Use map, filter and reduce |
+| 8 ✓ | [Hashable, Dictionary and Set](https://github.com/ryanm455/real-lang/issues/17) | Look up values by key and track membership |
+| 9 ✓ | [Result and recoverable errors](https://github.com/ryanm455/real-lang/issues/18) | Handle and propagate failures |
+| 10 ✓ | [Modules and imports](https://github.com/ryanm455/real-lang/issues/19) | Build multi-file programs |
 
 ### Supporting work
 
 - **Language** — [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13), [borrowing and cleanup](https://github.com/ryanm455/real-lang/issues/20), [generic type aliases](https://github.com/ryanm455/real-lang/issues/26).
 - **Standard library** — [numbers, booleans and math](https://github.com/ryanm455/real-lang/issues/21), [console input and file IO](https://github.com/ryanm455/real-lang/issues/24).
 - **Compiler** — [foreign calling conventions](https://github.com/ryanm455/real-lang/issues/22), [diagnostics, fuzzing and performance tests](https://github.com/ryanm455/real-lang/issues/23).
-- **Developer tools** — [packages, formatting, editor support, documentation and native tests](https://github.com/ryanm455/real-lang/issues/25).
+- **Developer tools** — [local packages](docs/PACKAGES.md), [public API documentation](docs/API_DOCUMENTATION.md), and [native language tests](https://github.com/ryanm455/real-lang/issues/33) are available in the source compiler.
+- **Deferred** — the [source formatter](https://github.com/ryanm455/real-lang/issues/30) and [language server/editor integration](https://github.com/ryanm455/real-lang/issues/31) remain follow-up work under the [tooling roadmap](https://github.com/ryanm455/real-lang/issues/25).
 
 When priorities change, update this overview and the GitHub checklist together. Record completion evidence on the individual issues.
 

@@ -124,12 +124,23 @@ impl Literal {
 pub enum ExprKind {
     /// Ownership lowering only. Evaluate once and retain each inline buffer.
     Copy(Box<Expr>),
+    /// Ownership lowering only. Execute drop-flag updates or cleanup, then
+    /// evaluate and yield the value.
+    Sequence(Vec<Expr>, Box<Expr>),
     /// A borrowed call argument. Bind the evaluated value until the call
     /// returns, then run its destructor expressions in order.
     Temporary(Box<Expr>, Symbol, Vec<Expr>),
     Literal(Literal),
     Variable(Symbol),
     FunctionValue(Symbol),
+    Closure(Rc<RefCell<Function>>),
+    ClosureValue {
+        function: Symbol,
+        captures: Vec<Expr>,
+        environment: Type,
+        destructor: Symbol,
+    },
+    DropClosure(Box<Expr>),
     Array(Vec<Expr>),
     Tuple(Vec<Expr>),
     UnaryOp(UnaryOpExpr),
@@ -408,8 +419,18 @@ impl fmt::Display for ExprKind {
             }
             ExprKind::Literal(literal) => write!(f, "{}", literal),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
+            ExprKind::Sequence(effects, value) => {
+                write!(f, "sequence(")?;
+                for effect in effects {
+                    write!(f, "{effect}; ")?;
+                }
+                write!(f, "{value})")
+            }
             ExprKind::Copy(value) => write!(f, "copy({value})"),
             ExprKind::FunctionValue(name) => write!(f, "{name}"),
+            ExprKind::Closure(..) => write!(f, "closure"),
+            ExprKind::ClosureValue { function, .. } => write!(f, "{function} with captures"),
+            ExprKind::DropClosure(value) => write!(f, "drop closure {value}"),
             ExprKind::Variable(symbol) => write!(f, "{}", symbol),
             ExprKind::Array(exprs) => write!(
                 f,

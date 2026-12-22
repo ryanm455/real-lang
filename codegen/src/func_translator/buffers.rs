@@ -5,10 +5,10 @@ use syntax::ty::BufferOp;
 
 // A single allocation holds an i64 owner count followed by aligned data.
 // All supported native element alignments are at most eight bytes.
-const HEADER: i32 = 8;
+pub(super) const HEADER: i32 = 8;
 
 impl FunctionTranslator<'_> {
-    fn allocator(
+    pub(super) fn allocator(
         &mut self,
         name: &str,
         arg: Value,
@@ -58,7 +58,7 @@ impl FunctionTranslator<'_> {
         }
     }
 
-    fn buffer(
+    pub(super) fn buffer(
         &mut self,
         count: Value,
         layout: &Layout,
@@ -79,6 +79,24 @@ impl FunctionTranslator<'_> {
     }
 
     fn retain_fields(&mut self, addr: Value, layout: &Layout) {
+        if layout.callable {
+            let ptr = self.builder.ins().load(
+                self.ptr_type,
+                MemFlags::new(),
+                addr,
+                self.ptr_type.bytes() as i32,
+            );
+            let retain = self.builder.create_block();
+            let done = self.builder.create_block();
+            self.builder.ins().brif(ptr, retain, &[], done, &[]);
+            self.builder.seal_block(retain);
+            self.builder.switch_to_block(retain);
+            self.buffer_ownership(BufferOp::Retain, ptr);
+            self.builder.ins().jump(done, &[]);
+            self.builder.seal_block(done);
+            self.builder.switch_to_block(done);
+            return;
+        }
         if let Some(offset) = layout.array_storage {
             let ptr = self
                 .builder
@@ -113,7 +131,7 @@ impl FunctionTranslator<'_> {
         }
     }
 
-    fn buffer_ownership(&mut self, op: BufferOp, ptr: Value) -> Value {
+    pub(super) fn buffer_ownership(&mut self, op: BufferOp, ptr: Value) -> Value {
         let owners = self
             .builder
             .ins()

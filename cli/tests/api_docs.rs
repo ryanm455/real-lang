@@ -153,3 +153,14 @@ fn docs_validate_visibility_without_writing_partial_output() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("hidden is private"));
     assert!(!tmp.path().join("API.md").exists());
 }
+
+#[test]
+fn docs_mode_cannot_be_combined_with_native_test_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = run(tmp.path(), &["--emit-docs", "test"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("cannot be combined with the test subcommand")
+    );
+}

@@ -1,7 +1,9 @@
 mod aliases;
 mod arrays;
+mod declarations;
 mod enums;
 mod generics;
+mod io;
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -14,7 +16,7 @@ use syntax::ast::{
 };
 use syntax::ty::{
     BuiltinType, CompositeType as SyntaxCompositeType, ConvertFunctionType, FunctionType,
-    LiteralType, ProtocolType, Type, TypeId, TypeKind,
+    LiteralType, Type, TypeId, TypeKind,
 };
 use syntax::type_provider::{ResolvedType, TypeStorage};
 
@@ -183,9 +185,12 @@ impl Analyzer {
         );
         let float_ty = self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
-        self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
+        let raw_pointer =
+            self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
+        self.add_io_builtins(raw_pointer, int64_ty, byte, bool_ty, &builtin_ty_rc);
         let void = self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
         self.add_builtin_method("write_byte", vec![("byte", byte)], void, &builtin_ty_rc);
+        self.add_builtin_method("test_fail", vec![], void, &builtin_ty_rc);
 
         for (names, result) in [
             (
@@ -413,296 +418,6 @@ impl Analyzer {
         self.symbol_table.exit_scope();
 
         Ok(())
-    }
-
-    fn register_scope_names(
-        &mut self,
-        statements: &[Stmt],
-    ) -> Result<(), Vec<Located<SemanticError>>> {
-        let mut declarations = HashSet::new();
-        for stmt in statements {
-            let name = match &stmt.kind {
-                StmtKind::Struct(def) => Some(def.name),
-                StmtKind::Protocol(def) => Some(def.name),
-                StmtKind::Type(_, (name, _), _) => Some(*name),
-                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
-                _ => None,
-            };
-            if let Some(name) = name
-                && !declarations.insert(name)
-            {
-                return Err(vec![Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Duplicate declaration of {name}"),
-                    },
-                    stmt.span,
-                )]);
-            }
-            self.register_names(stmt);
-        }
-        Ok(())
-    }
-
-    fn register_names(&mut self, stmt: &Stmt) {
-        if let StmtKind::Struct(def) = &stmt.kind {
-            let mut cases = HashSet::new();
-            for case in &def.cases {
-                if !cases.insert(case) || cases.len() > 256 {
-                    self.errors.push(Located::new(
-                        SemanticError::InvalidTypeDeclaration {
-                            message: if cases.len() > 256 {
-                                "Enums support at most 256 cases".into()
-                            } else {
-                                format!("Duplicate case {case}")
-                            },
-                        },
-                        stmt.span,
-                    ));
-                    break;
-                }
-            }
-        }
-
-        match &stmt.kind {
-            StmtKind::Type(_, (name, target), params) => {
-                let binding = self.declare_alias(*name, params, *target, None, stmt.span);
-                self.symbol_table.add_symbol(*name, binding);
-            }
-            StmtKind::Prototype(p) => {
-                let p = p.borrow();
-                let p_ty_rc = Rc::new(p.function_type(None));
-                self.symbol_table.add_symbol(
-                    p.name,
-                    Type::new(self.type_store.add(TypeKind::Function(p_ty_rc)), p.ty.span),
-                );
-            }
-            StmtKind::Fn(f) => {
-                let f = f.borrow();
-                let fn_ty_rc: Rc<FunctionType> = Rc::new(f.prototype.function_type(None));
-                self.symbol_table.add_symbol(
-                    f.prototype.name,
-                    Type::new(
-                        self.type_store.add(TypeKind::Function(fn_ty_rc)),
-                        f.prototype.ty.span,
-                    ),
-                );
-            }
-            StmtKind::Struct(uncomp_composite_ty) => {
-                let composite_type_def: Rc<RefCell<SyntaxCompositeType>> =
-                    Rc::new(RefCell::new(uncomp_composite_ty.clone().into()));
-
-                self.symbol_table.add_symbol(
-                    uncomp_composite_ty.name,
-                    Type::new(
-                        self.type_store
-                            .add(TypeKind::CompositeDefinition(composite_type_def.clone())),
-                        stmt.span,
-                    ),
-                );
-            }
-            StmtKind::Protocol(uncomp_protocol) => {
-                let mut seen = HashSet::new();
-                for name in &uncomp_protocol.associated_types {
-                    if !seen.insert(name) {
-                        self.errors.push(Located::new(
-                            SemanticError::InvalidTypeDeclaration {
-                                message: format!("Duplicate associated type {name}"),
-                            },
-                            stmt.span,
-                        ));
-                    }
-                }
-                let protocol_def: Rc<RefCell<ProtocolType>> =
-                    Rc::new(RefCell::new(uncomp_protocol.clone().into()));
-
-                self.symbol_table.add_symbol(
-                    uncomp_protocol.name,
-                    Type::new(
-                        self.type_store
-                            .add(TypeKind::Protocol(protocol_def.clone())),
-                        stmt.span,
-                    ),
-                );
-            }
-            _ => (),
-        }
-    }
-
-    fn resolve_signature(&mut self, prototype: &Prototype, resolving: &mut HashSet<Symbol>) {
-        if prototype.is_extern
-            && prototype
-                .modes
-                .iter()
-                .any(|mode| *mode != syntax::ast::ParamMode::Borrow)
-        {
-            self.errors.push(Located::new(
-                SemanticError::InvalidPrototype {
-                    message: "External functions only support borrowed parameters".into(),
-                },
-                prototype.ty.span,
-            ));
-        }
-        for (_, ty) in &prototype.args {
-            self.resolve_type(ty, &None, resolving);
-        }
-        self.resolve_type(&prototype.ty, &None, resolving);
-    }
-
-    fn register_struct_types(&mut self, stmt: &Stmt) {
-        let StmtKind::Struct(uncomp_ty) = &stmt.kind else {
-            return;
-        };
-        let ty = self.symbol_table.lookup(&uncomp_ty.name).unwrap();
-        let TypeKind::CompositeDefinition(cp) = ty.get_kind(&self.type_store) else {
-            return;
-        };
-        // Register witnesses before resolving signatures, including forward references.
-        let cp = cp.clone();
-        let alias_scope = uncomp_ty
-            .body
-            .iter()
-            .any(|member| matches!(member.kind, StmtKind::Type(..)))
-            .then(|| Rc::new(self.symbol_table.clone()));
-        for member in &uncomp_ty.body {
-            if let StmtKind::Type(_, (name, target), params) = &member.kind {
-                let binding =
-                    self.declare_alias(*name, params, *target, Some(cp.clone()), member.span);
-                self.aliases.get_mut(&binding.get_id()).unwrap().scope = alias_scope.clone();
-                if cp.borrow_mut().types.insert(*name, binding).is_some() {
-                    self.errors.push(Located::new(
-                        SemanticError::InvalidTypeDeclaration {
-                            message: format!("Duplicate associated type {name}"),
-                        },
-                        member.span,
-                    ));
-                }
-            }
-        }
-        for conformance in &uncomp_ty.conformances {
-            if conformance.as_str() == "Copyable" {
-                self.errors.push(Located::new(SemanticError::InvalidTypeDeclaration {
-                    message: "Copyable is inferred from stored fields and cannot be declared explicitly".into(),
-                }, stmt.span));
-                continue;
-            }
-            if let Some(proto_ty) = self.symbol_table.lookup(conformance) {
-                if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store).clone() {
-                    cp.borrow_mut().conformances.push(protocol);
-                } else {
-                    self.errors.push(Located::new(
-                        SemanticError::NotAProtocol {
-                            name: conformance.to_string(),
-                        },
-                        stmt.span,
-                    ));
-                }
-            } else {
-                self.errors.push(Located::new(
-                    SemanticError::ProtocolNotFound {
-                        name: conformance.to_string(),
-                    },
-                    stmt.span,
-                ));
-            }
-        }
-    }
-
-    // A signature may refer to a struct whose fields have not been resolved
-    // yet. Structural constraints must see the entire declaration group.
-    fn populate_declarations(
-        &mut self,
-        statements: &[Stmt],
-        resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Vec<Located<SemanticError>>> {
-        self.deferred_copy_checks = Some(Vec::new());
-        for stmt in statements {
-            self.populate_members(stmt, resolving);
-        }
-        for (parameter, arg, span) in self.deferred_copy_checks.take().unwrap() {
-            self.check_copy_bound(parameter, arg, span)
-                .map_err(|e| vec![e])?;
-        }
-        Ok(())
-    }
-
-    fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
-        match &stmt.kind {
-            StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, resolving),
-            StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), resolving),
-            StmtKind::Struct(uncomp_ty) => {
-                let Some(TypeKind::CompositeDefinition(cp)) = self
-                    .symbol_table
-                    .lookup(&uncomp_ty.name)
-                    .map(|ty| ty.get_kind(&self.type_store).clone())
-                else {
-                    self.errors.push(Located::new(
-                        SemanticError::Redeclaration {
-                            name: uncomp_ty.name.to_string(),
-                        },
-                        stmt.span,
-                    ));
-                    return;
-                };
-
-                for stmt in &uncomp_ty.body {
-                    match &stmt.kind {
-                        StmtKind::VarDecl(field_name, is_mut, field_ty, _) => {
-                            self.resolve_type(field_ty, &Some(cp.clone()), resolving);
-                            if !uncomp_ty.cases.is_empty()
-                                && matches!(field_ty.get_kind(&self.type_store), TypeKind::Nil)
-                            {
-                                self.errors.push(enums::invalid(
-                                    field_ty.span,
-                                    "Nil cannot be a payload. Declare a case without parentheses",
-                                ));
-                            }
-                            cp.borrow_mut()
-                                .fields
-                                .push((*field_name, *field_ty, *is_mut));
-                        }
-                        StmtKind::Fn(f) => {
-                            let method = f.borrow();
-                            for (_, param) in &method.prototype.args {
-                                self.resolve_type(param, &Some(cp.clone()), resolving);
-                            }
-                            if let Some((name, ty)) = method.prototype.args.first()
-                                && name.as_str() == "self"
-                                && !matches!(ty.get_kind(&self.type_store), TypeKind::CompositeDefinition(owner) if Rc::ptr_eq(owner,&cp))
-                            {
-                                self.errors.push(Located::new(
-                                    SemanticError::InvalidTypeDeclaration {
-                                        message: "Receiver type must match the enclosing struct"
-                                            .into(),
-                                    },
-                                    ty.span,
-                                ));
-                            }
-                            self.resolve_type(&method.prototype.ty, &Some(cp.clone()), resolving);
-
-                            let fn_ty = Rc::new(f.borrow().function_type(Some(cp.clone())));
-
-                            cp.borrow_mut()
-                                .methods
-                                .push((f.borrow().prototype.name, fn_ty));
-                        }
-                        StmtKind::Prototype(f) => {
-                            self.resolve_type(&f.borrow().ty, &Some(cp.clone()), resolving);
-
-                            let fn_ty = Rc::new(f.borrow().function_type(Some(cp.clone())));
-
-                            cp.borrow_mut().methods.push((f.borrow().name, fn_ty));
-                        }
-                        StmtKind::Type(_, (name, _), params) => {
-                            if params.is_empty() {
-                                self.resolve_member_type(&cp, *name, resolving);
-                            }
-                        }
-                        i => unreachable!("{}", i),
-                    }
-                }
-            }
-            _ => (),
-        }
     }
 
     // Resolving Self redirects a type ID. Never redirect the shared
@@ -1026,6 +741,19 @@ impl Analyzer {
                         stmt.span,
                     )]);
                 };
+                if matches!(target.get_kind(&self.type_store), TypeKind::Unknown) {
+                    // An anonymous closure without a contextual result learns
+                    // it from its first return, then checks later returns normally.
+                    let inferred = if let Some(expr) = value {
+                        self.analyze_expr(expr, resolving);
+                        self.default_unresolved_in_expr(expr);
+                        expr.ty
+                    } else {
+                        Type::new(self.type_store.add(TypeKind::Nil), stmt.span)
+                    };
+                    self.return_type = Some(inferred);
+                    return Ok(());
+                }
                 let mismatch = if let Some(expr) = value {
                     self.analyze_expected(expr, target, resolving);
                     if matches!(expr.ty.get_kind(&self.type_store), TypeKind::Invalid)
@@ -1105,8 +833,17 @@ impl Analyzer {
                 for stmt in f.borrow_mut().body.iter_mut() {
                     self.analyze_stmt(stmt, resolving)?;
                 }
-                self.return_type = enclosing;
-                self.default_unresolved_literals(&mut f.borrow_mut().body);
+                let inferred = std::mem::replace(&mut self.return_type, enclosing).unwrap();
+                let mut f = f.borrow_mut();
+                if matches!(result.get_kind(&self.type_store), TypeKind::Unknown) {
+                    f.prototype.ty =
+                        if matches!(inferred.get_kind(&self.type_store), TypeKind::Unknown) {
+                            Type::new(self.type_store.add(TypeKind::Nil), f.prototype.ty.span)
+                        } else {
+                            self.argument_type(inferred)
+                        };
+                }
+                self.default_unresolved_literals(&mut f.body);
 
                 self.symbol_table.exit_scope();
             }
@@ -1201,6 +938,45 @@ impl Analyzer {
             return &expr.ty;
         }
         match &mut expr.kind {
+            ExprKind::Closure(function) => {
+                let function = function.clone();
+                if function
+                    .borrow()
+                    .prototype
+                    .args
+                    .iter()
+                    .any(|(_, ty)| ty.get_kind(&self.type_store) == &TypeKind::Unknown)
+                {
+                    self.report_error_and_set_invalid(
+                        SemanticError::InvalidOperation {
+                            message: "Cannot infer closure parameters without an expected fn type; add type annotations".into(),
+                        },
+                        expr,
+                    );
+                    return &expr.ty;
+                }
+                let outer_symbols = self.symbol_table.clone();
+                let outer_return = self.return_type;
+                let result = self.analyze_stmt(
+                    &mut Stmt::new(StmtKind::Fn(function.clone()), expr.span),
+                    resolving,
+                );
+                self.symbol_table = outer_symbols;
+                self.return_type = outer_return;
+                if let Err(errors) = result {
+                    self.errors.extend(errors);
+                    let invalid = self.type_store.add(TypeKind::Invalid);
+                    self.type_store.set(expr.ty.get_id(), invalid);
+                    return &expr.ty;
+                }
+                let f = function.borrow();
+                let id = self.type_store.add(TypeKind::Callable(
+                    f.prototype.args.iter().map(|(_, ty)| ty.get_id()).collect(),
+                    f.prototype.ty.get_id(),
+                ));
+                self.type_store.set(expr.ty.get_id(), id);
+            }
+
             ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span, resolving) {
                 Ok(ty) => expr.ty = ty,
                 Err(err) => self.report_error_and_set_invalid(err.value, expr),
@@ -1389,7 +1165,8 @@ impl Analyzer {
                     }
                     return &expr.ty;
                 }
-                let analyzed = match self.specialize_call(call_expr, expr.span, resolving) {
+                let analyzed = match self.specialize_call(call_expr, expr.ty, expr.span, resolving)
+                {
                     Ok(analyzed) => analyzed,
                     Err(error) => {
                         self.errors.push(error);
@@ -1570,6 +1347,19 @@ impl Analyzer {
             self.report_error_and_set_invalid(
                 SemanticError::InvalidAccessExpression {
                     message: "Use match to access an enum payload".into(),
+                },
+                expr,
+            );
+            return;
+        }
+        if !self.can_access_file_storage(expr.span)
+            && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
+            && def.borrow().name.as_str() == "File"
+            && matches!(field_name.as_str(), "handle" | "writable")
+        {
+            self.report_error_and_set_invalid(
+                SemanticError::InvalidAccessExpression {
+                    message: "File storage is private".into(),
                 },
                 expr,
             );
@@ -1767,6 +1557,20 @@ impl Analyzer {
     }
 
     fn analyze_expected(&mut self, expr: &mut Expr, target: Type, resolving: &mut HashSet<Symbol>) {
+        if let ExprKind::Closure(f) = &expr.kind
+            && let TypeKind::Callable(params, ret) = target.get_kind(&self.type_store)
+        {
+            let mut f = f.borrow_mut();
+            for ((_, ty), &expected) in f.prototype.args.iter_mut().zip(params) {
+                if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                    *ty = Type::new(expected, ty.span);
+                }
+            }
+            if f.prototype.ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                f.prototype.ty = Type::new(*ret, f.prototype.ty.span);
+            }
+        }
+
         self.provide_context(expr, target);
         self.analyze_expr(expr, resolving);
     }
@@ -1786,7 +1590,17 @@ impl Analyzer {
             return;
         }
         if let ExprKind::Call(call) = &mut expr.kind {
-            self.provide_call_context(call, target);
+            if matches!(call.callee.kind, ExprKind::Access(..)) {
+                // The receiver must be resolved before looking up its method
+                // template, but the expected result is already available.
+                expr.ty = Type::new(
+                    self.type_store
+                        .add(target.get_kind(&self.type_store).clone()),
+                    expr.span,
+                );
+            } else {
+                self.provide_call_context(call, target);
+            }
         }
         if let (ExprKind::Tuple(values), TypeKind::Tuple(types)) =
             (&mut expr.kind, target.get_kind(&self.type_store).clone())
@@ -1869,6 +1683,12 @@ impl Analyzer {
             return Err(missing());
         };
         let base = base.clone();
+        if base.borrow().name.as_str() == "File" && !self.can_access_file_storage(span) {
+            return Err(enums::invalid(
+                span,
+                "Use File.openRead or File.openWrite to open a file",
+            ));
+        }
         enums::check_constructor(&base.borrow(), case, inst.fields.len(), span)?;
         let mut analyzed = HashSet::new();
         let mut seen = HashSet::new();
@@ -2229,6 +2049,16 @@ impl Analyzer {
         let mut new_expr = expr.clone();
         new_expr.ty = self.substitute_type(&expr.ty, substitution_map);
         new_expr.kind = match &expr.kind {
+            ExprKind::Closure(f) => {
+                let template = Stmt::new(StmtKind::Fn(f.clone()), expr.span);
+                let StmtKind::Fn(specialized) =
+                    self.substitute_stmt(&template, substitution_map).kind
+                else {
+                    unreachable!()
+                };
+                ExprKind::Closure(specialized)
+            }
+
             ExprKind::Match(m) => {
                 let mut m = m.clone();
                 m.subject = Box::new(self.substitute_expr(&m.subject, substitution_map));
