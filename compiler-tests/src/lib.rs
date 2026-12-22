@@ -54,5 +54,5 @@ mod tests {
     failing!(array_ops, "Type mismatch");
     failing!(pointer_ops, "Unexpected token: Mul");
     failing!(import_statement, "Unexpected token: String");
-    failing!(while_loop_break, "Undeclared variable: break");
+    failing!(while_loop_break, "break outside a loop");
 }

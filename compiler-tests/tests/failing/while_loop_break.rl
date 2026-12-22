@@ -1,1 +1,3 @@
-while true { break; }
+fn invalid() {
+    break;
+}

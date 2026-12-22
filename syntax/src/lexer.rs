@@ -25,8 +25,14 @@ pub enum Token {
     While,
     #[token("for")]
     For,
+    #[token("in")]
+    In,
     #[token("ret")]
     Ret,
+    #[token("break")]
+    Break,
+    #[token("continue")]
+    Continue,
     #[token("enum")]
     Enum,
     #[token("case")]
