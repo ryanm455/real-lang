@@ -1,3 +1,5 @@
+mod test_runner;
+
 use clap::Parser;
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
@@ -25,6 +27,9 @@ struct Args {
     #[clap(long)]
     locked: bool,
 
+    #[clap(subcommand)]
+    command: Option<CommandMode>,
+
     // Emit IR
     #[clap(short, long)]
     emit_ir: bool,
@@ -51,6 +56,12 @@ struct Args {
     // Include paths for C imports
     #[clap(short = 'I', long = "include", value_parser, number_of_values = 1)]
     include_paths: Vec<PathBuf>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum CommandMode {
+    /// Discover, compile and execute native Real tests.
+    Test(test_runner::Options),
 }
 
 static PACKAGING: Emoji<'_, '_> = Emoji("🚚  ", "");
@@ -118,6 +129,17 @@ fn package_file(
 
 fn main() {
     let args = Args::parse();
+
+    if let Some(CommandMode::Test(options)) = args.command {
+        match test_runner::run(options) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("Could not run Real tests: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let started = Instant::now();
 

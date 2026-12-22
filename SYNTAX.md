@@ -501,6 +501,30 @@ A borrowed argument such as `"a" + "b"` in `print("a" + "b")` stays alive until 
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.
 
+## Native tests
+
+Run `real-lang test` from a package directory (or pass `--root PATH`). The runner
+recursively discovers regular files named `test_*.rl` under `tests/`; other files
+are helpers, not entries. Symbolic links are not followed. It runs entries in
+package-relative path order. `--filter TEXT` selects paths containing a
+case-sensitive substring. No matches is reported without failing the command.
+
+If the package has a `real.json` manifest, tests use the same source roots and
+local dependency graph as application builds. Pass `--manifest-path PATH` to
+select a manifest explicitly instead of `--root`, and `--locked` to require an
+up-to-date lock. Test runs do not write the lock file.
+
+Each test file is a normal Real program and runs natively in a separate process,
+with the package as its working directory and no standard input. Temporary
+build files are removed after each test. Pass conditions to
+`testAssert(condition, "explanation")`; a false condition prints the supplied
+message and exits that test process immediately. An assertion failure is not a
+recoverable `Result` and does not run the remaining Real cleanup for that process.
+
+An unsuccessful build or nonzero process exit fails that case. The runner
+reports the test's name and the compiler diagnostics or process output, then
+continues with the remaining cases and exits nonzero if any failed.
+
 ## Reading older examples
 
 Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).

@@ -186,6 +186,7 @@ impl Analyzer {
         self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
         let void = self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
         self.add_builtin_method("write_byte", vec![("byte", byte)], void, &builtin_ty_rc);
+        self.add_builtin_method("test_fail", vec![], void, &builtin_ty_rc);
 
         for (names, result) in [
             (
