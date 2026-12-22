@@ -420,6 +420,25 @@ impl<'a> FunctionTranslator<'a> {
                 self.builder.ins().call(output, &[arg]);
                 return Ok(self.null());
             }
+            if let ("Builtin_test_fail", []) = (func_name.as_str(), arg_values.as_slice()) {
+                let mut sig = self.module.make_signature();
+                sig.params.push(AbiParam::new(types::I32));
+                let id = self
+                    .module
+                    .declare_function("exit", Linkage::Import, &sig)
+                    .map_err(|error| {
+                        Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: error.to_string(),
+                            },
+                            callee.span,
+                        )
+                    })?;
+                let exit = self.module.declare_func_in_func(id, self.builder.func);
+                let code = self.builder.ins().iconst(types::I32, 1);
+                self.builder.ins().call(exit, &[code]);
+                return Ok(self.null());
+            }
             let func_id = self.fn_env.get(func_name).ok_or_else(|| {
                 Located::new(
                     CodegenError::UndefinedFunction {
