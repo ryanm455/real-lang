@@ -51,6 +51,26 @@ fn is_scalar_type(ty: Type, store: &TypeStorage) -> bool {
     is_primitive_scalar(ty, store) || is_scalar_wrapper(ty, store)
 }
 
+/// Compile-time size in bytes for target-independent fixed-size scalar & wrapper types.
+fn const_size_of(ty: Type, store: &TypeStorage) -> Option<i64> {
+    match ty.get_kind(store) {
+        TypeKind::Builtin(BuiltinType::Bool | BuiltinType::Int(8)) => Some(1),
+        TypeKind::Builtin(BuiltinType::Int(64) | BuiltinType::Float(64)) => Some(8),
+        TypeKind::Nil => Some(0),
+        TypeKind::Composite(def) => {
+            let d = def.borrow();
+            if d.cases.is_empty() && d.fields.len() == 1 {
+                let inner = d.fields[0].1;
+                drop(d);
+                const_size_of(inner, store).filter(|&sz| sz > 0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn eval_unary(op: &UnaryOp, lit: &Literal) -> Option<Literal> {
     match (op, lit) {
         (UnaryOp::Neg, Literal::Int(i)) => i.checked_neg().map(Literal::Int),
@@ -116,22 +136,41 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
 
     for block in &mut func.blocks {
         for inst in &mut block.insts {
-            if let Inst::BufferOp {
-                dst: Some(dst),
-                op: BufferOp::NeedsDrop,
-                elem_ty,
-                ..
-            } = inst
-            {
-                let dst = *dst;
-                let needs = store.requires_drop(*elem_ty);
-                let ty = func.locals[dst.index()].ty;
-                *inst = Inst::Assign {
-                    dst,
-                    src: Operand::Const(Literal::Bool(needs), ty),
-                    snapshot: false,
-                };
-                changed = true;
+            match inst {
+                Inst::BufferOp {
+                    dst: Some(dst),
+                    op: BufferOp::NeedsDrop,
+                    elem_ty,
+                    ..
+                } => {
+                    let dst = *dst;
+                    let needs = store.requires_drop(*elem_ty);
+                    let ty = func.locals[dst.index()].ty;
+                    *inst = Inst::Assign {
+                        dst,
+                        src: Operand::Const(Literal::Bool(needs), ty),
+                        snapshot: false,
+                    };
+                    changed = true;
+                }
+                Inst::BufferOp {
+                    dst: Some(dst),
+                    op: BufferOp::SizeOf,
+                    elem_ty,
+                    ..
+                } => {
+                    if let Some(bytes) = const_size_of(*elem_ty, store) {
+                        let dst = *dst;
+                        let ty = func.locals[dst.index()].ty;
+                        *inst = Inst::Assign {
+                            dst,
+                            src: Operand::Const(Literal::Int(bytes), ty),
+                            snapshot: false,
+                        };
+                        changed = true;
+                    }
+                }
+                _ => {}
             }
 
             if let Some(dst) = inst.dst()

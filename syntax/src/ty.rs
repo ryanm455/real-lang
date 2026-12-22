@@ -253,7 +253,7 @@ impl PartialEq for CompositeType {
 }
 
 /// Memory intrinsics retain the resolved element type through desugaring.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BufferOp {
     Allocate,
     Retain,

@@ -207,7 +207,7 @@ mod tests {
             file_id: span.file_id,
             store,
         };
-        opt::rc::run(&mut program);
+        opt::rc::run(&mut program, OptLevel::Speed);
         opt::const_fold::run(&mut program);
         verify_program(&program).unwrap();
         // Retain+Release cancelled -> Return(Const(Bool(false))), and IsUnique folded + dead-code eliminated!
@@ -325,6 +325,236 @@ mod tests {
                 .blocks
                 .iter()
                 .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call { .. })))
+        );
+    }
+
+    #[test]
+    fn licm_and_gvn_hoist_and_deduplicate_pure_work() {
+        let span = dummy_span();
+        let mut store = TypeStorage::new();
+        let i64_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
+        let bool_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+
+        // bb0: i = 0; jmp bb1
+        // bb1 (loop): inv = a + b; dup = b + a; i = i + 1; cond = i < inv; br cond ? bb1 : bb2
+        // bb2: ret dup
+        let func = Function {
+            prototype: make_proto(
+                "main",
+                vec![
+                    Param {
+                        name: Symbol::intern("a"),
+                        ty: i64_ty,
+                        mode: ParamMode::Borrow,
+                    },
+                    Param {
+                        name: Symbol::intern("b"),
+                        ty: i64_ty,
+                        mode: ParamMode::Borrow,
+                    },
+                ],
+                i64_ty,
+            ),
+            params: vec![LocalId(0), LocalId(1)],
+            locals: vec![
+                LocalDecl {
+                    name: Symbol::intern("a"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: Some(ParamMode::Borrow),
+                },
+                LocalDecl {
+                    name: Symbol::intern("b"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: Some(ParamMode::Borrow),
+                },
+                LocalDecl {
+                    name: Symbol::intern("i"),
+                    ty: i64_ty,
+                    mutable: true,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("inv"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("dup"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("cond"),
+                    ty: bool_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+            ],
+            blocks: vec![
+                Block {
+                    insts: vec![Inst::Assign {
+                        dst: LocalId(2),
+                        src: Operand::Const(Literal::Int(0), i64_ty),
+                        snapshot: false,
+                    }],
+                    term: Terminator::Jump(BlockId(1)),
+                },
+                Block {
+                    insts: vec![
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(3)),
+                            op: Intrinsic::IntAdd,
+                            args: vec![Operand::Local(LocalId(0)), Operand::Local(LocalId(1))],
+                            ret_ty: i64_ty,
+                            span,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(4)),
+                            op: Intrinsic::IntAdd,
+                            args: vec![Operand::Local(LocalId(1)), Operand::Local(LocalId(0))],
+                            ret_ty: i64_ty,
+                            span,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(2)),
+                            op: Intrinsic::IntAdd,
+                            args: vec![
+                                Operand::Local(LocalId(2)),
+                                Operand::Const(Literal::Int(1), i64_ty),
+                            ],
+                            ret_ty: i64_ty,
+                            span,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(5)),
+                            op: Intrinsic::IntLt,
+                            args: vec![Operand::Local(LocalId(2)), Operand::Local(LocalId(3))],
+                            ret_ty: bool_ty,
+                            span,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: Operand::Local(LocalId(5)),
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                    },
+                },
+                Block {
+                    insts: vec![],
+                    term: Terminator::Return(Some(Operand::Local(LocalId(4)))),
+                },
+            ],
+            is_stdlib: false,
+        };
+
+        let mut program = Program {
+            globals: vec![],
+            prototypes: vec![],
+            functions: vec![func],
+            file_id: span.file_id,
+            store,
+        };
+        assert!(opt::licm::run(&mut program));
+        assert!(opt::gvn::run(&mut program));
+        opt::const_fold::run(&mut program);
+        verify_program(&program).unwrap();
+
+        // Both `a + b` and `b + a` were hoisted into bb0 and deduplicated to a single IntAdd.
+        let bb0_adds = program.functions[0].blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Inst::Intrinsic {
+                        op: Intrinsic::IntAdd,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(bb0_adds, 1);
+        // Loop block bb1 only has `i = i + 1` (1 IntAdd) and `i < inv`.
+        let bb1_adds = program.functions[0].blocks[1]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Inst::Intrinsic {
+                        op: Intrinsic::IntAdd,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(bb1_adds, 1);
+    }
+
+    #[test]
+    fn rc_elides_last_use_closure_copy_and_drop() {
+        let span = dummy_span();
+        let mut store = TypeStorage::new();
+        let nil_ty = store.nil(span);
+        let callable_ty = Type::new(store.add(TypeKind::Callable(vec![], nil_ty.get_id())), span);
+
+        let func = Function {
+            prototype: make_proto("main", vec![], callable_ty),
+            params: vec![],
+            locals: vec![
+                LocalDecl {
+                    name: Symbol::intern("c1"),
+                    ty: callable_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("c2"),
+                    ty: callable_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+            ],
+            blocks: vec![Block {
+                insts: vec![
+                    Inst::MakeFnVal {
+                        dst: LocalId(0),
+                        func: Symbol::intern("helper"),
+                        ty: callable_ty,
+                        span,
+                    },
+                    Inst::CopyValue {
+                        dst: LocalId(1),
+                        src: Operand::Local(LocalId(0)),
+                        ty: callable_ty,
+                    },
+                    Inst::DropClosure {
+                        value: Operand::Local(LocalId(0)),
+                        span,
+                    },
+                ],
+                term: Terminator::Return(Some(Operand::Local(LocalId(1)))),
+            }],
+            is_stdlib: false,
+        };
+        let mut program = Program {
+            globals: vec![],
+            prototypes: vec![],
+            functions: vec![func],
+            file_id: span.file_id,
+            store,
+        };
+        assert!(opt::rc::run(&mut program, OptLevel::Speed));
+        verify_program(&program).unwrap();
+        assert!(
+            !program.functions[0].blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::CopyValue { .. } | Inst::DropClosure { .. }))
         );
     }
 }

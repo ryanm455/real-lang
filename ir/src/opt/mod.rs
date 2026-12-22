@@ -2,7 +2,9 @@
 pub mod bce;
 pub mod const_fold;
 pub mod devirt;
+pub mod gvn;
 pub mod inline;
+pub mod licm;
 pub mod rc;
 
 use crate::mir::Program;
@@ -34,26 +36,31 @@ pub fn optimize(program: &mut Program, level: OptLevel) {
     const_fold::run(program);
 
     // Pass 2: general CFG inlining (inlines arithmetic, Array/String/Range ops, small helpers).
-    let inlined_first = inline::run(program, level);
+    let mut inlined = inline::run(program, level);
     const_fold::run(program);
 
     // Pass 3: devirtualize closures/function values and stack-promote non-escaping closures.
-    let devirt_changed = devirt::run(program);
-    if devirt_changed {
+    if devirt::run(program) {
         const_fold::run(program);
         // Second inline round to inline newly devirtualized closure/callback bodies (e.g. map/filter).
-        let inlined_second = inline::run(program, level);
-        let mut all_inlined = inlined_first;
-        all_inlined.extend(inlined_second);
+        inlined.extend(inline::run(program, level));
         const_fold::run(program);
-        rc::run(program);
-        bce::run(program);
-        const_fold::run(program);
-        inline::prune_dead_functions(program, &all_inlined);
-    } else {
-        rc::run(program);
-        bce::run(program);
-        const_fold::run(program);
-        inline::prune_dead_functions(program, &inlined_first);
     }
+
+    // Pass 4: reference-counting & bounds-check elimination.
+    rc::run(program, level);
+    bce::run(program);
+
+    // Pass 5: loop-invariant code motion & global value numbering at optimization levels.
+    if level.is_optimized() {
+        licm::run(program);
+        gvn::run(program);
+        const_fold::run(program);
+        // Re-run BCE & RC after LICM/GVN/const-fold exposed loop-invariant limits and collapsed branches.
+        bce::run(program);
+        rc::run(program, level);
+    }
+
+    const_fold::run(program);
+    inline::prune_dead_functions(program, &inlined);
 }

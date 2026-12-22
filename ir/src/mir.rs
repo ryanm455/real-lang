@@ -177,6 +177,25 @@ impl Intrinsic {
     pub fn is_pure(self) -> bool {
         !self.has_side_effects()
     }
+
+    pub fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::IntAdd
+                | Self::IntMul
+                | Self::IntAnd
+                | Self::IntOr
+                | Self::IntXor
+                | Self::IntEq
+                | Self::IntNe
+                | Self::FloatAdd
+                | Self::FloatMul
+                | Self::FloatEq
+                | Self::FloatNe
+                | Self::BoolEq
+                | Self::BoolNe
+        )
+    }
 }
 
 pub struct Program {
@@ -692,6 +711,164 @@ impl fmt::Display for CallArg {
     }
 }
 
+fn fmt_list<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    Ok(())
+}
+
+impl fmt::Display for Inst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Inst::Assign {
+                dst,
+                src,
+                snapshot: true,
+            } => write!(f, "{dst} = snap({src})"),
+            Inst::Assign {
+                dst,
+                src,
+                snapshot: false,
+            } => write!(f, "{dst} = {src}"),
+            Inst::ReadPlace {
+                dst,
+                src,
+                snapshot: true,
+            } => write!(f, "{dst} = snap({src})"),
+            Inst::ReadPlace {
+                dst,
+                src,
+                snapshot: false,
+            } => write!(f, "{dst} = {src}"),
+            Inst::WritePlace { dst, src } => write!(f, "{dst} = {src}"),
+            Inst::CopyValue { dst, src, .. } => write!(f, "{dst} = copy({src})"),
+            Inst::UnaryOp {
+                dst, op, operand, ..
+            } => write!(f, "{dst} = {op:?} {operand}"),
+            Inst::Record { dst, fields, .. } => {
+                write!(f, "{dst} = {{ ")?;
+                for (i, (name, op)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{name}: {op}")?;
+                }
+                write!(f, " }}")
+            }
+            Inst::EnumCase {
+                dst, case, payload, ..
+            } => match payload {
+                Some(p) => write!(f, "{dst} = .{case}({p})"),
+                None => write!(f, "{dst} = .{case}"),
+            },
+            Inst::EnumPayload {
+                dst, subject, case, ..
+            } => write!(f, "{dst} = payload({subject}, .{case})"),
+            Inst::ArrayLit { dst, items, .. } => {
+                write!(f, "{dst} = [")?;
+                fmt_list(f, items)?;
+                write!(f, "]")
+            }
+            Inst::StringLit { dst, bytes, .. } => {
+                write!(f, "{dst} = {:?}", String::from_utf8_lossy(bytes))
+            }
+            Inst::MakeFnVal { dst, func, .. } => write!(f, "{dst} = fn @{func}"),
+            Inst::MakeClosure {
+                dst,
+                func,
+                captures,
+                stack_env,
+                ..
+            } => {
+                write!(f, "{dst} = closure @{func}(")?;
+                fmt_list(f, captures)?;
+                write!(f, ")")?;
+                if let Some(env) = stack_env {
+                    write!(f, " [stack:{env}]")?;
+                }
+                Ok(())
+            }
+            Inst::DropClosure { value, .. } => write!(f, "drop_closure({value})"),
+            Inst::Intrinsic { dst, op, args, .. } => {
+                if let Some(d) = dst {
+                    write!(f, "{d} = ")?;
+                }
+                write!(f, "intrinsic.{op:?}(")?;
+                fmt_list(f, args)?;
+                write!(f, ")")
+            }
+            Inst::BufferOp {
+                dst,
+                op,
+                args,
+                checked,
+                ..
+            } => {
+                if let Some(d) = dst {
+                    write!(f, "{d} = ")?;
+                }
+                write!(f, "buffer.{op:?}")?;
+                if !checked {
+                    write!(f, ".unchecked")?;
+                }
+                write!(f, "(")?;
+                fmt_list(f, args)?;
+                write!(f, ")")
+            }
+            Inst::Call {
+                dst, callee, args, ..
+            } => {
+                if let Some(d) = dst {
+                    write!(f, "{d} = ")?;
+                }
+                write!(f, "call @{callee}(")?;
+                fmt_list(f, args)?;
+                write!(f, ")")
+            }
+            Inst::CallIndirect {
+                dst, callee, args, ..
+            } => {
+                if let Some(d) = dst {
+                    write!(f, "{d} = ")?;
+                }
+                write!(f, "call_indirect {callee}(")?;
+                fmt_list(f, args)?;
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Terminator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Terminator::Jump(bb) => write!(f, "jmp {bb}"),
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => write!(f, "br {cond} ? {then_bb} : {else_bb}"),
+            Terminator::Switch { subject, arms, .. } => {
+                write!(f, "switch {subject} [")?;
+                for (i, (case, bb)) in arms.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, ".{case} => {bb}")?;
+                }
+                write!(f, "]")
+            }
+            Terminator::Return(Some(v)) => write!(f, "ret {v}"),
+            Terminator::Return(None) => write!(f, "ret"),
+            Terminator::Unreachable => write!(f, "unreachable"),
+        }
+    }
+}
+
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "fn {}(", self.prototype.name)?;
@@ -706,9 +883,9 @@ impl fmt::Display for Function {
         for (i, bb) in self.blocks.iter().enumerate() {
             writeln!(f, "  bb{i}:")?;
             for inst in &bb.insts {
-                writeln!(f, "    {inst:?}")?;
+                writeln!(f, "    {inst}")?;
             }
-            writeln!(f, "    {:?}", bb.term)?;
+            writeln!(f, "    {}", bb.term)?;
         }
         writeln!(f, "}}")
     }

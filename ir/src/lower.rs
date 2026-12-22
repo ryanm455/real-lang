@@ -593,7 +593,7 @@ impl Lowerer<'_> {
                 let id = dst(self);
                 self.emit(Inst::UnaryOp {
                     dst: id,
-                    op: u.op.clone(),
+                    op: u.op,
                     operand,
                     ty: expr.ty,
                 });

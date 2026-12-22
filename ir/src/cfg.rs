@@ -138,3 +138,58 @@ pub fn natural_loops(
     }
     loops
 }
+
+/// Backward liveness analysis: returns `(live_in, live_out)` sets per basic block.
+pub fn liveness(func: &Function) -> (Vec<HashSet<LocalId>>, Vec<HashSet<LocalId>>) {
+    let n = func.blocks.len();
+    let mut use_set: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut def_set: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+
+    for (i, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            inst.for_each_local_use(|id| {
+                if !def_set[i].contains(&id) {
+                    use_set[i].insert(id);
+                }
+            });
+            if let Some(dst) = inst.dst() {
+                def_set[i].insert(dst);
+            } else if let Inst::WritePlace { dst, .. } = inst
+                && dst.fields.is_empty()
+                && let PlaceRoot::Local(id) = dst.root
+            {
+                def_set[i].insert(id);
+            }
+        }
+        bb.term.for_each_local_use(|id| {
+            if !def_set[i].contains(&id) {
+                use_set[i].insert(id);
+            }
+        });
+    }
+
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let mut out = HashSet::new();
+            for succ in func.blocks[i].term.successors() {
+                out.extend(&live_in[succ.index()]);
+            }
+            let mut inp = use_set[i].clone();
+            for &v in &out {
+                if !def_set[i].contains(&v) {
+                    inp.insert(v);
+                }
+            }
+            if out != live_out[i] || inp != live_in[i] {
+                live_out[i] = out;
+                live_in[i] = inp;
+                changed = true;
+            }
+        }
+    }
+    (live_in, live_out)
+}

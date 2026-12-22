@@ -413,7 +413,7 @@ fn remap_inst(
             let operand = remap_op(operand, local_map, mut_map, caller_locals, out);
             Inst::UnaryOp {
                 dst: map_dst(*dst),
-                op: op.clone(),
+                op: *op,
                 operand,
                 ty: *ty,
             }
