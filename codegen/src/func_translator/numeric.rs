@@ -8,66 +8,69 @@ impl FunctionTranslator<'_> {
         args: &[Value],
     ) -> Option<Value> {
         let name = name.strip_prefix("Builtin_")?;
-        if let [a, b] = args {
-            let cmp = |op| match op {
-                "eq" => Some((IntCC::Equal, FloatCC::Equal)),
-                "ne" | "neq" => Some((IntCC::NotEqual, FloatCC::NotEqual)),
-                "lt" => Some((IntCC::SignedLessThan, FloatCC::LessThan)),
-                "gt" => Some((IntCC::SignedGreaterThan, FloatCC::GreaterThan)),
-                "le" => Some((IntCC::SignedLessThanOrEqual, FloatCC::LessThanOrEqual)),
-                "ge" => Some((IntCC::SignedGreaterThanOrEqual, FloatCC::GreaterThanOrEqual)),
-                _ => None,
-            };
-            if let Some(op) = name
-                .strip_prefix("int64_")
-                .or_else(|| name.strip_prefix("bool_"))
-                && let Some((cc, _)) = cmp(op)
-            {
-                return Some(self.builder.ins().icmp(cc, *a, *b));
-            }
-            if let Some(op) = name.strip_prefix("float64_")
-                && let Some((_, cc)) = cmp(op)
-            {
-                return Some(self.builder.ins().fcmp(cc, *a, *b));
-            }
-        }
-        Some(match (name, args) {
-            ("int_to_byte", [value]) => self.builder.ins().ireduce(types::I8, *value),
-            ("byte_to_int", [byte]) => self.builder.ins().uextend(types::I64, *byte),
-            ("int64_add", [a, b]) => self.builder.ins().iadd(*a, *b),
-            ("int64_sub", [a, b]) => self.builder.ins().isub(*a, *b),
-            ("int64_mul", [a, b]) => self.builder.ins().imul(*a, *b),
-            ("int64_div", [a, b]) => self.builder.ins().sdiv(*a, *b),
-            ("int64_rem", [a, b]) => self.builder.ins().srem(*a, *b),
-            ("int64_and", [a, b]) => self.builder.ins().band(*a, *b),
-            ("int64_or", [a, b]) => self.builder.ins().bor(*a, *b),
-            ("int64_xor", [a, b]) => self.builder.ins().bxor(*a, *b),
-            ("int64_not", [value]) => self.builder.ins().bnot(*value),
-            ("int64_shl" | "int64_shr", [value, count]) => {
-                self.trap_if_imm(*count, IntCC::UnsignedGreaterThan, 63, TrapCode::IntegerOverflow);
-                if name == "int64_shl" {
-                    self.builder.ins().ishl(*value, *count)
-                } else {
-                    self.builder.ins().sshr(*value, *count)
+        match *args {
+            [a, b] => {
+                let cmp = |op| match op {
+                    "eq" => Some((IntCC::Equal, FloatCC::Equal)),
+                    "ne" | "neq" => Some((IntCC::NotEqual, FloatCC::NotEqual)),
+                    "lt" => Some((IntCC::SignedLessThan, FloatCC::LessThan)),
+                    "gt" => Some((IntCC::SignedGreaterThan, FloatCC::GreaterThan)),
+                    "le" => Some((IntCC::SignedLessThanOrEqual, FloatCC::LessThanOrEqual)),
+                    "ge" => Some((IntCC::SignedGreaterThanOrEqual, FloatCC::GreaterThanOrEqual)),
+                    _ => None,
+                };
+                if let Some(op) = name
+                    .strip_prefix("int64_")
+                    .or_else(|| name.strip_prefix("bool_"))
+                    && let Some((cc, _)) = cmp(op)
+                {
+                    return Some(self.builder.ins().icmp(cc, a, b));
                 }
+                if let Some(op) = name.strip_prefix("float64_")
+                    && let Some((_, cc)) = cmp(op)
+                {
+                    return Some(self.builder.ins().fcmp(cc, a, b));
+                }
+                if matches!(name, "int64_shl" | "int64_shr") {
+                    self.trap_if_imm(b, IntCC::UnsignedGreaterThan, 63, TrapCode::IntegerOverflow);
+                }
+                let ins = self.builder.ins();
+                Some(match name {
+                    "int64_add" => ins.iadd(a, b),
+                    "int64_sub" => ins.isub(a, b),
+                    "int64_mul" => ins.imul(a, b),
+                    "int64_div" => ins.sdiv(a, b),
+                    "int64_rem" => ins.srem(a, b),
+                    "int64_and" => ins.band(a, b),
+                    "int64_or" => ins.bor(a, b),
+                    "int64_xor" => ins.bxor(a, b),
+                    "int64_shl" => ins.ishl(a, b),
+                    "int64_shr" => ins.sshr(a, b),
+                    "float64_add" => ins.fadd(a, b),
+                    "float64_sub" => ins.fsub(a, b),
+                    "float64_mul" => ins.fmul(a, b),
+                    "float64_div" => ins.fdiv(a, b),
+                    _ => return None,
+                })
             }
-            ("float64_add", [a, b]) => self.builder.ins().fadd(*a, *b),
-            ("float64_sub", [a, b]) => self.builder.ins().fsub(*a, *b),
-            ("float64_mul", [a, b]) => self.builder.ins().fmul(*a, *b),
-            ("float64_div", [a, b]) => self.builder.ins().fdiv(*a, *b),
-            ("float64_abs", [value]) => self.builder.ins().fabs(*value),
-            ("float64_sqrt", [value]) => self.builder.ins().sqrt(*value),
-            ("float64_floor", [value]) => self.builder.ins().floor(*value),
-            ("float64_ceil", [value]) => self.builder.ins().ceil(*value),
-            ("float64_nearest", [value]) => self.builder.ins().nearest(*value),
-            ("float64_trunc", [value]) => self.builder.ins().trunc(*value),
-            ("int64_to_float64", [value]) => {
-                self.builder.ins().fcvt_from_sint(types::F64, *value)
+            [v] => {
+                let ins = self.builder.ins();
+                Some(match name {
+                    "int_to_byte" => ins.ireduce(types::I8, v),
+                    "byte_to_int" => ins.uextend(types::I64, v),
+                    "int64_not" => ins.bnot(v),
+                    "float64_abs" => ins.fabs(v),
+                    "float64_sqrt" => ins.sqrt(v),
+                    "float64_floor" => ins.floor(v),
+                    "float64_ceil" => ins.ceil(v),
+                    "float64_nearest" => ins.nearest(v),
+                    "float64_trunc" => ins.trunc(v),
+                    "int64_to_float64" => ins.fcvt_from_sint(types::F64, v),
+                    "float64_to_int64" => ins.fcvt_to_sint(types::I64, v),
+                    _ => return None,
+                })
             }
-            ("float64_to_int64", [value]) => {
-                self.builder.ins().fcvt_to_sint(types::I64, *value)
-            }
-            _ => return None,
-        })
+            _ => None,
+        }
     }
 }

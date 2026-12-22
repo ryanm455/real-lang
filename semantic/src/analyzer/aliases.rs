@@ -9,10 +9,10 @@ pub(super) struct Alias {
     target: Type,
     declaration: SimpleSpan,
     owner: Option<Rc<RefCell<SyntaxCompositeType>>>,
-    pub(super) scope: Option<Rc<SymbolTable<Type>>>,
+    pub(super) scope: Option<Rc<SymbolTable<Binding>>>,
 }
 
-pub(super) type ExpandedPattern = (TypeId, Type, Option<Rc<SymbolTable<Type>>>);
+pub(super) type ExpandedPattern = (TypeId, Type, Option<Rc<SymbolTable<Binding>>>);
 
 impl Analyzer {
     pub(super) fn declare_alias(
@@ -26,12 +26,10 @@ impl Analyzer {
         let mut seen = HashSet::new();
         for &param in params {
             if !seen.insert(param) || param.as_str() == "Self" {
-                self.errors.push(Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Invalid or duplicate alias parameter {param}"),
-                    },
+                self.push_decl_err(
+                    format!("Invalid or duplicate alias parameter {param}"),
                     span,
-                ));
+                );
             }
         }
         // Keep the declaration ID stable; only its uses redirect during
@@ -55,10 +53,12 @@ impl Analyzer {
         let mut scope = None;
         for statement in statements {
             if let StmtKind::Type(_, (name, _), _) = &statement.kind
-                && let Some(binding) = self.symbol_table.lookup_in_current_scope(name)
+                && let Some(Binding::Type(binding)) =
+                    self.symbol_table.lookup_in_current_scope(name)
             {
+                let id = binding.get_id();
                 let scope = scope.get_or_insert_with(|| Rc::new(self.symbol_table.clone()));
-                if let Some(alias) = self.aliases.get_mut(&binding.get_id()) {
+                if let Some(alias) = self.aliases.get_mut(&id) {
                     alias.scope = Some(scope.clone());
                 }
             }
@@ -68,7 +68,7 @@ impl Analyzer {
     // Generic inference can expand a transparent alias as a type pattern
     // without resolving its parameters to concrete types.
     pub(super) fn alias_pattern(&mut self, name: Symbol, args: &[Type]) -> Option<ExpandedPattern> {
-        let binding = self.symbol_table.lookup(&name)?;
+        let binding = self.lookup_type(&name)?;
         let alias = self.aliases.get(&binding.get_id())?.clone();
         if alias.params.len() != args.len() {
             return None;
@@ -101,16 +101,14 @@ impl Analyzer {
             |owner| format!("{}.{}", owner.borrow().name, alias.name),
         );
         if alias.params.len() != args.len() {
-            self.errors.push(Located::new(
-                SemanticError::InvalidTypeDeclaration {
-                    message: format!(
-                        "Type alias {name} expects {} type arguments, found {}",
-                        alias.params.len(),
-                        args.len(),
-                    ),
-                },
+            self.push_decl_err(
+                format!(
+                    "Type alias {name} expects {} type arguments, found {}",
+                    alias.params.len(),
+                    args.len(),
+                ),
                 span,
-            ));
+            );
             return self.invalid_type(span);
         }
         // Codegen uses already-resolved non-generic associated witnesses.
@@ -119,11 +117,7 @@ impl Analyzer {
             return binding;
         }
         if !self.active_aliases.insert(alias.declaration) {
-            self.errors.push(Located::new(
-                SemanticError::CyclicTypeDefinition { name },
-                span,
-            ));
-            return self.invalid_type(span);
+            return self.fail_type(format!("Cyclic type definition: {name}"), span);
         }
 
         let substitutions = alias.params.iter().copied().zip(args).collect();
@@ -159,7 +153,7 @@ impl Analyzer {
                 let candidate = owner
                     .as_ref()
                     .and_then(|owner| owner.borrow().types.get(&name).copied())
-                    .or_else(|| self.symbol_table.lookup(&name).copied());
+                    .or_else(|| self.lookup_type(&name));
                 if let Some(binding) = candidate
                     && self.aliases.contains_key(&binding.get_id())
                 {
@@ -180,19 +174,12 @@ impl Analyzer {
                 if self.aliases.contains_key(&binding.get_id()) {
                     self.resolve_alias(binding, args, span, resolving)
                 } else {
-                    self.fail_type(
-                        SemanticError::NotAGenericType {
-                            name: member.to_string(),
-                        },
-                        span,
-                    )
+                    self.fail_type(format!("Type is not generic: {member}"), span)
                 }
             }
             TypeKind::Invalid => self.invalid_type(span),
             other => self.fail_type(
-                SemanticError::NotAGenericType {
-                    name: self.type_store.describe(&other),
-                },
+                format!("Type is not generic: {}", self.type_store.describe(&other)),
                 span,
             ),
         }
@@ -208,30 +195,24 @@ impl Analyzer {
     ) -> Option<Type> {
         let obj = Type::new(obj, span);
         self.resolve_type(&obj, owner, resolving);
-        let error = match obj.get_kind(&self.type_store) {
-            kind if let Some(def) = kind.composite() => {
+        let message = match obj.get_kind(&self.type_store) {
+            TypeKind::Composite(def) => {
                 let def = def.borrow();
                 if !self.type_store.is_stdlib_file(span.file_id)
                     && def.name.as_str() == "String"
                     && field.as_str() == "Storage"
                 {
-                    SemanticError::InvalidType {
-                        message: "String storage is private".into(),
-                    }
+                    "Invalid type: String storage is private".into()
                 } else if let Some(&binding) = def.types.get(&field) {
                     return Some(binding);
                 } else {
-                    SemanticError::TypeNotFound {
-                        name: format!("{}.{field}", def.name),
-                    }
+                    format!("Type not found: {}.{field}", def.name)
                 }
             }
             TypeKind::Invalid => return None,
-            other => SemanticError::InvalidAccessExpression {
-                message: format!("cannot access type member on `{other}`"),
-            },
+            other => format!("Invalid access expression: cannot access type member on `{other}`"),
         };
-        self.errors.push(Located::new(error, span));
+        self.errors.push(Diagnostic::error(span, message));
         None
     }
 }

@@ -1,3 +1,4 @@
 release.zip
 Cargo.lock
 target
+.DS_Store

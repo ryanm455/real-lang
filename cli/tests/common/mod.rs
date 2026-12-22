@@ -111,7 +111,7 @@ pub fn assert_trap(source: &str) {
         .output()
         .unwrap();
     assert!(
-        matches!(run.status.signal(), Some(4 | 5)),
+        matches!(run.status.signal(), Some(4 | 5 | 8)),
         "expected a trap for {source}, got {run:?}"
     );
     assert!(run.stdout.is_empty(), "{source} unexpectedly printed");

@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 use symbols::interner::Symbol;
 use crate::ast::*;
 use crate::ty::{Type, TypeKind};
@@ -94,7 +92,10 @@ extern {
 }
 
 pub Program: SourceUnit = {
-    <imports:ImportDecl*> <statements:TopLevelStmt*> => SourceUnit { imports, statements },
+    <imports:ImportDecl*> <items:TopLevelItem*> => SourceUnit {
+        imports,
+        statements: items.into_iter().flatten().collect(),
+    },
 };
 
 ImportDecl: Import = {
@@ -113,10 +114,14 @@ CommonStmt: Stmt = {
     ExprStmt,
 };
 
+TopLevelItem: Vec<Stmt> = {
+    <stmt:TopLevelStmt> => vec![stmt],
+    ExternBlock,
+};
+
 TopLevelStmt: Stmt = {
     CommonStmt,
     ProtocolStmt,
-    ExternBlock,
     TopLevelFnStmt,
     TopLevelPrototypeStmt,
 };
@@ -167,7 +172,7 @@ ProtocolStmt: Stmt = {
         Stmt::new(StmtKind::Protocol(UncompiledProtocol {
             name,
             is_pub: vis.is_some(),
-            methods: methods.into_iter().map(|p| Rc::new(RefCell::new(p))).collect(),
+            methods,
             associated_types,
         }), SimpleSpan::new(start, end, file_id))
     },
@@ -179,27 +184,25 @@ StructBody: Stmt = {
     MethodStmt,
 };
 
-ExternBlock: Stmt = {
-    <start:@L> "extern" "{" <extern_fns:LocalPrototypeStmt<"Ident">*> <end:@R> "}" => {
-        for stmt in &extern_fns {
-            if let StmtKind::Prototype(proto) = &stmt.kind {
-                proto.borrow_mut().is_extern = true;
+ExternBlock: Vec<Stmt> = {
+    "extern" "{" <mut extern_fns:LocalPrototypeStmt<"Ident">*> "}" => {
+        for stmt in &mut extern_fns {
+            if let StmtKind::Prototype(proto) = &mut stmt.kind {
+                proto.is_extern = true;
             }
         }
-        Stmt::new(StmtKind::ExternBlock(extern_fns), SimpleSpan::new(start, end, file_id))
+        extern_fns
     },
 };
 
 FnSig<Name>: Prototype = {
-    "fn" <name:Name> <generic_params:GenericParams?> "(" <args:Comma<Param>> <r_paren:@L> ")" <ret_type:("->" <Type>)?> => {
+    "fn" <name:Name> <generic_params:GenericParams?> "(" <params:Comma<ParamRule>> <r_paren:@L> ")" <ret_type:("->" <Type>)?> => {
         let nil_span = SimpleSpan::new(r_paren, r_paren, file_id);
-        let (modes, args) = args.into_iter().unzip();
         Prototype {
-            modes,
             name,
-            args,
+            params,
             generic_params,
-            ty: ret_type.unwrap_or_else(|| Type::new(type_store.add(TypeKind::Nil), nil_span)),
+            ty: ret_type.unwrap_or_else(|| type_store.nil(nil_span)),
             is_pub: false,
             is_extern: false,
             is_static: false,
@@ -211,13 +214,13 @@ TopLevelFnStmt: Stmt = {
     <start:@L> <vis:"pub"?> <linkage:"extern"?> <mut prototype:FnSig<"Ident">> "{" <body:Stmt*> <end:@R> "}" => {
         prototype.is_pub = vis.is_some();
         prototype.is_extern = linkage.is_some();
-        Stmt::new(StmtKind::Fn(Rc::new(RefCell::new(Function { prototype, body }))), SimpleSpan::new(start, end, file_id))
+        Stmt::new(StmtKind::Fn(Box::new(Function { prototype, body })), SimpleSpan::new(start, end, file_id))
     },
 };
 
 LocalFnStmt: Stmt = {
     <start:@L> <prototype:FnSig<"Ident">> "{" <body:Stmt*> <end:@R> "}" =>
-        Stmt::new(StmtKind::Fn(Rc::new(RefCell::new(Function { prototype, body }))), SimpleSpan::new(start, end, file_id)),
+        Stmt::new(StmtKind::Fn(Box::new(Function { prototype, body })), SimpleSpan::new(start, end, file_id)),
 };
 
 MethodName: Symbol = {
@@ -243,24 +246,24 @@ MethodStmt: Stmt = {
     <start:@L> <vis:"pub"?> <stat:"static"?> <mut prototype:FnSig<MethodName>> "{" <body:Stmt*> <end:@R> "}" => {
         prototype.is_pub = vis.is_some();
         prototype.is_static = stat.is_some();
-        Stmt::new(StmtKind::Fn(Rc::new(RefCell::new(Function { prototype, body }))), SimpleSpan::new(start, end, file_id))
+        Stmt::new(StmtKind::Fn(Box::new(Function { prototype, body })), SimpleSpan::new(start, end, file_id))
     },
 };
 
 TopLevelPrototypeStmt: Stmt = {
     <start:@L> <linkage:"extern"?> <mut prototype:FnSig<"Ident">> ";" <end:@R> => {
         prototype.is_extern = linkage.is_some();
-        Stmt::new(StmtKind::Prototype(Rc::new(RefCell::new(prototype))), SimpleSpan::new(start, end, file_id))
+        Stmt::new(StmtKind::Prototype(prototype), SimpleSpan::new(start, end, file_id))
     },
 };
 
 LocalPrototypeStmt<Name>: Stmt = {
     <start:@L> <prototype:FnSig<Name>> ";" <end:@R> =>
-        Stmt::new(StmtKind::Prototype(Rc::new(RefCell::new(prototype))), SimpleSpan::new(start, end, file_id)),
+        Stmt::new(StmtKind::Prototype(prototype), SimpleSpan::new(start, end, file_id)),
 };
 
-Param: (ParamMode, TypedIdentifier) = {
-    <mode:ParamModeRule?> <name:"Ident"> ":" <ty:Type> => (mode.unwrap_or_default(), (name, ty)),
+ParamRule: Param = {
+    <mode:ParamModeRule?> <name:"Ident"> ":" <ty:Type> => Param { name, ty, mode: mode.unwrap_or_default() },
 };
 
 ParamModeRule: ParamMode = {
@@ -360,30 +363,30 @@ MatchArm: MatchArm = {
         MatchArm { case, binding, value, cleanup: vec![] },
 };
 
-ClosureParam: TypedIdentifier = {
-    <start:@L> <name:"Ident"> <ty:(":" <Type>)?> <end:@R> => (
+ClosureParam: Param = {
+    <start:@L> <name:"Ident"> <ty:(":" <Type>)?> <end:@R> => Param {
         name,
-        ty.unwrap_or_else(|| Type::new(type_store.add(TypeKind::Unknown), SimpleSpan::new(start, end, file_id))),
-    ),
+        ty: ty.unwrap_or_else(|| Type::new(type_store.add(TypeKind::Unknown), SimpleSpan::new(start, end, file_id))),
+        mode: ParamMode::Borrow,
+    },
 };
 
 PrimaryExpr: Expr = {
-    <start:@L> "fn" "(" <args:Comma<ClosureParam>> ")" <ret:("->" <Type>)?>
+    <start:@L> "fn" "(" <params:Comma<ClosureParam>> ")" <ret:("->" <Type>)?>
         "{" <body:Stmt*> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         let unknown = Type::new(type_store.add(TypeKind::Unknown), span);
         let prototype = Prototype {
-            modes: vec![ParamMode::Borrow; args.len()],
             name: Symbol::intern("closure").fresh(),
             generic_params: None,
-            args,
+            params,
             ty: ret.unwrap_or(unknown),
             is_pub: false,
             is_extern: false,
             is_static: false,
         };
         // Give the expression a separate occurrence from the return type.
-        Expr::untyped(ExprKind::Closure(Rc::new(RefCell::new(Function { prototype, body }))), span, type_store)
+        Expr::untyped(ExprKind::Closure(Box::new(Function { prototype, body })), span, type_store)
     },
     <start:@L> "if" <cond:Expr> "{" <then:Expr> "}" "else" "{" <other:Expr> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
@@ -547,7 +550,7 @@ DataType: Type = {
 
 // Generic arguments apply to the immediately preceding path component.
 AppliedTypePath: Type = {
-    <base:TypeSegment> <args:GenericArgs?> <end:@R> => {
+    <base:DotPath<AppliedTypePath>> <args:GenericArgs?> <end:@R> => {
         let id = match args {
             Some(args) => type_store.add(TypeKind::GenericInstance(base.get_id(), args.into_iter().map(|t| t.get_id()).collect())),
             None => base.get_id(),
@@ -556,19 +559,14 @@ AppliedTypePath: Type = {
     },
 };
 
-TypeSegment: Type = {
+DotPath<Base>: Type = {
     <start:@L> <name:"Ident"> <end:@R> =>
         Type::new(type_store.add(TypeKind::Named(name)), SimpleSpan::new(start, end, file_id)),
-    <path:AppliedTypePath> "." <name:"Ident"> <end:@R> =>
+    <path:Base> "." <name:"Ident"> <end:@R> =>
         Type::new(type_store.add(TypeKind::Access(path.get_id(), name)), SimpleSpan::new(path.span.start, end, file_id)),
 };
 
-TypePath: Type = {
-    <start:@L> <first:"Ident"> <end:@R> =>
-        Type::new(type_store.add(TypeKind::Named(first)), SimpleSpan::new(start, end, file_id)),
-    <path:TypePath> "." <next:"Ident"> <end:@R> =>
-        Type::new(type_store.add(TypeKind::Access(path.get_id(), next)), SimpleSpan::new(path.span.start, end, file_id)),
-};
+TypePath: Type = DotPath<TypePath>;
 
 GenericParam: GenericParameter = {
     <start:@L> <name:"Ident"> <bounds:(":" <ProtocolBounds>)?> <associated:("<" <Comma<AssociatedBound>> ">")?> <end:@R> =>

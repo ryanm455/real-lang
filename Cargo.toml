@@ -8,5 +8,5 @@ members = [
     "semantic",
     "symbols",
     "compiler-tests",
-    "ir"
-, "errors"]
+    "errors",
+]

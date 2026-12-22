@@ -1,4 +1,4 @@
-use errors::{FileId, Located, SemanticError, SimpleSpan};
+use errors::{Diagnostic, FileId, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::{
     ast::{CallExpr, Expr, ExprKind, Stmt},
@@ -14,13 +14,8 @@ mod ownership;
 
 pub use analyzer::Analyzer;
 
-pub(crate) fn invalid(span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
-    Located::new(
-        SemanticError::InvalidOperation {
-            message: message.into(),
-        },
-        span,
-    )
+pub(crate) fn invalid(span: SimpleSpan, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(span, format!("Invalid operation: {}", message.into()))
 }
 
 /// Synthesize a direct call to a 1-argument lowered method (`{Struct}_{method}`)
@@ -31,8 +26,8 @@ pub(crate) fn call_unary_method(
     arg: Expr,
     method: &str,
     result_ty: Option<Type>,
-    missing: impl FnOnce(Symbol, SimpleSpan) -> Located<SemanticError>,
-) -> Result<Expr, Located<SemanticError>> {
+    missing: impl FnOnce(Symbol, SimpleSpan) -> Diagnostic,
+) -> Result<Expr, Diagnostic> {
     let span = arg.span;
     let Some(def) = target.get_kind(store).composite().cloned() else {
         return Err(invalid(span, "Invalid method target"));
@@ -64,7 +59,7 @@ pub fn semantic_processing(
     file_id: FileId,
     type_store: TypeStorage,
     analyze_only: bool,
-) -> Result<TypeStorage, Vec<Located<SemanticError>>> {
+) -> Result<TypeStorage, Vec<Diagnostic>> {
     let type_store = analyzer::analysis(ast, file_id, type_store)?;
     let mut type_store = desugar::desugar(ast, file_id, type_store).map_err(|e| vec![e])?;
     ownership::lower(ast, &mut type_store).map_err(|e| vec![e])?;

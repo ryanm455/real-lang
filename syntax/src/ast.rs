@@ -1,6 +1,4 @@
-use std::cell::RefCell;
 use std::fmt;
-use std::rc::Rc;
 
 use errors::SimpleSpan;
 use ordered_float::OrderedFloat;
@@ -135,7 +133,7 @@ pub enum ExprKind {
     Literal(Literal),
     Variable(Symbol),
     FunctionValue(Symbol),
-    Closure(Rc<RefCell<Function>>),
+    Closure(Box<Function>),
     ClosureValue {
         function: Symbol,
         captures: Vec<Expr>,
@@ -208,12 +206,18 @@ pub enum ParamMode {
     Consume,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Param {
+    pub name: Symbol,
+    pub ty: Type,
+    pub mode: ParamMode,
+}
+
 #[derive(Clone, Debug)]
 pub struct Prototype {
-    pub modes: Vec<ParamMode>,
     pub name: Symbol,
     pub generic_params: Option<Vec<GenericParameter>>,
-    pub args: Vec<TypedIdentifier>,
+    pub params: Vec<Param>,
     pub ty: Type,
     pub is_pub: bool,
     pub is_extern: bool,
@@ -266,22 +270,7 @@ impl Stmt {
         let mut loop_body = vec![bind];
         loop_body.extend(body);
         let loop_stmt = Self::new(StmtKind::While(condition, loop_body), span);
-        let cond = Expr::new(
-            ExprKind::Literal(Literal::Bool(true)),
-            Type::new(
-                types.add(TypeKind::Builtin(crate::ty::BuiltinType::Bool)),
-                span,
-            ),
-            span,
-        );
-        Self::new(
-            StmtKind::If {
-                cond,
-                body: vec![init, loop_stmt],
-                r#else: Vec::new(),
-            },
-            span,
-        )
+        Self::new(StmtKind::Block(vec![init, loop_stmt]), span)
     }
 
     fn iterator_call(name: &str, argument: Expr, types: &mut TypeStorage) -> Expr {
@@ -304,6 +293,7 @@ impl Stmt {
 
 #[derive(Clone, Debug)]
 pub enum StmtKind {
+    Block(Vec<Stmt>),
     If {
         cond: Expr,
         body: Vec<Stmt>,
@@ -321,12 +311,11 @@ pub enum StmtKind {
     Continue,
     VarDecl(Symbol, bool, Type, Option<Expr>),
     Expr(Expr),
-    Fn(Rc<RefCell<Function>>),
-    Prototype(Rc<RefCell<Prototype>>),
+    Fn(Box<Function>),
+    Prototype(Prototype),
     Struct(UncompiledCompositeType),
     Protocol(UncompiledProtocol),
     Type(bool, TypedIdentifier, Vec<Symbol>),
-    ExternBlock(Vec<Stmt>),
     GlobalDecl(GlobalDecl), // internal
 }
 
@@ -360,7 +349,7 @@ pub struct UncompiledProtocol {
     pub is_pub: bool,
     pub associated_types: Vec<Symbol>,
     pub name: Symbol,
-    pub methods: Vec<Rc<RefCell<Prototype>>>,
+    pub methods: Vec<Prototype>,
 }
 
 fn fmt_joined<T>(
@@ -516,17 +505,14 @@ impl fmt::Display for Function {
 impl fmt::Display for Prototype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "fn {} (", self.name)?;
-        for (i, ((name, ty), mode)) in self.args.iter().zip(&self.modes).enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            let prefix = match mode {
+        fmt_joined(f, &self.params, |f, p| {
+            let prefix = match p.mode {
                 ParamMode::Borrow => "",
                 ParamMode::Mutate => "mut ",
                 ParamMode::Consume => "consuming ",
             };
-            write!(f, "{prefix}{name}: {ty}")?;
-        }
+            write!(f, "{prefix}{}: {}", p.name, p.ty)
+        })?;
         write!(f, ") -> {}", self.ty)
     }
 }
@@ -534,6 +520,11 @@ impl fmt::Display for Prototype {
 impl fmt::Display for StmtKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StmtKind::Block(body) => {
+                writeln!(f, "{{")?;
+                fmt_indented(f, body, "\t")?;
+                f.write_str("}")
+            }
             StmtKind::If { cond, body, r#else } => {
                 writeln!(f, "if {cond} {{")?;
                 fmt_indented(f, body, "\t")?;
@@ -558,8 +549,8 @@ impl fmt::Display for StmtKind {
                 None => write!(f, "let {name}: {ty} = Nil"),
             },
             StmtKind::Expr(expr) => write!(f, "({expr})"),
-            StmtKind::Fn(func) => write!(f, "{}", func.borrow()),
-            StmtKind::Prototype(proto) => write!(f, "{}", proto.borrow()),
+            StmtKind::Fn(func) => write!(f, "{func}"),
+            StmtKind::Prototype(proto) => write!(f, "{proto}"),
             StmtKind::Struct(struct_ty) => {
                 if !struct_ty.cases.is_empty() {
                     writeln!(f, "enum {} {{", struct_ty.name)?;
@@ -581,7 +572,6 @@ impl fmt::Display for StmtKind {
                 f.write_str("\n}")
             }
             StmtKind::Type(..) => f.write_str("Type"),
-            StmtKind::ExternBlock(..) => f.write_str("Extern Block"),
             StmtKind::GlobalDecl((name, ty)) => write!(f, "let {name}: {ty}"),
             StmtKind::Protocol(..) => f.write_str("Protocol"),
         }

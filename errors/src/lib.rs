@@ -1,7 +1,10 @@
-use std::fmt::Display;
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{Mutex, OnceLock},
+};
 
 use ariadne::{Config, IndexType, Label, Report, ReportBuilder, ReportKind};
-use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(&'static str);
@@ -9,6 +12,21 @@ pub struct FileId(&'static str);
 impl FileId {
     pub fn new(filename: &'static str) -> Self {
         Self(filename)
+    }
+
+    pub fn intern(filename: &str) -> Self {
+        static FILES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let mut set = FILES.get_or_init(Default::default).lock().unwrap();
+        if let Some(&existing) = set.get(filename) {
+            return Self(existing);
+        }
+        let leaked: &'static str = Box::leak(filename.to_owned().into_boxed_str());
+        set.insert(leaked);
+        Self(leaked)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
     }
 }
 
@@ -50,168 +68,62 @@ impl ariadne::Span for SimpleSpan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Located<T> {
-    pub value: T,
-    pub span: SimpleSpan,
-}
-
-impl<T> Located<T> {
-    pub fn new(value: T, span: SimpleSpan) -> Self {
-        Self { value, span }
-    }
-}
-
 pub fn error_report(span: SimpleSpan) -> ReportBuilder<'static, SimpleSpan> {
     Report::build(ReportKind::Error, span)
         .with_config(Config::default().with_index_type(IndexType::Byte))
 }
 
-pub trait IntoDiagnosticReport {
-    fn to_diagnostic_report(self) -> Report<'static, SimpleSpan>;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Diagnostic {
+    pub message: String,
+    pub span: SimpleSpan,
+    pub notes: Vec<(SimpleSpan, String)>,
 }
 
-trait Diagnostic: Display {
-    fn to_report(&self, span: SimpleSpan) -> Report<'static, SimpleSpan> {
-        error_report(span)
-            .with_message(self.to_string())
-            .with_label(Label::new(span).with_message("Here"))
-            .finish()
+impl Diagnostic {
+    pub fn error(span: SimpleSpan, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            span,
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn with_note(mut self, span: SimpleSpan, message: impl Into<String>) -> Self {
+        self.notes.push((span, message.into()));
+        self
+    }
+
+    pub fn to_report(self) -> Report<'static, SimpleSpan> {
+        let mut builder = error_report(self.span).with_message(&self.message);
+        if self.notes.is_empty() {
+            builder = builder.with_label(Label::new(self.span).with_message("Here"));
+        } else {
+            for (span, note) in self.notes {
+                builder = builder.with_label(Label::new(span).with_message(note));
+            }
+        }
+        builder.finish()
     }
 }
 
-impl<T: Diagnostic> IntoDiagnosticReport for Located<T> {
-    fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
-        self.value.to_report(self.span)
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Clone)]
 pub enum LexerError {
-    #[error("Builtin is private to the standard library")]
     PrivateBuiltin(usize, usize),
-    #[error("Invalid token")]
     InvalidToken(usize, usize),
 }
 
-#[derive(Debug, Error, Clone)]
-#[error("{message}")]
-pub struct SyntaxError {
-    pub message: String,
-}
-
-impl Diagnostic for SyntaxError {}
-
-#[derive(Debug, Error, Clone)]
-pub enum SemanticError {
-    #[error("Use of moved value: {name}")]
-    UseAfterMove { name: String, moved_at: SimpleSpan },
-    #[error("Undeclared variable: {name}")]
-    UndeclaredVariable { name: String },
-    #[error("Type mismatch: expected {expected}, found {found}")]
-    TypeMismatch { expected: String, found: String },
-    #[error("Redeclaration of variable: {name}")]
-    Redeclaration { name: String },
-    #[error("Mismatched argument count: expected {expected}, found {found}")]
-    MismatchedArgumentCount { expected: usize, found: usize },
-    #[error("Invalid return type: expected {expected}, found {found}")]
-    InvalidReturnType { expected: String, found: String },
-    #[error("Invalid operation: {message}")]
-    InvalidOperation { message: String },
-    #[error("Struct not found: {name}")]
-    StructNotFound { name: String },
-    #[error("Field not found in struct {struct_name}: {field_name}")]
-    FieldNotFound {
-        struct_name: String,
-        field_name: String,
-    },
-    #[error("Method not found in struct {struct_name}: {method_name}")]
-    MethodNotFound {
-        struct_name: String,
-        method_name: String,
-    },
-    #[error("Invalid type: {message}")]
-    InvalidType { message: String },
-    #[error("Type not found: {name}")]
-    TypeNotFound { name: String },
-    #[error("Cannot infer type for {name}")]
-    CannotInferType { name: String },
-    #[error("Cannot assign to immutable variable: {name}")]
-    ImmutableAssignment { name: String },
-    #[error("Duplicate struct field: {name}")]
-    DuplicateStructField { name: String },
-    #[error("Invalid type declaration: {message}")]
-    InvalidTypeDeclaration { message: String },
-    #[error("Invalid return statement: {message}")]
-    InvalidReturnStatement { message: String },
-    #[error("Invalid expression statement: {message}")]
-    InvalidExpressionStatement { message: String },
-    #[error("Cyclic type definition: {name}")]
-    CyclicTypeDefinition { name: String },
-    #[error("Invalid call expression: {message}")]
-    InvalidCallExpression { message: String },
-    #[error("Invalid access expression: {message}")]
-    InvalidAccessExpression { message: String },
-    #[error("Invalid prototype: {message}")]
-    InvalidPrototype { message: String },
-    #[error("Invalid struct body: {message}")]
-    InvalidStructBody { message: String },
-    #[error("Invalid top level statement: {message}")]
-    InvalidTopLevelStatement { message: String },
-    #[error("Invalid statement: {message}")]
-    InvalidStatement { message: String },
-    #[error("Given identifier is not a protocol: {name}")]
-    NotAProtocol { name: String },
-    #[error("Given protocol was not found: {name}")]
-    ProtocolNotFound { name: String },
-    #[error("Type parameter {parameter} has no declared requirement for `{member}`")]
-    MissingRequirement { parameter: String, member: String },
-    #[error("{actual} does not conform to protocol {protocol} required by {parameter}")]
-    ProtocolConstraint {
-        actual: String,
-        protocol: String,
-        parameter: String,
-    },
-    #[error("Type is not generic: {name}")]
-    NotAGenericType { name: String },
-}
-
-impl Diagnostic for SemanticError {
-    fn to_report(&self, span: SimpleSpan) -> Report<'static, SimpleSpan> {
-        if let Self::UseAfterMove { moved_at, .. } = self {
-            return error_report(span)
-                .with_message(self.to_string())
-                .with_label(Label::new(*moved_at).with_message("Ownership moved here"))
-                .with_label(Label::new(span).with_message("Used after move"))
-                .finish();
+impl fmt::Display for LexerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrivateBuiltin(..) => f.write_str("Builtin is private to the standard library"),
+            Self::InvalidToken(..) => f.write_str("Invalid token"),
         }
-        error_report(span)
-            .with_message(self.to_string())
-            .with_label(Label::new(span).with_message("Here"))
-            .finish()
     }
 }
-
-#[derive(Debug, Error, Clone)]
-pub enum IRError {
-    #[error("Invalid IR: {message}")]
-    InvalidIR { message: String },
-}
-
-impl Diagnostic for IRError {}
-
-#[derive(Debug, Error, Clone)]
-pub enum CodegenError {
-    #[error("Undefined variable: {name}")]
-    UndefinedVariable { name: String },
-    #[error("Undefined function: {name}")]
-    UndefinedFunction { name: String },
-    #[error("Unsupported operation: {message}")]
-    UnsupportedOperation { message: String },
-    #[error("Emission error: {message}")]
-    EmissionError { message: String },
-    #[error("Semantic processing failure: {message}")]
-    SemanticProcessingFailure { message: String },
-}
-
-impl Diagnostic for CodegenError {}

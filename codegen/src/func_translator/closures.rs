@@ -3,11 +3,7 @@ use super::*;
 use syntax::ty::BufferOp;
 
 impl FunctionTranslator<'_> {
-    fn function_address(
-        &mut self,
-        name: Symbol,
-        span: SimpleSpan,
-    ) -> Result<Value, Located<CodegenError>> {
+    fn function_address(&mut self, name: Symbol, span: SimpleSpan) -> Result<Value, Diagnostic> {
         let reference = self.lookup_func(name, span)?;
         Ok(self.builder.ins().func_addr(self.ptr_type, reference))
     }
@@ -18,7 +14,7 @@ impl FunctionTranslator<'_> {
         code: Value,
         environment: Value,
         destructor: Value,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let addr = self.allocate(&layout);
         for ((_, offset, _), value) in layout.fields.iter().zip([code, environment, destructor]) {
@@ -33,7 +29,7 @@ impl FunctionTranslator<'_> {
         &mut self,
         name: Symbol,
         expr: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         if self.fn_env.foreign.contains_key(&name) {
             return Err(unsupported(
                 expr.span,
@@ -52,14 +48,14 @@ impl FunctionTranslator<'_> {
         environment: ty::Type,
         destructor: Symbol,
         expr: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&environment, self.store)?;
         let one = self.builder.ins().iconst(types::I64, 1);
         let addr = self.buffer(one, &layout, expr.span)?;
         for (capture, (_, offset, field)) in captures.iter().zip(&layout.fields) {
             let value = self.translate_expr(capture)?;
             let value = self.copy_value(value, field);
-            let destination = self.builder.ins().iadd_imm(addr, i64::from(*offset));
+            let destination = self.field_addr(addr, *offset);
             self.write_at(destination, value, field);
         }
         let code = self.function_address(name, expr.span)?;
@@ -67,33 +63,19 @@ impl FunctionTranslator<'_> {
         self.write_callable(expr, code, addr, destructor)
     }
 
-    pub(super) fn release_closure(
-        &mut self,
-        value: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
+    pub(super) fn release_closure(&mut self, value: &ast::Expr) -> Result<Value, Diagnostic> {
         let addr = self.translate_expr(value)?;
         let width = self.ptr_type.bytes() as i32;
-        let environment = self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), addr, width);
-        let mut error = None;
-        self.emit_if(environment, |this| {
+        let environment = self.load_ptr(addr, width);
+        self.try_emit_if(environment, |this| {
             let last = this.buffer_ownership(BufferOp::Release, environment);
-            this.emit_if(last, |this| {
-                let destructor =
-                    this.builder
-                        .ins()
-                        .load(this.ptr_type, MemFlags::new(), addr, 2 * width);
+            this.try_emit_if(last, |this| {
+                let destructor = this.load_ptr(addr, 2 * width);
                 this.call_callable_address(destructor, &[environment], None);
-                if let Err(err) = this.free_buffer(environment, value.span) {
-                    error = Some(err);
-                }
-            });
-        });
-        if let Some(err) = error {
-            return Err(err);
-        }
+                this.free_buffer(environment, value.span)?;
+                Ok(())
+            })
+        })?;
         Ok(self.null())
     }
 
@@ -116,15 +98,8 @@ impl FunctionTranslator<'_> {
         has_result_slot: bool,
         result: Option<Type>,
     ) -> Option<Value> {
-        let width = self.ptr_type.bytes() as i32;
-        let code = self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), callable, 0);
-        let environment = self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), callable, width);
+        let code = self.load_ptr(callable, 0);
+        let environment = self.load_ptr(callable, self.ptr_type.bytes() as i32);
         let captured = self.builder.create_block();
         let plain = self.builder.create_block();
         let done = self.builder.create_block();

@@ -7,7 +7,7 @@ pub(super) fn check_constructor(
     case: Option<Symbol>,
     arity: usize,
     span: SimpleSpan,
-) -> Result<(), Located<SemanticError>> {
+) -> Result<(), Diagnostic> {
     let Some(case) = case else {
         return if def.cases.is_empty() {
             Ok(())
@@ -53,10 +53,7 @@ impl Analyzer {
         let ExprKind::Variable(name) = base.kind else {
             return None;
         };
-        let ty = self.symbol_table.lookup(&name)?;
-        let TypeKind::CompositeDefinition(def) = ty.get_kind(&self.type_store) else {
-            return None;
-        };
+        let def = self.lookup_struct_def(name)?;
         (!def.borrow().cases.is_empty()).then_some((name, *case))
     }
 
@@ -66,7 +63,7 @@ impl Analyzer {
         name: Symbol,
         case: Symbol,
         resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Located<SemanticError>> {
+    ) -> Result<(), Diagnostic> {
         let ExprKind::Call(call) = &mut expr.kind else {
             unreachable!()
         };
@@ -84,7 +81,7 @@ impl Analyzer {
         };
         expr.ty = self.constructor(&mut inst, expr.span, resolving, Some(case))?;
         if inst.fields.is_empty() {
-            let nil = Type::new(self.type_store.add(TypeKind::Nil), expr.span);
+            let nil = self.type_store.nil(expr.span);
             inst.fields.push((
                 case,
                 Expr::new(ExprKind::Literal(Literal::Nil), nil, expr.span),
@@ -100,9 +97,9 @@ impl Analyzer {
         expected: Type,
         span: SimpleSpan,
         resolving: &mut HashSet<Symbol>,
-    ) -> Result<Type, Located<SemanticError>> {
+    ) -> Result<Type, Diagnostic> {
         let ty = *self.analyze_expr(&mut m.subject, resolving);
-        let TypeKind::CompositeInstance(def) = ty.get_kind(&self.type_store).clone() else {
+        let TypeKind::Composite(def) = ty.get_kind(&self.type_store).clone() else {
             return Err(invalid(span, "Expected an enum value in match"));
         };
         let (cases, fields) = {
@@ -129,8 +126,7 @@ impl Analyzer {
             }
             self.symbol_table.enter_scope();
             if let (Some(name), Some((_, ty, _))) = (arm.binding, field) {
-                let value = self.convert_definition_to_instance(ty);
-                self.symbol_table.add_symbol(name, value);
+                self.symbol_table.add_symbol(name, Binding::Value(*ty));
             }
             if let Some(target) = result {
                 self.check_expected(&mut arm.value, target, resolving);

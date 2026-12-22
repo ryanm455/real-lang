@@ -1,10 +1,8 @@
 use std::collections::HashMap;
 
-use errors::{FileId, Located, SemanticError, SimpleSpan};
+use errors::{Diagnostic, FileId, SimpleSpan};
 use symbols::interner::Symbol;
-use syntax::ast::{
-    BinOp, Expr, ExprKind, Literal, Stmt, StmtKind, UncompiledCompositeType,
-};
+use syntax::ast::{BinOp, Expr, ExprKind, Literal, Stmt, StmtKind, UncompiledCompositeType};
 use syntax::ty::{BuiltinType, Type, TypeKind};
 use syntax::type_provider::TypeStorage;
 use syntax::visit::{TryAstMut, try_walk_expr_mut};
@@ -13,7 +11,7 @@ pub fn desugar(
     ast: &mut Vec<Stmt>,
     file_id: FileId,
     type_store: TypeStorage,
-) -> Result<TypeStorage, Located<SemanticError>> {
+) -> Result<TypeStorage, Diagnostic> {
     let mut desugarer = Desugarer::new(file_id, type_store);
     desugarer.desugar(ast)?;
     Ok(desugarer.type_store)
@@ -57,7 +55,7 @@ impl Desugarer {
         }
     }
 
-    pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+    pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         let mut new_ast = Vec::new();
         // A specialization can be emitted after its first use.
         self.register_structs(ast.iter());
@@ -68,9 +66,12 @@ impl Desugarer {
         Ok(())
     }
 
-    fn desugar_cond(&mut self, cond: &mut Expr) -> Result<(), Located<SemanticError>> {
+    fn desugar_cond(&mut self, cond: &mut Expr) -> Result<(), Diagnostic> {
         let span = cond.span;
-        let ty = Type::new(self.type_store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+        let ty = Type::new(
+            self.type_store.add(TypeKind::Builtin(BuiltinType::Bool)),
+            span,
+        );
         let inner = std::mem::replace(cond, Expr::new(ExprKind::Literal(Literal::Nil), ty, span));
         *cond = Expr::new(
             ExprKind::Access(Box::new(inner), Symbol::intern("value")),
@@ -80,11 +81,7 @@ impl Desugarer {
         self.visit_expr(cond)
     }
 
-    fn desugar_stmt(
-        &mut self,
-        mut stmt: Stmt,
-        out: &mut Vec<Stmt>,
-    ) -> Result<(), Located<SemanticError>> {
+    fn desugar_stmt(&mut self, mut stmt: Stmt, out: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         match &mut stmt.kind {
             StmtKind::Struct(struct_stmt) => {
                 let methods = self.desugar_struct(struct_stmt)?;
@@ -92,10 +89,7 @@ impl Desugarer {
                 return Ok(());
             }
             StmtKind::Type(..) | StmtKind::Protocol(..) => return Ok(()),
-            StmtKind::ExternBlock(block) => {
-                out.extend(std::mem::take(block));
-                return Ok(());
-            }
+            StmtKind::Block(body) => self.desugar(body)?,
             StmtKind::If { cond, body, r#else } => {
                 self.desugar_cond(cond)?;
                 self.desugar(body)?;
@@ -123,10 +117,9 @@ impl Desugarer {
                 inc,
                 body,
             } => {
-                let mut inits = Vec::new();
-                let prev = std::mem::replace(init.as_mut(), Stmt::new(StmtKind::Break, stmt.span));
-                self.desugar_stmt(prev, &mut inits)?;
-                **init = inits.into_iter().next().unwrap();
+                if let StmtKind::VarDecl(_, _, _, Some(value)) = &mut init.kind {
+                    self.visit_expr(value)?;
+                }
                 self.desugar_cond(cond)?;
                 self.visit_expr(inc)?;
                 self.desugar(body)?;
@@ -137,7 +130,7 @@ impl Desugarer {
                 }
             }
             StmtKind::Expr(expr) => self.visit_expr(expr)?,
-            StmtKind::Fn(f) => self.desugar(&mut f.borrow_mut().body)?,
+            StmtKind::Fn(f) => self.desugar(&mut f.body)?,
             StmtKind::Break | StmtKind::Continue | StmtKind::Prototype(..) => {}
             StmtKind::GlobalDecl(_) => unreachable!(),
         }
@@ -151,77 +144,56 @@ impl Desugarer {
         fields: Vec<(Symbol, Expr)>,
         ty: Type,
         span: SimpleSpan,
-    ) -> Result<Expr, Located<SemanticError>> {
-        let field_info = self
-            .composites
-            .get(&struct_name)
-            .cloned()
-            .ok_or_else(|| {
-                Located::new(
-                    SemanticError::StructNotFound {
-                        name: struct_name.to_string(),
-                    },
-                    span,
-                )
+    ) -> Result<Expr, Diagnostic> {
+        let field_info =
+            self.composites.get(&struct_name).cloned().ok_or_else(|| {
+                Diagnostic::error(span, format!("Struct not found: {struct_name}"))
             })?;
+        let mut provided: HashMap<_, _> = fields.into_iter().collect();
 
         let desugared_fields = field_info
             .into_iter()
             .map(|(name, default_expr)| {
-                let mut field_expr = fields
-                    .iter()
-                    .find(|(field_name, _)| *field_name == name)
-                    .map(|(_, expr)| expr.clone())
-                    .or(default_expr)
-                    .ok_or_else(|| {
-                        Located::new(
-                            SemanticError::InvalidStructBody {
-                                message: format!("Missing initializer for field {name}"),
-                            },
-                            span,
-                        )
-                    })?;
+                let mut field_expr = provided.remove(&name).or(default_expr).ok_or_else(|| {
+                    Diagnostic::error(
+                        span,
+                        format!("Invalid struct body: Missing initializer for field {name}"),
+                    )
+                })?;
                 self.visit_expr(&mut field_expr)?;
                 Ok((name, field_expr))
             })
-            .collect::<Result<Vec<_>, Located<SemanticError>>>()?;
+            .collect::<Result<Vec<_>, Diagnostic>>()?;
 
         Ok(Expr::new(ExprKind::Record(desugared_fields), ty, span))
     }
 
     fn desugar_struct(
         &mut self,
-        struct_stmt: &UncompiledCompositeType,
-    ) -> Result<Vec<Stmt>, Located<SemanticError>> {
+        struct_stmt: &mut UncompiledCompositeType,
+    ) -> Result<Vec<Stmt>, Diagnostic> {
         let struct_name = struct_stmt.name;
         let mut methods = Vec::new();
         let mut fields = Vec::new();
 
-        for body in &struct_stmt.body {
-            match &body.kind {
+        for body in std::mem::take(&mut struct_stmt.body) {
+            match body.kind {
                 StmtKind::Type(..) => {}
-                StmtKind::VarDecl(name, _, _, default) => {
-                    let mut default = default.clone();
+                StmtKind::VarDecl(name, _, _, mut default) => {
                     if let Some(expr) = &mut default {
                         self.visit_expr(expr)?;
                     }
-                    fields.push((*name, default));
+                    fields.push((name, default));
                 }
-                StmtKind::Fn(method) => {
-                    let method_name = format!(
-                        "{}_{}",
-                        struct_name.as_str(),
-                        method.borrow().prototype.name.as_str()
-                    );
-                    method.borrow_mut().prototype.name = Symbol::intern(&method_name);
-                    methods.push(Stmt::new(StmtKind::Fn(method.clone()), body.span));
+                StmtKind::Fn(mut method) => {
+                    method.prototype.name =
+                        Symbol::intern(&format!("{struct_name}_{}", method.prototype.name));
+                    methods.push(Stmt::new(StmtKind::Fn(method), body.span));
                 }
                 _ => {
-                    return Err(Located::new(
-                        SemanticError::InvalidStructBody {
-                            message: "Only type declarations, variable declarations, and functions are allowed in struct bodies".to_string(),
-                        },
+                    return Err(Diagnostic::error(
                         SimpleSpan::dummy(self.file_id),
+                        "Invalid struct body: Only type declarations, variable declarations, and functions are allowed in struct bodies",
                     ));
                 }
             }
@@ -234,17 +206,7 @@ impl Desugarer {
 }
 
 impl TryAstMut for Desugarer {
-    type Error = Located<SemanticError>;
-
-    fn visit_stmt(&mut self, stmt: &mut Stmt) -> Result<(), Self::Error> {
-        let mut out = Vec::new();
-        let owned = std::mem::replace(stmt, Stmt::new(StmtKind::Break, stmt.span));
-        self.desugar_stmt(owned, &mut out)?;
-        if let Some(first) = out.into_iter().next() {
-            *stmt = first;
-        }
-        Ok(())
-    }
+    type Error = Diagnostic;
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), Self::Error> {
         let span = expr.span;
@@ -276,11 +238,12 @@ impl TryAstMut for Desugarer {
                     .get_kind(&self.type_store)
                     .signature(call.callee.span)
                     .ok_or_else(|| {
-                        Located::new(
-                            SemanticError::InvalidCallExpression {
-                                message: format!("LHS is not callable saw type: {}", call.callee.ty),
-                            },
+                        Diagnostic::error(
                             call.callee.span,
+                            format!(
+                                "Invalid call expression: LHS is not callable saw type: {}",
+                                call.callee.ty
+                            ),
                         )
                     })?;
                 for arg in &mut call.args {
@@ -320,10 +283,6 @@ impl TryAstMut for Desugarer {
                     unreachable!()
                 };
                 self.visit_expr(&mut inner)?;
-                // A literal conversion invokes the protocol initializer.
-                if !matches!(target.get_kind(&self.type_store), TypeKind::CompositeInstance(_)) {
-                    return Err(crate::invalid(inner.span, "Invalid literal target"));
-                }
                 *expr = crate::call_unary_method(
                     &mut self.type_store,
                     target,
@@ -331,17 +290,14 @@ impl TryAstMut for Desugarer {
                     "init",
                     Some(target),
                     |struct_name, span| {
-                        Located::new(
-                            SemanticError::MethodNotFound {
-                                struct_name: struct_name.to_string(),
-                                method_name: "init".into(),
-                            },
+                        Diagnostic::error(
                             span,
+                            format!("Method not found in struct {struct_name}: init"),
                         )
                     },
                 )?;
             }
-            ExprKind::Closure(f) => self.desugar(&mut f.borrow_mut().body)?,
+            ExprKind::Closure(f) => self.desugar(&mut f.body)?,
             _ => try_walk_expr_mut(self, expr)?,
         }
         Ok(())

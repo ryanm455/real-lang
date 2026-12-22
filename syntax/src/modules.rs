@@ -9,7 +9,7 @@ use crate::{
     ast::{Expr, ExprKind, Function, GenericBounds, GenericParameter, Prototype, Stmt, StmtKind},
     ty::{Type, TypeId, TypeKind},
     type_provider::TypeStorage,
-    visit::{AstMut, walk_expr_mut},
+    visit::{AstMut, walk_expr_mut, walk_stmt_mut},
 };
 
 /// A top-level source declaration and whether another module may import it.
@@ -17,14 +17,8 @@ pub fn declaration(stmt: &Stmt) -> Option<(Symbol, bool)> {
     match &stmt.kind {
         StmtKind::Struct(def) => Some((def.name, def.is_pub)),
         StmtKind::Protocol(def) => Some((def.name, def.is_pub)),
-        StmtKind::Fn(f) => {
-            let p = &f.borrow().prototype;
-            Some((p.name, p.is_pub))
-        }
-        StmtKind::Prototype(p) => {
-            let p = p.borrow();
-            Some((p.name, p.is_pub))
-        }
+        StmtKind::Fn(f) => Some((f.prototype.name, f.prototype.is_pub)),
+        StmtKind::Prototype(p) => Some((p.name, p.is_pub)),
         StmtKind::Type(public, (name, _), _) => Some((*name, *public)),
         StmtKind::VarDecl(name, ..) => Some((*name, false)),
         _ => None,
@@ -73,28 +67,26 @@ impl ModuleNames<'_> {
         self.shadowed.last_mut().unwrap().insert(symbol);
     }
 
-    fn push(&mut self) {
+    fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
         self.shadowed.push(HashSet::new());
-    }
-
-    fn pop(&mut self) {
+        f(self);
         self.shadowed.pop();
     }
 
     fn block(&mut self, stmts: &mut [Stmt]) {
-        self.push();
-        // Local declarations that participate in the block's declaration pass.
-        for statement in &*stmts {
-            if !matches!(statement.kind, StmtKind::VarDecl(..))
-                && let Some((symbol, _)) = declaration(statement)
-            {
-                self.bind(symbol);
+        self.scoped(|this| {
+            // Local declarations that participate in the block's declaration pass.
+            for statement in &*stmts {
+                if !matches!(statement.kind, StmtKind::VarDecl(..))
+                    && let Some((symbol, _)) = declaration(statement)
+                {
+                    this.bind(symbol);
+                }
             }
-        }
-        for stmt in stmts {
-            self.statement(stmt, None);
-        }
-        self.pop();
+            for stmt in stmts {
+                this.statement(stmt, None);
+            }
+        });
     }
 
     fn generic_params(&mut self, params: Option<&[GenericParameter]>) {
@@ -136,20 +128,20 @@ impl ModuleNames<'_> {
 
     fn signature(&mut self, prototype: &Prototype) {
         self.generic_params(prototype.generic_params.as_deref());
-        for (_, ty) in &prototype.args {
-            self.ty(*ty);
+        for p in &prototype.params {
+            self.ty(p.ty);
         }
         self.ty(prototype.ty);
     }
 
     fn function(&mut self, function: &mut Function) {
-        self.push();
-        self.signature(&function.prototype);
-        for (arg, _) in &function.prototype.args {
-            self.bind(*arg);
-        }
-        self.block(&mut function.body);
-        self.pop();
+        self.scoped(|this| {
+            this.signature(&function.prototype);
+            for p in &function.prototype.params {
+                this.bind(p.name);
+            }
+            this.block(&mut function.body);
+        });
     }
 
     fn statement(&mut self, stmt: &mut Stmt, declarations: Option<&Names>) {
@@ -160,16 +152,12 @@ impl ModuleNames<'_> {
                 .unwrap_or(name)
         };
         match &mut stmt.kind {
+            StmtKind::Block(body) => self.block(body),
             StmtKind::If { cond, body, r#else } => {
                 self.visit_expr(cond);
                 self.block(body);
                 if !r#else.is_empty() {
                     self.block(r#else);
-                }
-            }
-            StmtKind::Return(value) => {
-                if let Some(value) = value {
-                    self.visit_expr(value);
                 }
             }
             StmtKind::While(cond, body) => {
@@ -181,15 +169,12 @@ impl ModuleNames<'_> {
                 cond,
                 inc,
                 body,
-            } => {
-                self.push();
-                self.statement(init, None);
-                self.visit_expr(cond);
-                self.visit_expr(inc);
-                self.block(body);
-                self.pop();
-            }
-            StmtKind::Break | StmtKind::Continue => {}
+            } => self.scoped(|this| {
+                this.statement(init, None);
+                this.visit_expr(cond);
+                this.visit_expr(inc);
+                this.block(body);
+            }),
             StmtKind::VarDecl(name, _, ty, value) => {
                 self.ty(*ty);
                 if let Some(value) = value {
@@ -198,18 +183,13 @@ impl ModuleNames<'_> {
                 *name = declared(*name);
                 self.bind(*name);
             }
-            StmtKind::Expr(expr) => self.visit_expr(expr),
             StmtKind::Fn(f) => {
-                let mut f = f.borrow_mut();
                 f.prototype.name = declared(f.prototype.name);
-                self.function(&mut f);
+                self.function(f);
             }
             StmtKind::Prototype(p) => {
-                let mut p = p.borrow_mut();
                 p.name = declared(p.name);
-                self.push();
-                self.signature(&p);
-                self.pop();
+                self.scoped(|this| this.signature(p));
             }
             StmtKind::Struct(def) => {
                 def.name = declared(def.name);
@@ -219,61 +199,55 @@ impl ModuleNames<'_> {
                 for implementation in &mut def.conditional {
                     implementation.protocol = self.rename(implementation.protocol);
                 }
-                self.push();
-                self.generic_params(def.generic_params.as_deref());
-                for member in &def.body {
-                    if let StmtKind::Type(_, (name, _), _) = member.kind {
-                        self.bind(name);
-                    }
-                }
-                for member in &mut def.body {
-                    // A struct's fields don't introduce lexical variables in
-                    // methods. Associated type declarations do introduce names.
-                    if let StmtKind::VarDecl(_, _, ty, value) = &mut member.kind {
-                        self.ty(*ty);
-                        if let Some(value) = value {
-                            self.visit_expr(value);
+                self.scoped(|this| {
+                    this.generic_params(def.generic_params.as_deref());
+                    for member in &def.body {
+                        if let StmtKind::Type(_, (name, _), _) = member.kind {
+                            this.bind(name);
                         }
-                    } else {
-                        self.statement(member, None);
                     }
-                }
-                for implementation in &mut def.conditional {
-                    self.bounds(&implementation.bounds);
-                    for method in &mut implementation.methods {
-                        self.statement(method, None);
+                    for member in &mut def.body {
+                        // A struct's fields don't introduce lexical variables in
+                        // methods. Associated type declarations do introduce names.
+                        if let StmtKind::VarDecl(_, _, ty, value) = &mut member.kind {
+                            this.ty(*ty);
+                            if let Some(value) = value {
+                                this.visit_expr(value);
+                            }
+                        } else {
+                            this.statement(member, None);
+                        }
                     }
-                }
-                self.pop();
+                    for implementation in &mut def.conditional {
+                        this.bounds(&implementation.bounds);
+                        for method in &mut implementation.methods {
+                            this.statement(method, None);
+                        }
+                    }
+                });
             }
             StmtKind::Protocol(def) => {
                 def.name = declared(def.name);
-                self.push();
-                for &associated in &def.associated_types {
-                    self.bind(associated);
-                }
-                for method in &def.methods {
-                    self.push();
-                    self.signature(&method.borrow());
-                    self.pop();
-                }
-                self.pop();
+                self.scoped(|this| {
+                    for &associated in &def.associated_types {
+                        this.bind(associated);
+                    }
+                    for method in &def.methods {
+                        this.scoped(|this| this.signature(method));
+                    }
+                });
             }
             StmtKind::Type(_, (name, ty), params) => {
                 *name = declared(*name);
-                self.push();
-                for param in params {
-                    self.bind(*param);
-                }
-                self.ty(*ty);
-                self.pop();
-            }
-            StmtKind::ExternBlock(stmts) => {
-                for statement in stmts {
-                    self.statement(statement, None);
-                }
+                self.scoped(|this| {
+                    for param in params {
+                        this.bind(*param);
+                    }
+                    this.ty(*ty);
+                });
             }
             StmtKind::GlobalDecl(..) => unreachable!("module resolution precedes lowering"),
+            _ => walk_stmt_mut(self, stmt),
         }
     }
 }
@@ -287,7 +261,7 @@ impl AstMut for ModuleNames<'_> {
         self.ty(expr.ty);
         match &mut expr.kind {
             ExprKind::Variable(name) | ExprKind::FunctionValue(name) => *name = self.rename(*name),
-            ExprKind::Closure(function) => self.function(&mut function.borrow_mut()),
+            ExprKind::Closure(function) => self.function(function),
             ExprKind::ClosureValue { .. } | ExprKind::DropClosure(_) => {
                 unreachable!("module resolution precedes closure lowering")
             }
@@ -307,12 +281,12 @@ impl AstMut for ModuleNames<'_> {
             ExprKind::Match(m) => {
                 self.visit_expr(&mut m.subject);
                 for arm in &mut m.arms {
-                    self.push();
-                    if let Some(binding) = arm.binding {
-                        self.bind(binding);
-                    }
-                    self.visit_expr(&mut arm.value);
-                    self.pop();
+                    self.scoped(|this| {
+                        if let Some(binding) = arm.binding {
+                            this.bind(binding);
+                        }
+                        this.visit_expr(&mut arm.value);
+                    });
                 }
             }
             ExprKind::Coercion { ty, .. } => {

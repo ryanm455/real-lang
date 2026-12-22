@@ -134,7 +134,8 @@ fn imported_modules_cannot_see_file_internals_or_raw_stdio() {
             "Builtin is private",
         ),
     ] {
-        let (dir, _) = common::project(&[("main.rl", "import {bad} from lib;"), ("lib.rl", source)]);
+        let (dir, _) =
+            common::project(&[("main.rl", "import {bad} from lib;"), ("lib.rl", source)]);
         let result = common::run_cli(dir.path(), &["--analyze-only", "main.rl"]);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(1), "{source}: {stderr}");

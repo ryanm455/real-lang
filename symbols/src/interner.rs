@@ -1,21 +1,22 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
-use typed_arena::Arena;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Symbol(u32);
 
 impl Symbol {
     pub fn intern(string: &str) -> Self {
-        INTERNER.with(|interner| interner.borrow_mut().intern(string))
+        interner().lock().unwrap().intern(string)
     }
 
     pub fn as_str(self) -> &'static str {
-        INTERNER.with(|interner| interner.borrow().as_str(self))
+        interner().lock().unwrap().as_str(self)
     }
 
     pub fn fresh(self) -> Self {
-        INTERNER.with(|interner| interner.borrow_mut().fresh(self))
+        interner().lock().unwrap().fresh(self)
     }
 
     pub fn as_usize(self) -> usize {
@@ -25,7 +26,7 @@ impl Symbol {
 
 impl std::fmt::Display for Symbol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
+        f.write_str(self.as_str())
     }
 }
 
@@ -37,7 +38,6 @@ impl std::fmt::Debug for Symbol {
 
 #[derive(Default)]
 struct Interner {
-    strings: Arena<String>,
     string_refs: Vec<&'static str>,
     string_to_symbol: HashMap<&'static str, Symbol>,
     fresh_id: u32,
@@ -48,10 +48,7 @@ impl Interner {
         if let Some(&symbol) = self.string_to_symbol.get(string) {
             return symbol;
         }
-
-        let string_ref = self.strings.alloc(string.to_string());
-        let string_ref: &'static str = unsafe { &*(string_ref.as_str() as *const str) };
-
+        let string_ref: &'static str = Box::leak(string.to_owned().into_boxed_str());
         let symbol = Symbol(self.string_refs.len() as u32);
         self.string_refs.push(string_ref);
         self.string_to_symbol.insert(string_ref, symbol);
@@ -74,8 +71,9 @@ impl Interner {
     }
 }
 
-thread_local! {
-    static INTERNER: RefCell<Interner> = RefCell::new(Interner::default());
+fn interner() -> &'static Mutex<Interner> {
+    static INTERNER: OnceLock<Mutex<Interner>> = OnceLock::new();
+    INTERNER.get_or_init(Default::default)
 }
 
 #[cfg(test)]
@@ -103,7 +101,7 @@ mod tests {
         let s0 = Symbol::intern("s0");
         let fresh = s0.fresh();
         assert_ne!(s0, fresh);
-        assert_eq!("s0#0", fresh.as_str());
+        assert!(fresh.as_str().starts_with("s0#"));
     }
 
     #[test]
@@ -116,11 +114,7 @@ mod tests {
     #[test]
     fn test_contains() {
         Symbol::intern("while");
-
-        let kw = "while";
-        assert!(INTERNER.with(|i| i.borrow().contains(kw)));
-
-        let non_kw = "Pig";
-        assert!(!INTERNER.with(|i| i.borrow().contains(non_kw)));
+        assert!(interner().lock().unwrap().contains("while"));
+        assert!(!interner().lock().unwrap().contains("Pig"));
     }
 }

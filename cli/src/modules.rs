@@ -6,7 +6,7 @@ use std::{
 };
 
 use ariadne::Label;
-use errors::{FileId, IntoDiagnosticReport, SimpleSpan, error_report};
+use errors::{FileId, SimpleSpan, error_report};
 use symbols::interner::Symbol;
 use syntax::{
     SourceOrigin,
@@ -17,7 +17,7 @@ use syntax::{
 };
 
 use crate::{
-    Diagnostics, LEXICAL, ReportTy, SourceMap,
+    Diagnostics, ReportTy, SourceMap,
     api_docs::ApiDocs,
     packages::{self, Project},
 };
@@ -56,7 +56,6 @@ pub(super) fn load(
         loaded: HashMap::new(),
         statements: Vec::new(),
         project,
-        next_module: 0,
         documentation: document.then(ApiDocs::default),
     };
     if let Err(report) = loader.entry(path, display) {
@@ -73,7 +72,6 @@ pub(super) fn load(
 struct Loader<'project> {
     root: PathBuf,
     project: Option<&'project Project>,
-    next_module: usize,
     documentation: Option<ApiDocs>,
     types: TypeStorage,
     sources: SourceMap,
@@ -116,12 +114,12 @@ impl Loader<'_> {
             report(origin, format!("Cannot read {display}: {err}"))
         })?;
         if self.verbose {
-            println!("{} Parsing {display}", LEXICAL);
+            println!("Parsing {display}");
         }
         self.sources.insert(display, Cow::Owned(source.clone()));
         let types = std::mem::take(&mut self.types);
         let (unit, types) = parse_unit(display, &source, types, SourceOrigin::User)
-            .map_err(|err| Box::new(err.to_diagnostic_report()))?;
+            .map_err(|err| Box::new(err.to_report()))?;
         self.types = types;
         Ok(unit)
     }
@@ -139,19 +137,12 @@ impl Loader<'_> {
             // not the working directory or each importing file's directory.
             self.root = canonical.parent().unwrap().to_path_buf();
             self.stack.push(canonical);
-            let mut declared = Names::new();
-            for stmt in &unit.statements {
-                if let Some((symbol, _)) = declaration(stmt) {
-                    declared.insert(symbol, symbol);
-                }
-                if let StmtKind::ExternBlock(prototypes) = &stmt.kind {
-                    for p in prototypes {
-                        if let Some((symbol, _)) = declaration(p) {
-                            declared.insert(symbol, symbol);
-                        }
-                    }
-                }
-            }
+            let declared: Names = unit
+                .statements
+                .iter()
+                .filter_map(declaration)
+                .map(|(symbol, _)| (symbol, symbol))
+                .collect();
             let names = self.include_imports(&unit.imports, &declared, package)?;
             resolve_names(&mut unit.statements, &declared, &names, &mut self.types);
             self.stack.pop();
@@ -171,12 +162,11 @@ impl Loader<'_> {
             if import.names.is_empty() {
                 return Err(report(import.span, "An import must list at least one name"));
             }
-            let found = self.discover(import, package)?;
             let ModuleFile {
                 module,
                 path,
                 package,
-            } = found;
+            } = self.discover(import, package)?;
             self.read_module(&module, &path, import.span, package.as_deref())?;
             let exports = &self.loaded[&path];
             for &name in &import.names {
@@ -220,8 +210,8 @@ impl Loader<'_> {
             .collect::<Vec<_>>();
         let name = pieces.join("::");
         let (package, file) = if let Some((project, source)) = self.project.zip(source_package) {
-            let (name, file) = project.resolve_import(source, &pieces);
-            (Some(name), file)
+            let (pkg, file) = project.resolve_import(source, &pieces);
+            (Some(pkg), file)
         } else {
             (None, packages::source_file(&self.root, &pieces))
         };
@@ -275,17 +265,24 @@ impl Loader<'_> {
         if self.loaded.contains_key(path) {
             return Ok(());
         }
-        let display = Box::leak(path.display().to_string().into_boxed_str());
+        let display = FileId::intern(&path.display().to_string()).as_str();
         self.stack.push(path.to_path_buf());
-        let module_id = self.next_module;
-        self.next_module += 1;
         let mut unit = self.read_file(path, display, imported_at)?;
         self.document(Some(module), package, &unit);
         let mut local = Names::new();
         let mut exports = Exports::new();
+        let canonical_module = package.map(|pkg| {
+            let rel = self
+                .project
+                .and_then(|p| path.strip_prefix(p.root_dir()).ok())
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            format!("{pkg}::{rel}")
+        });
         for statement in &unit.statements {
             let permitted = match &statement.kind {
-                StmtKind::Fn(f) => !f.borrow().prototype.is_extern,
+                StmtKind::Fn(f) => !f.prototype.is_extern,
                 StmtKind::Struct(_) | StmtKind::Protocol(_) | StmtKind::Type(..) => true,
                 _ => false,
             };
@@ -298,10 +295,9 @@ impl Loader<'_> {
             let (name, public) = declaration(statement).unwrap();
             // '$' is not an identifier character. The separator cannot occur
             // in a source name, so distinct module/name pairs stay distinct.
-            let identity = if package.is_some() {
-                format!("$package_module${module_id}${name}")
-            } else {
-                format!("$module${module}${name}")
+            let identity = match &canonical_module {
+                Some(key) => format!("$pkg${key}${name}"),
+                None => format!("$module${module}${name}"),
             };
             let resolved = Symbol::intern(&identity);
             if local.insert(name, resolved).is_some() {

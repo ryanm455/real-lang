@@ -1,23 +1,24 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
-use errors::{FileId, Located, SemanticError, SimpleSpan};
+use errors::{Diagnostic, FileId, SimpleSpan};
 use symbols::interner::Symbol;
 use symbols::table::SymbolTable;
 use syntax::ast::{
-    Expr, ExprKind, Function, Literal, MatchExpr, ParamMode, Prototype, Stmt, StmtKind,
+    Expr, ExprKind, Function, Literal, MatchExpr, Param, ParamMode, Prototype, Stmt, StmtKind,
     TypedIdentifier,
 };
 use syntax::ty::{BuiltinType, Type, TypeKind};
 use syntax::type_provider::TypeStorage;
-use syntax::visit::{AstVisit, TryAstMut, try_walk_expr_mut, try_walk_stmt_mut, walk_expr, walk_stmt};
+use syntax::visit::{
+    AstVisit, TryAstMut, try_walk_expr_mut, try_walk_stmt_mut, walk_expr, walk_stmt,
+};
 
-type LiftedMap = HashMap<Symbol, (Rc<RefCell<Function>>, Vec<TypedIdentifier>)>;
+type LiftedInfo = (Symbol, Vec<TypedIdentifier>);
 
 pub struct LambdaLifter<'a> {
     store: &'a mut TypeStorage,
-    lifted_functions: LiftedMap,
+    lifted_info: HashMap<Symbol, LiftedInfo>,
+    emitted: Vec<Function>,
     counter: usize,
     symbol_table: SymbolTable<Type>,
     file_id: FileId,
@@ -27,47 +28,46 @@ impl<'a> LambdaLifter<'a> {
     pub fn new(file_id: FileId, store: &'a mut TypeStorage) -> Self {
         LambdaLifter {
             store,
-            lifted_functions: HashMap::new(),
+            lifted_info: HashMap::new(),
+            emitted: Vec::new(),
             counter: 0,
             symbol_table: SymbolTable::new(),
             file_id,
         }
     }
 
-    pub fn lift_ast(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+    pub fn lift_ast(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         self.symbol_table.enter_scope();
         self.lift_stmts(ast)?;
 
         let mut replacer = Replacer {
-            lifted: &self.lifted_functions,
-            file_id: self.file_id,
+            lifted: &self.lifted_info,
         };
         for stmt in ast.iter_mut() {
             replacer.visit_stmt(stmt)?;
         }
-        for (func, _) in self.lifted_functions.values() {
-            for stmt in &mut func.borrow_mut().body {
+        for func in &mut self.emitted {
+            for stmt in &mut func.body {
                 replacer.visit_stmt(stmt)?;
             }
         }
 
-        let mut functions: Vec<_> = self.lifted_functions.drain().collect();
-        functions.sort_by_key(|(name, _)| name.as_str());
+        self.emitted.sort_by_key(|f| f.prototype.name.as_str());
         let dummy = SimpleSpan::dummy(self.file_id);
         ast.extend(
-            functions
-                .into_iter()
-                .map(|(_, (f, _))| Stmt::new(StmtKind::Fn(f), dummy)),
+            self.emitted
+                .drain(..)
+                .map(|f| Stmt::new(StmtKind::Fn(Box::new(f)), dummy)),
         );
         self.symbol_table.exit_scope();
         Ok(())
     }
 
-    fn lift_stmts(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+    fn lift_stmts(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         let mut kept = Vec::with_capacity(stmts.len());
         for mut stmt in stmts.drain(..) {
             if let StmtKind::Fn(f) = stmt.kind {
-                self.lift_function(f)?;
+                self.lift_function(*f)?;
             } else {
                 self.visit_stmt(&mut stmt)?;
                 kept.push(stmt);
@@ -77,14 +77,17 @@ impl<'a> LambdaLifter<'a> {
         Ok(())
     }
 
-    fn lift_scoped(&mut self, stmts: &mut Vec<Stmt>) -> Result<(), Located<SemanticError>> {
+    fn lift_scoped<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, Diagnostic>,
+    ) -> Result<R, Diagnostic> {
         self.symbol_table.enter_scope();
-        let res = self.lift_stmts(stmts);
+        let res = f(self);
         self.symbol_table.exit_scope();
         res
     }
 
-    fn lift_match(&mut self, m: &mut MatchExpr) -> Result<(), Located<SemanticError>> {
+    fn lift_match(&mut self, m: &mut MatchExpr) -> Result<(), Diagnostic> {
         self.visit_expr(&mut m.subject)?;
         // The ownership pass synthesizes cleanup matches for both forms.
         let Some(instance) = m.subject.ty.get_kind(self.store).composite().cloned() else {
@@ -104,24 +107,30 @@ impl<'a> LambdaLifter<'a> {
                     .1;
                 (name, ty)
             });
-            self.symbol_table.enter_scope();
-            if let Some((name, ty)) = binding {
-                self.symbol_table.add_symbol(name, ty);
-            }
-            let res = self.visit_expr(&mut arm.value).and_then(|()| {
+            self.lift_scoped(|this| {
+                if let Some((name, ty)) = binding {
+                    this.symbol_table.add_symbol(name, ty);
+                }
+                this.visit_expr(&mut arm.value)?;
                 for e in &mut arm.cleanup {
-                    self.visit_expr(e)?;
+                    this.visit_expr(e)?;
                 }
                 Ok(())
-            });
-            self.symbol_table.exit_scope();
-            res?;
+            })?;
         }
         Ok(())
     }
 
-    fn lift_function(&mut self, f: Rc<RefCell<Function>>) -> Result<(), Located<SemanticError>> {
-        let mut func = f.borrow_mut();
+    fn lift_body(&mut self, func: &mut Function) -> Result<(), Diagnostic> {
+        self.lift_scoped(|this| {
+            for p in &func.prototype.params {
+                this.symbol_table.add_symbol(p.name, p.ty);
+            }
+            this.lift_stmts(&mut func.body)
+        })
+    }
+
+    fn lift_function(&mut self, mut func: Function) -> Result<(), Diagnostic> {
         let old_name = func.prototype.name;
         let new_name = if func.prototype.is_extern {
             old_name
@@ -130,45 +139,37 @@ impl<'a> LambdaLifter<'a> {
             Symbol::intern(&format!("{}_{}", old_name.as_str(), self.counter))
         };
 
-        self.symbol_table.enter_scope();
-        for &(name, ty) in &func.prototype.args {
-            self.symbol_table.add_symbol(name, ty);
-        }
-        let res = self.lift_stmts(&mut func.body);
-        self.symbol_table.exit_scope();
-        res?;
+        self.lift_body(&mut func)?;
 
         func.prototype.name = new_name;
         let free_variables = self.find_free_variables(&func);
         for &(name, ty) in &free_variables {
-            func.prototype.args.insert(0, (name, ty));
-            func.prototype.modes.insert(0, ParamMode::Borrow);
+            func.prototype.params.insert(
+                0,
+                Param {
+                    name,
+                    ty,
+                    mode: ParamMode::Borrow,
+                },
+            );
         }
 
-        self.lifted_functions.insert(
-            old_name,
-            (Rc::new(RefCell::new(func.clone())), free_variables),
-        );
+        self.lifted_info
+            .insert(old_name, (new_name, free_variables));
+        self.emitted.push(func);
         Ok(())
     }
 
     fn lift_closure(
         &mut self,
-        function: Rc<RefCell<Function>>,
+        mut function: Function,
         span: SimpleSpan,
-    ) -> Result<ExprKind, Located<SemanticError>> {
-        let mut function = function.borrow().clone();
+    ) -> Result<ExprKind, Diagnostic> {
         // A closure template may be instantiated at several concrete types.
         // Each emitted body needs its own native symbol and capture layout.
         let name = function.prototype.name.fresh();
         function.prototype.name = name;
-        self.symbol_table.enter_scope();
-        for &(arg, ty) in &function.prototype.args {
-            self.symbol_table.add_symbol(arg, ty);
-        }
-        let res = self.lift_stmts(&mut function.body);
-        self.symbol_table.exit_scope();
-        res?;
+        self.lift_body(&mut function)?;
 
         // Inspect lifted children first: named helpers' transitive captures
         // are now registered, and anonymous children carry explicit operands.
@@ -185,8 +186,7 @@ impl<'a> LambdaLifter<'a> {
         }
 
         if captures.is_empty() {
-            self.lifted_functions
-                .insert(name, (Rc::new(RefCell::new(function)), vec![]));
+            self.emitted.push(function);
             return Ok(ExprKind::FunctionValue(name));
         }
 
@@ -212,19 +212,27 @@ impl<'a> LambdaLifter<'a> {
             Stmt::new(StmtKind::VarDecl(cap, false, ty, Some(access)), span)
         });
         function.body.splice(0..0, unpack);
-        function.prototype.args.insert(0, (parameter, environment));
-        function.prototype.modes.insert(0, ParamMode::Borrow);
-        self.lifted_functions
-            .insert(name, (Rc::new(RefCell::new(function)), vec![]));
+        function.prototype.params.insert(
+            0,
+            Param {
+                name: parameter,
+                ty: environment,
+                mode: ParamMode::Borrow,
+            },
+        );
+        self.emitted.push(function);
 
         let destructor = Symbol::intern("closure_destroy").fresh();
         let body = crate::ownership::closure_cleanup(env, self.store)?;
-        let nil = Type::new(self.store.add(TypeKind::Nil), span);
-        let cleanup = Function {
+        let nil = self.store.nil(span);
+        self.emitted.push(Function {
             prototype: Prototype {
                 name: destructor,
-                args: vec![(parameter, environment)],
-                modes: vec![ParamMode::Borrow],
+                params: vec![Param {
+                    name: parameter,
+                    ty: environment,
+                    mode: ParamMode::Borrow,
+                }],
                 generic_params: None,
                 ty: nil,
                 is_pub: false,
@@ -232,9 +240,7 @@ impl<'a> LambdaLifter<'a> {
                 is_static: true,
             },
             body,
-        };
-        self.lifted_functions
-            .insert(destructor, (Rc::new(RefCell::new(cleanup)), vec![]));
+        });
         let captures = captures
             .into_iter()
             .map(|(cap, ty)| Expr::new(ExprKind::Variable(cap), ty, span))
@@ -256,7 +262,7 @@ impl<'a> LambdaLifter<'a> {
         let mut finder = FreeVars {
             lifter: self,
             free: HashSet::new(),
-            defined: function.prototype.args.iter().map(|(n, _)| *n).collect(),
+            defined: function.prototype.params.iter().map(|p| p.name).collect(),
         };
         for stmt in &function.body {
             finder.visit_stmt(stmt);
@@ -268,82 +274,59 @@ impl<'a> LambdaLifter<'a> {
 }
 
 impl TryAstMut for LambdaLifter<'_> {
-    type Error = Located<SemanticError>;
+    type Error = Diagnostic;
 
     fn visit_stmt(&mut self, stmt: &mut Stmt) -> Result<(), Self::Error> {
         match &mut stmt.kind {
+            StmtKind::Block(body) => self.lift_scoped(|this| this.lift_stmts(body)),
             StmtKind::If { cond, body, r#else } => {
                 self.visit_expr(cond)?;
-                self.lift_scoped(body)?;
+                self.lift_scoped(|this| this.lift_stmts(body))?;
                 if !r#else.is_empty() {
-                    self.lift_scoped(r#else)?;
+                    self.lift_scoped(|this| this.lift_stmts(r#else))?;
                 }
+                Ok(())
             }
             StmtKind::While(cond, body) => {
                 self.visit_expr(cond)?;
-                self.lift_scoped(body)?;
+                self.lift_scoped(|this| this.lift_stmts(body))
             }
             StmtKind::For {
                 init,
                 cond,
                 inc,
                 body,
-            } => {
-                self.symbol_table.enter_scope();
-                let res = (|| {
-                    self.visit_stmt(init)?;
-                    self.visit_expr(cond)?;
-                    self.visit_expr(inc)?;
-                    self.lift_stmts(body)
-                })();
-                self.symbol_table.exit_scope();
-                res?;
-            }
+            } => self.lift_scoped(|this| {
+                this.visit_stmt(init)?;
+                this.visit_expr(cond)?;
+                this.visit_expr(inc)?;
+                this.lift_stmts(body)
+            }),
             StmtKind::VarDecl(name, _, ty, expr) => {
                 self.symbol_table.add_symbol(*name, *ty);
                 if let Some(e) = expr {
                     self.visit_expr(e)?;
                 }
+                Ok(())
             }
-            StmtKind::Return(_)
-            | StmtKind::Expr(_)
-            | StmtKind::Break
-            | StmtKind::Continue
-            | StmtKind::Prototype(_)
-            | StmtKind::GlobalDecl(_) => try_walk_stmt_mut(self, stmt)?,
-            other => {
-                return Err(Located::new(
-                    SemanticError::InvalidStatement {
-                        message: format!("Invalid statement during lambda lifting: {other}"),
-                    },
-                    stmt.span,
-                ));
-            }
+            _ => try_walk_stmt_mut(self, stmt),
         }
-        Ok(())
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), Self::Error> {
         match &mut expr.kind {
-            ExprKind::Closure(f) => {
-                let func = f.clone();
-                expr.kind = self.lift_closure(func, expr.span)?;
+            ExprKind::Closure(_) => {
+                let ExprKind::Closure(func) =
+                    std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil))
+                else {
+                    unreachable!()
+                };
+                expr.kind = self.lift_closure(*func, expr.span)?;
+                Ok(())
             }
-            ExprKind::Match(m) => self.lift_match(m)?,
-            ExprKind::Coercion { .. }
-            | ExprKind::Index(..)
-            | ExprKind::StructInstantiation(_)
-            | ExprKind::ClosureValue { .. } => {
-                return Err(Located::new(
-                    SemanticError::InvalidExpressionStatement {
-                        message: format!("Invalid expression during lambda lifting: {}", expr.kind),
-                    },
-                    expr.span,
-                ));
-            }
-            _ => try_walk_expr_mut(self, expr)?,
+            ExprKind::Match(m) => self.lift_match(m),
+            _ => try_walk_expr_mut(self, expr),
         }
-        Ok(())
     }
 }
 
@@ -364,6 +347,7 @@ impl FreeVars<'_> {
 impl AstVisit for FreeVars<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::Block(body) => self.scoped(|v| body.iter().for_each(|s| v.visit_stmt(s))),
             StmtKind::VarDecl(name, _, _, expr) => {
                 if let Some(expr) = expr {
                     self.visit_expr(expr);
@@ -413,7 +397,7 @@ impl AstVisit for FreeVars<'_> {
             }
             ExprKind::Call(call) => {
                 if let ExprKind::Variable(name) = call.callee.kind
-                    && let Some((_, captures)) = self.lifter.lifted_functions.get(&name)
+                    && let Some((_, captures)) = self.lifter.lifted_info.get(&name)
                 {
                     for &(capture, ty) in captures {
                         if !self.defined.contains(&capture)
@@ -441,44 +425,30 @@ impl AstVisit for FreeVars<'_> {
 }
 
 struct Replacer<'a> {
-    lifted: &'a LiftedMap,
-    file_id: FileId,
+    lifted: &'a HashMap<Symbol, LiftedInfo>,
 }
 
 impl TryAstMut for Replacer<'_> {
-    type Error = Located<SemanticError>;
+    type Error = Diagnostic;
 
     fn visit_stmt(&mut self, stmt: &mut Stmt) -> Result<(), Self::Error> {
         match &stmt.kind {
-            StmtKind::Fn(_) | StmtKind::Prototype(_) | StmtKind::GlobalDecl(_) => Ok(()),
-            StmtKind::If { .. }
-            | StmtKind::Return(_)
-            | StmtKind::While(..)
-            | StmtKind::For { .. }
-            | StmtKind::Break
-            | StmtKind::Continue
-            | StmtKind::VarDecl(..)
-            | StmtKind::Expr(_) => try_walk_stmt_mut(self, stmt),
-            _ => Err(Located::new(
-                SemanticError::InvalidStatement {
-                    message: "Invalid statement during lambda lifting replacement".to_string(),
-                },
-                stmt.span,
-            )),
+            StmtKind::Fn(_) => Ok(()),
+            _ => try_walk_stmt_mut(self, stmt),
         }
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), Self::Error> {
         match &mut expr.kind {
             ExprKind::FunctionValue(name) => {
-                if let Some((function, captures)) = self.lifted.get(name) {
+                if let Some((new_name, captures)) = self.lifted.get(name) {
                     if !captures.is_empty() {
                         return Err(crate::invalid(
                             expr.span,
                             "Capturing functions cannot be used as function values yet",
                         ));
                     }
-                    *name = function.borrow().prototype.name;
+                    *name = *new_name;
                 }
             }
             ExprKind::Call(call) => {
@@ -486,8 +456,8 @@ impl TryAstMut for Replacer<'_> {
                     for arg in &mut call.args {
                         self.visit_expr(arg)?;
                     }
-                    if let Some((function, free_variables)) = self.lifted.get(old_name) {
-                        *old_name = function.borrow().prototype.name;
+                    if let Some((new_name, free_variables)) = self.lifted.get(old_name) {
+                        *old_name = *new_name;
                         let span = call.callee.span;
                         let captured = free_variables
                             .iter()
@@ -497,17 +467,6 @@ impl TryAstMut for Replacer<'_> {
                 } else {
                     try_walk_expr_mut(self, expr)?;
                 }
-            }
-            ExprKind::Closure(_)
-            | ExprKind::Coercion { .. }
-            | ExprKind::Index(..)
-            | ExprKind::StructInstantiation(_) => {
-                return Err(Located::new(
-                    SemanticError::InvalidExpressionStatement {
-                        message: "Invalid expression during lambda lifting replacement".to_string(),
-                    },
-                    SimpleSpan::dummy(self.file_id),
-                ));
             }
             _ => try_walk_expr_mut(self, expr)?,
         }
@@ -519,7 +478,6 @@ pub fn lambda_lift(
     ast: &mut Vec<Stmt>,
     file_id: FileId,
     store: &mut TypeStorage,
-) -> Result<(), Located<SemanticError>> {
-    let mut lifter = LambdaLifter::new(file_id, store);
-    lifter.lift_ast(ast)
+) -> Result<(), Diagnostic> {
+    LambdaLifter::new(file_id, store).lift_ast(ast)
 }

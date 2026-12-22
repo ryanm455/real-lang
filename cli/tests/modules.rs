@@ -91,7 +91,7 @@ pub type Identity<T> = T;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"42\n");
         assert!(output.stderr.is_empty());
-        let ir = fs::read(exe.with_extension("ll")).unwrap();
+        let ir = std::fs::read(exe.with_extension("ll")).unwrap();
         if let Some(previous) = previous.replace(ir.clone()) {
             assert_eq!(ir, previous);
         }
@@ -282,7 +282,7 @@ fn an_imported_alias_cannot_name_string_storage() {
 #[cfg(target_os = "linux")]
 #[test]
 fn imported_functions_support_callable_signatures_using_module_types() {
-    let (dir, main) = project(&[
+    let (dir, _) = project(&[
         (
             "main.rl",
             "import {Item, read, apply} from helper;
@@ -296,28 +296,18 @@ fn imported_functions_support_callable_signatures_using_module_types() {
              pub fn apply(f: fn(Item) -> Int, x: Item) -> Int { ret f(x); }",
         ),
     ]);
-    let executable = dir.path().join("program");
-    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .arg(main)
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
+    let run = common::build_and_run_in(
+        dir.path(),
+        &["main.rl", "-o", "program"],
+        &dir.path().join("program"),
     );
-    let output = Command::new(executable).output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"8\n");
-    assert!(output.stderr.is_empty());
+    assert_eq!(run.stdout, b"8\n");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn imported_closure_can_capture_module_data_and_qualify_parameter_types() {
-    let (dir, main) = project(&[
+    let (dir, _) = project(&[
         (
             "main.rl",
             "import {Item, with_offset} from helper;
@@ -332,20 +322,10 @@ fn imported_closure_can_capture_module_data_and_qualify_parameter_types() {
              }",
         ),
     ]);
-    let executable = dir.path().join("program");
-    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .arg(main)
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
+    let run = common::build_and_run_in(
+        dir.path(),
+        &["main.rl", "-o", "program"],
+        &dir.path().join("program"),
     );
-    let output = Command::new(executable).output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"12\n");
-    assert!(output.stderr.is_empty());
+    assert_eq!(run.stdout, b"12\n");
 }

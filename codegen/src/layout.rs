@@ -2,8 +2,8 @@
 use super::*;
 use std::{collections::HashSet, rc::Rc};
 
-#[derive(Default)]
 pub(crate) struct Layouts {
+    ptr_type: Type,
     cache: HashMap<ty::TypeId, Rc<Layout>>,
     active: HashSet<ty::TypeId>,
 }
@@ -26,11 +26,7 @@ impl Layout {
         self.scalar.is_none() && self.size != 0
     }
 
-    pub fn field(
-        &self,
-        name: &Symbol,
-        span: SimpleSpan,
-    ) -> Result<(u32, &Rc<Layout>), Located<CodegenError>> {
+    pub fn field(&self, name: &Symbol, span: SimpleSpan) -> Result<(u32, &Rc<Layout>), Diagnostic> {
         self.fields
             .iter()
             .find(|(field, _, _)| field == name)
@@ -104,23 +100,26 @@ impl Layout {
 }
 
 impl Layouts {
-    pub fn value(
-        &mut self,
-        ty: &ty::Type,
-        store: &TypeStorage,
-    ) -> Result<Rc<Layout>, Located<CodegenError>> {
+    pub fn new(ptr_type: Type) -> Self {
+        Self {
+            ptr_type,
+            cache: HashMap::new(),
+            active: HashSet::new(),
+        }
+    }
+
+    pub fn value(&mut self, ty: &ty::Type, store: &TypeStorage) -> Result<Rc<Layout>, Diagnostic> {
         let layout = self.get(ty, store)?;
         if layout.size == 0 {
-            return Err(crate::unsupported(ty.span, "Nil has no value representation"));
+            return Err(crate::unsupported(
+                ty.span,
+                "Nil has no value representation",
+            ));
         }
         Ok(layout)
     }
 
-    pub fn get(
-        &mut self,
-        ty: &ty::Type,
-        store: &TypeStorage,
-    ) -> Result<Rc<Layout>, Located<CodegenError>> {
+    pub fn get(&mut self, ty: &ty::Type, store: &TypeStorage) -> Result<Rc<Layout>, Diagnostic> {
         let id = ty.get_id();
         if let Some(layout) = self.cache.get(&id) {
             return Ok(layout.clone());
@@ -141,12 +140,7 @@ impl Layouts {
         Ok(layout)
     }
 
-    fn compute(
-        &mut self,
-        ty: &ty::Type,
-        store: &TypeStorage,
-    ) -> Result<Layout, Located<CodegenError>> {
-        let ptr_int = || Type::int(usize::BITS as u16).unwrap();
+    fn compute(&mut self, ty: &ty::Type, store: &TypeStorage) -> Result<Layout, Diagnostic> {
         let mut members = Vec::new();
         let mut array = false;
         match ty.get_kind(store) {
@@ -157,9 +151,9 @@ impl Layouts {
                 });
             }
             TypeKind::Builtin(BuiltinType::Int(64)) => return Ok(Layout::scalar(types::I64)),
-            TypeKind::Builtin(BuiltinType::RawPointer) => return Ok(Layout::scalar(ptr_int())),
+            TypeKind::Builtin(BuiltinType::RawPointer) => return Ok(Layout::scalar(self.ptr_type)),
             TypeKind::Callable(..) => {
-                let pointer = Rc::new(Layout::scalar(ptr_int()));
+                let pointer = Rc::new(Layout::scalar(self.ptr_type));
                 let mut layout = Layout::record(
                     ["code", "environment", "destroy"]
                         .into_iter()
@@ -175,7 +169,7 @@ impl Layouts {
                 return Ok(Layout::scalar(types::I8));
             }
             TypeKind::Builtin(BuiltinType::Float(64)) => return Ok(Layout::scalar(types::F64)),
-            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
+            TypeKind::Composite(def) => {
                 let def = def.borrow();
                 array = store.array_element(def.name).is_some();
                 for (name, field, _) in &def.fields {
@@ -194,10 +188,16 @@ impl Layouts {
                     ));
                 }
             }
-            other => return Err(crate::unsupported(ty.span, format!("Unsupported type: {other}"))),
+            other => {
+                return Err(crate::unsupported(
+                    ty.span,
+                    format!("Unsupported type: {other}"),
+                ));
+            }
         }
-        let mut layout = Layout::record(members)
-            .ok_or_else(|| crate::unsupported(ty.span, "Value is too large for native field offsets"))?;
+        let mut layout = Layout::record(members).ok_or_else(|| {
+            crate::unsupported(ty.span, "Value is too large for native field offsets")
+        })?;
         if array {
             let (offset, _) = layout
                 .field(&Symbol::intern("storage"), ty.span)

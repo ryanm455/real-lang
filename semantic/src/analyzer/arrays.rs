@@ -1,4 +1,5 @@
 use super::*;
+use syntax::ast::{Param, ParamMode};
 use syntax::ty::BufferOp;
 
 impl Analyzer {
@@ -8,36 +9,31 @@ impl Analyzer {
         expected: Type,
         span: SimpleSpan,
         resolving: &mut HashSet<Symbol>,
-    ) -> Result<Type, Located<SemanticError>> {
+    ) -> Result<Type, Diagnostic> {
         let mut visited = false;
-        let element = if let TypeKind::CompositeInstance(def) = expected.get_kind(&self.type_store)
+        let element = if let TypeKind::Composite(def) = expected.get_kind(&self.type_store)
             && let Some(element) = self.type_store.array_element(def.borrow().name)
         {
             element
         } else {
             let Some(first) = items.first_mut() else {
-                return Err(Located::new(
-                    SemanticError::CannotInferType {
-                        name: "empty array element".into(),
-                    },
+                return Err(Diagnostic::error(
                     span,
+                    "Cannot infer type for empty array element",
                 ));
             };
-            self.analyze_expr(first, resolving);
-            self.default_unresolved_in_expr(first);
+            self.analyze_defaulted(first, resolving);
             visited = true;
-            self.argument_type(first.ty)
+            first.ty
         };
-        let target = self.convert_definition_to_instance(&element);
         for (index, item) in items.iter_mut().enumerate() {
             if index != 0 || !visited {
-                self.check_expected(item, target, resolving);
+                self.check_expected(item, element, resolving);
             } else {
-                self.coerce_expr_error(item, &target);
+                self.coerce_expr_error(item, &element);
             }
         }
-        let def = self.instantiate_struct(Symbol::intern("Array"), &[element], span)?;
-        Ok(self.convert_definition_to_instance(&def))
+        self.instantiate_struct(Symbol::intern("Array"), &[element], span)
     }
 
     // Memory operations are available only inside the bundled library. The
@@ -47,11 +43,11 @@ impl Analyzer {
         call: &mut CallExpr,
         span: SimpleSpan,
         resolving: &mut HashSet<Symbol>,
-    ) -> Option<Result<Type, Located<SemanticError>>> {
+    ) -> Option<Result<Type, Diagnostic>> {
         let ExprKind::Access(base, op) = &call.callee.kind else {
             return None;
         };
-        if !matches!(base.kind, ExprKind::Variable(n) if n.as_str()=="Builtin") {
+        if !matches!(base.kind, ExprKind::Variable(n) if n.as_str() == "Builtin") {
             return None;
         }
         let name = op.as_str();
@@ -61,13 +57,12 @@ impl Analyzer {
             "moveWithin" => BufferOp::MoveWithin,
             "checkRange" => BufferOp::CheckRange,
             "take" => BufferOp::Take,
-            "load" | "duplicate" => BufferOp::Load,
+            "load" | "duplicate" | "destroy" => BufferOp::Load,
             "retain" => BufferOp::Retain,
             "release" => BufferOp::Release,
             "isUnique" => BufferOp::IsUnique,
             "store" | "initialize" => BufferOp::Store,
             "free" => BufferOp::Free,
-            "destroy" => BufferOp::Destroy,
             "sizeOf" => BufferOp::SizeOf,
             "needsDrop" => BufferOp::NeedsDrop,
             _ => return None,
@@ -80,29 +75,25 @@ impl Analyzer {
             return invalid("Expected one element type");
         };
         self.resolve_type(element, &None, resolving);
-        let value = self.convert_definition_to_instance(element);
+        let value = *element;
         let ptr = Type::new(
             self.type_store
                 .add(TypeKind::Builtin(BuiltinType::RawPointer)),
             span,
         );
-        let int = *self.symbol_table.lookup(&Symbol::intern("Int"))?;
-        let int = self.convert_definition_to_instance(&int);
-        let nil = Type::new(self.type_store.add(TypeKind::Nil), span);
-        let mut bool_ty = || {
-            let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
-            Some(self.convert_definition_to_instance(&flag))
-        };
+        let int = self.lookup_type(&Symbol::intern("Int"))?;
+        let nil = self.type_store.nil(span);
+        let bool_ty = self.lookup_type(&Symbol::intern("Bool"))?;
         let (params, result) = match op {
             BufferOp::Allocate => (vec![int], ptr),
             BufferOp::Copy => (vec![ptr, ptr, int], nil),
             BufferOp::MoveWithin => (vec![ptr, int, int, int, int], nil),
             BufferOp::CheckRange => (vec![int, int, int], nil),
             BufferOp::Store => (vec![ptr, int, int, value], nil),
-            BufferOp::Load | BufferOp::Take | BufferOp::Destroy => (vec![ptr, int, int], value),
+            BufferOp::Load | BufferOp::Take => (vec![ptr, int, int], value),
             BufferOp::Free | BufferOp::Retain => (vec![ptr], nil),
-            BufferOp::Release | BufferOp::IsUnique => (vec![ptr], bool_ty()?),
-            BufferOp::NeedsDrop => (vec![], bool_ty()?),
+            BufferOp::Release | BufferOp::IsUnique => (vec![ptr], bool_ty),
+            BufferOp::NeedsDrop => (vec![], bool_ty),
             BufferOp::SizeOf => (vec![], int),
         };
         if params.len() != call.args.len() {
@@ -113,19 +104,24 @@ impl Analyzer {
         }
         let symbol = Symbol::intern(&format!("@{name}"));
         let signature = FunctionType {
-            modes: {
-                let mut modes = vec![syntax::ast::ParamMode::Borrow; params.len()];
-                if name == "initialize" {
-                    modes[3] = syntax::ast::ParamMode::Consume;
-                }
-                modes
-            },
             // A detached outer buffer needs its own reference to each shared
             // element. Reuse the same implicit clone as a user subscript.
             borrows_result: name == "duplicate" && self.type_store.is_copyable(*element),
             buffer_op: Some((op, *element)),
             name: symbol,
-            params: params.into_iter().map(|ty| (symbol, ty)).collect(),
+            params: params
+                .into_iter()
+                .enumerate()
+                .map(|(i, ty)| Param {
+                    name: symbol,
+                    ty,
+                    mode: if name == "initialize" && i == 3 {
+                        ParamMode::Consume
+                    } else {
+                        ParamMode::Borrow
+                    },
+                })
+                .collect(),
             return_type: result,
             is_static: true,
             is_pub: false,

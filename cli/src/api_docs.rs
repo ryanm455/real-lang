@@ -90,7 +90,10 @@ fn type_text(types: &TypeStorage, id: TypeId) -> String {
 
 fn bounds_text(bounds: &GenericBounds, types: &TypeStorage) -> String {
     joined(
-        bounds.protocols.iter().map(|ty| type_text(types, ty.get_id())),
+        bounds
+            .protocols
+            .iter()
+            .map(|ty| type_text(types, ty.get_id())),
         " + ",
     )
 }
@@ -121,13 +124,13 @@ fn signature(proto: &Prototype, types: &TypeStorage) -> String {
             text.push_str(kw);
         }
     }
-    let args = proto.args.iter().zip(&proto.modes).map(|((name, ty), mode)| {
-        let mode = match mode {
+    let args = proto.params.iter().map(|p| {
+        let mode = match p.mode {
             ParamMode::Borrow => "",
             ParamMode::Mutate => "mut ",
             ParamMode::Consume => "consuming ",
         };
-        format!("{mode}{name}: {}", type_text(types, ty.get_id()))
+        format!("{mode}{}: {}", p.name, type_text(types, p.ty.get_id()))
     });
     let _ = write!(
         text,
@@ -159,17 +162,17 @@ fn alias(
 fn write_pub_methods(text: &mut String, methods: &[Stmt], indent: &str, types: &TypeStorage) {
     for method in methods {
         if let StmtKind::Fn(f) = &method.kind
-            && f.borrow().prototype.is_pub
+            && f.prototype.is_pub
         {
-            let _ = writeln!(text, "{indent}{};", signature(&f.borrow().prototype, types));
+            let _ = writeln!(text, "{indent}{};", signature(&f.prototype, types));
         }
     }
 }
 
 fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
     match &stmt.kind {
-        StmtKind::Fn(function) => format!("{};", signature(&function.borrow().prototype, types)),
-        StmtKind::Prototype(proto) => format!("{};", signature(&proto.borrow(), types)),
+        StmtKind::Fn(function) => format!("{};", signature(&function.prototype, types)),
+        StmtKind::Prototype(proto) => format!("{};", signature(proto, types)),
         StmtKind::Type(_, (name, ty), params) => alias(name, ty.get_id(), params, types),
         StmtKind::Protocol(protocol) => {
             let mut text = format!("pub protocol {} {{\n", protocol.name);
@@ -177,7 +180,7 @@ fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
                 let _ = writeln!(text, "    type {name};");
             }
             for method in &protocol.methods {
-                let _ = writeln!(text, "    {};", signature(&method.borrow(), types));
+                let _ = writeln!(text, "    {};", signature(method, types));
             }
             text.push('}');
             text

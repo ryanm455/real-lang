@@ -5,14 +5,14 @@ impl FunctionTranslator<'_> {
         &mut self,
         layout: &Layout,
         (case, payload): &(Symbol, ast::Expr),
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let storage = self.allocate(layout);
         let index = layout.cases.iter().position(|c| c == case).unwrap();
         let tag = self.builder.ins().iconst(types::I8, index as i64);
         self.builder.ins().store(MemFlags::new(), tag, storage, 0);
         if let Some((_, offset, field)) = layout.fields.iter().find(|(n, _, _)| n == case) {
             let value = self.translate_expr(payload)?;
-            let addr = self.builder.ins().iadd_imm(storage, i64::from(*offset));
+            let addr = self.field_addr(storage, *offset);
             self.write_at(addr, value, field);
         }
         Ok(storage)
@@ -22,7 +22,7 @@ impl FunctionTranslator<'_> {
         &mut self,
         expr: &ast::Expr,
         m: &ast::MatchExpr,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let subject = self.translate_expr(&m.subject)?;
         let layout = self.layouts.value(&m.subject.ty, self.store)?;
         let result = self.layouts.get(&expr.ty, self.store)?;
@@ -53,7 +53,7 @@ impl FunctionTranslator<'_> {
             self.value_env.enter_scope();
             if let Some(local) = arm.binding {
                 let (offset, field) = layout.field(&arm.case, arm.value.span)?;
-                let addr = self.builder.ins().iadd_imm(subject, i64::from(offset));
+                let addr = self.field_addr(subject, offset);
                 let payload = self.read_at(addr, field);
                 self.define_local(local, payload);
             }
@@ -67,12 +67,6 @@ impl FunctionTranslator<'_> {
             self.value_env.exit_scope();
             self.builder.ins().jump(end, &[]);
         }
-        self.builder.seal_block(end);
-        self.builder.switch_to_block(end);
-        Ok(if let Some(slot) = slot {
-            self.read_at(slot, &result)
-        } else {
-            self.null()
-        })
+        Ok(self.finish_result_slot(end, slot, &result))
     }
 }

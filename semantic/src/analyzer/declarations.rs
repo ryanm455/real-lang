@@ -1,11 +1,11 @@
 //! Declaration registration and signature population before expression checking.
 
-use super::Analyzer;
-use errors::{Located, SemanticError, SimpleSpan};
+use super::{Analyzer, Binding};
+use errors::{Diagnostic, SimpleSpan};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use symbols::interner::Symbol;
 use syntax::{
-    ast::{Prototype, Stmt, StmtKind},
+    ast::{ParamMode, Prototype, Stmt, StmtKind},
     ty::{CompositeType as SyntaxCompositeType, ProtocolType, Type, TypeKind},
 };
 
@@ -13,24 +13,22 @@ impl Analyzer {
     pub(super) fn register_scope_names(
         &mut self,
         statements: &[Stmt],
-    ) -> Result<(), Vec<Located<SemanticError>>> {
+    ) -> Result<(), Vec<Diagnostic>> {
         let mut declarations = HashSet::new();
         for stmt in statements {
             let name = match &stmt.kind {
                 StmtKind::Struct(def) => Some(def.name),
                 StmtKind::Protocol(def) => Some(def.name),
                 StmtKind::Type(_, (name, _), _) => Some(*name),
-                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
+                StmtKind::Fn(f) => Some(f.prototype.name),
                 _ => None,
             };
             if let Some(name) = name
                 && !declarations.insert(name)
             {
-                return Err(vec![Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Duplicate declaration of {name}"),
-                    },
+                return Err(vec![Diagnostic::error(
                     stmt.span,
+                    format!("Invalid type declaration: Duplicate declaration of {name}"),
                 )]);
             }
             self.register_names(stmt);
@@ -42,10 +40,10 @@ impl Analyzer {
         let fn_ty = Rc::new(prototype.function_type(None));
         self.symbol_table.add_symbol(
             prototype.name,
-            Type::new(
+            Binding::Value(Type::new(
                 self.type_store.add(TypeKind::Function(fn_ty)),
                 prototype.ty.span,
-            ),
+            )),
         );
     }
 
@@ -53,51 +51,46 @@ impl Analyzer {
         &self,
         name: Symbol,
     ) -> Option<Rc<RefCell<SyntaxCompositeType>>> {
-        match self
-            .symbol_table
-            .lookup(&name)?
-            .get_kind(&self.type_store)
-        {
-            TypeKind::CompositeDefinition(def) => Some(def.clone()),
+        match self.lookup_type(&name)?.get_kind(&self.type_store) {
+            TypeKind::Composite(def) => Some(def.clone()),
             _ => None,
         }
     }
 
-    pub(super) fn resolve_protocol(&self, name: Symbol, span: SimpleSpan) -> Result<Type, Located<SemanticError>> {
-        let Some(&ty) = self.symbol_table.lookup(&name) else {
-            return Err(Located::new(
-                SemanticError::ProtocolNotFound {
-                    name: name.to_string(),
-                },
+    pub(super) fn resolve_protocol(
+        &self,
+        name: Symbol,
+        span: SimpleSpan,
+    ) -> Result<Type, Diagnostic> {
+        let Some(ty) = self.lookup_type(&name) else {
+            return Err(Diagnostic::error(
                 span,
+                format!("Given protocol was not found: {name}"),
             ));
         };
         if matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
             Ok(ty)
         } else {
-            Err(Located::new(
-                SemanticError::NotAProtocol {
-                    name: name.to_string(),
-                },
+            Err(Diagnostic::error(
                 span,
+                format!("Given identifier is not a protocol: {name}"),
             ))
         }
     }
+
     pub(super) fn register_names(&mut self, stmt: &Stmt) {
         if let StmtKind::Struct(def) = &stmt.kind {
             let mut cases = HashSet::new();
             for case in &def.cases {
                 if !cases.insert(case) || cases.len() > 256 {
-                    self.errors.push(Located::new(
-                        SemanticError::InvalidTypeDeclaration {
-                            message: if cases.len() > 256 {
-                                "Enums support at most 256 cases".into()
-                            } else {
-                                format!("Duplicate case {case}")
-                            },
+                    self.push_decl_err(
+                        if cases.len() > 256 {
+                            "Enums support at most 256 cases".into()
+                        } else {
+                            format!("Duplicate case {case}")
                         },
                         stmt.span,
-                    ));
+                    );
                     break;
                 }
             }
@@ -106,45 +99,37 @@ impl Analyzer {
         match &stmt.kind {
             StmtKind::Type(_, (name, target), params) => {
                 let binding = self.declare_alias(*name, params, *target, None, stmt.span);
-                self.symbol_table.add_symbol(*name, binding);
+                self.symbol_table.add_symbol(*name, Binding::Type(binding));
             }
-            StmtKind::Prototype(p) => self.register_function(&p.borrow()),
-            StmtKind::Fn(f) => self.register_function(&f.borrow().prototype),
+            StmtKind::Prototype(p) => self.register_function(p),
+            StmtKind::Fn(f) => self.register_function(&f.prototype),
             StmtKind::Struct(uncomp_composite_ty) => {
-                let composite_type_def: Rc<RefCell<SyntaxCompositeType>> =
-                    Rc::new(RefCell::new(uncomp_composite_ty.clone().into()));
-
+                let def = Rc::new(RefCell::new(SyntaxCompositeType::from(
+                    uncomp_composite_ty.clone(),
+                )));
                 self.symbol_table.add_symbol(
                     uncomp_composite_ty.name,
-                    Type::new(
-                        self.type_store
-                            .add(TypeKind::CompositeDefinition(composite_type_def.clone())),
+                    Binding::Type(Type::new(
+                        self.type_store.add(TypeKind::Composite(def)),
                         stmt.span,
-                    ),
+                    )),
                 );
             }
             StmtKind::Protocol(uncomp_protocol) => {
                 let mut seen = HashSet::new();
                 for name in &uncomp_protocol.associated_types {
                     if !seen.insert(name) {
-                        self.errors.push(Located::new(
-                            SemanticError::InvalidTypeDeclaration {
-                                message: format!("Duplicate associated type {name}"),
-                            },
-                            stmt.span,
-                        ));
+                        self.push_decl_err(format!("Duplicate associated type {name}"), stmt.span);
                     }
                 }
-                let protocol_def: Rc<RefCell<ProtocolType>> =
-                    Rc::new(RefCell::new(uncomp_protocol.clone().into()));
-
+                let protocol_def =
+                    Rc::new(RefCell::new(ProtocolType::from(uncomp_protocol.clone())));
                 self.symbol_table.add_symbol(
                     uncomp_protocol.name,
-                    Type::new(
-                        self.type_store
-                            .add(TypeKind::Protocol(protocol_def.clone())),
+                    Binding::Type(Type::new(
+                        self.type_store.add(TypeKind::Protocol(protocol_def)),
                         stmt.span,
-                    ),
+                    )),
                 );
             }
             _ => (),
@@ -157,33 +142,24 @@ impl Analyzer {
         owner: &Option<Rc<RefCell<SyntaxCompositeType>>>,
         resolving: &mut HashSet<Symbol>,
     ) {
-        if prototype.is_extern
-            && prototype
-                .modes
-                .iter()
-                .any(|mode| *mode != syntax::ast::ParamMode::Borrow)
-        {
-            self.errors.push(Located::new(
-                SemanticError::InvalidPrototype {
-                    message: "External functions only support borrowed parameters".into(),
-                },
+        if prototype.is_extern && prototype.params.iter().any(|p| p.mode != ParamMode::Borrow) {
+            self.errors.push(Diagnostic::error(
                 prototype.ty.span,
+                "Invalid prototype: External functions only support borrowed parameters",
             ));
         }
-        for (_, ty) in &prototype.args {
-            self.resolve_type(ty, owner, resolving);
+        for param in &prototype.params {
+            self.resolve_type(&param.ty, owner, resolving);
         }
         if let Some(cp) = owner
-            && let Some((name, ty)) = prototype.args.first()
-            && name.as_str() == "self"
-            && !matches!(ty.get_kind(&self.type_store), TypeKind::CompositeDefinition(o) if Rc::ptr_eq(o, cp))
+            && let Some(first) = prototype.params.first()
+            && first.name.as_str() == "self"
+            && !matches!(first.ty.get_kind(&self.type_store), TypeKind::Composite(o) if Rc::ptr_eq(o, cp))
         {
-            self.errors.push(Located::new(
-                SemanticError::InvalidTypeDeclaration {
-                    message: "Receiver type must match the enclosing struct".into(),
-                },
-                ty.span,
-            ));
+            self.push_decl_err(
+                "Receiver type must match the enclosing struct",
+                first.ty.span,
+            );
         }
         self.resolve_type(&prototype.ty, owner, resolving);
     }
@@ -207,20 +183,16 @@ impl Analyzer {
                     self.declare_alias(*name, params, *target, Some(cp.clone()), member.span);
                 self.aliases.get_mut(&binding.get_id()).unwrap().scope = alias_scope.clone();
                 if cp.borrow_mut().types.insert(*name, binding).is_some() {
-                    self.errors.push(Located::new(
-                        SemanticError::InvalidTypeDeclaration {
-                            message: format!("Duplicate associated type {name}"),
-                        },
-                        member.span,
-                    ));
+                    self.push_decl_err(format!("Duplicate associated type {name}"), member.span);
                 }
             }
         }
         for conformance in &uncomp_ty.conformances {
             if conformance.as_str() == "Copyable" {
-                self.errors.push(Located::new(SemanticError::InvalidTypeDeclaration {
-                    message: "Copyable is inferred from stored fields and cannot be declared explicitly".into(),
-                }, stmt.span));
+                self.push_decl_err(
+                    "Copyable is inferred from stored fields and cannot be declared explicitly",
+                    stmt.span,
+                );
                 continue;
             }
             match self.resolve_protocol(*conformance, stmt.span) {
@@ -240,7 +212,7 @@ impl Analyzer {
         &mut self,
         statements: &[Stmt],
         resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Vec<Located<SemanticError>>> {
+    ) -> Result<(), Vec<Diagnostic>> {
         self.deferred_copy_checks = Some(Vec::new());
         for stmt in statements {
             self.populate_members(stmt, resolving);
@@ -254,15 +226,13 @@ impl Analyzer {
 
     pub(super) fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
         match &stmt.kind {
-            StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, &None, resolving),
-            StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), &None, resolving),
+            StmtKind::Fn(f) => self.resolve_signature(&f.prototype, &None, resolving),
+            StmtKind::Prototype(p) => self.resolve_signature(p, &None, resolving),
             StmtKind::Struct(uncomp_ty) => {
                 let Some(cp) = self.lookup_struct_def(uncomp_ty.name) else {
-                    self.errors.push(Located::new(
-                        SemanticError::Redeclaration {
-                            name: uncomp_ty.name.to_string(),
-                        },
+                    self.errors.push(Diagnostic::error(
                         stmt.span,
+                        format!("Redeclaration of variable: {}", uncomp_ty.name),
                     ));
                     return;
                 };
@@ -284,20 +254,17 @@ impl Analyzer {
                                 .fields
                                 .push((*field_name, *field_ty, *is_mut));
                         }
-                        StmtKind::Fn(f) => {
-                            let method = f.borrow();
+                        StmtKind::Fn(method) => {
                             self.resolve_signature(&method.prototype, &owner, resolving);
                             let fn_ty = Rc::new(method.prototype.function_type(owner.clone()));
-                            cp.borrow_mut()
-                                .methods
-                                .push((method.prototype.name, fn_ty));
+                            cp.borrow_mut().methods.push((method.prototype.name, fn_ty));
                         }
                         StmtKind::Type(_, (name, _), params) => {
                             if params.is_empty() {
                                 self.resolve_member_type(&cp, *name, resolving);
                             }
                         }
-                        i => unreachable!("{}", i),
+                        i => unreachable!("{i}"),
                     }
                 }
             }

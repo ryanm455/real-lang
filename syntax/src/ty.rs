@@ -1,5 +1,3 @@
-// Invalid, Struct, Alias, and in the future, Class will not make it to codegen stage
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -10,7 +8,7 @@ use std::rc::Rc;
 use errors::{FileId, SimpleSpan};
 use symbols::interner::Symbol;
 
-use crate::ast::{Prototype, UncompiledCompositeType, UncompiledProtocol};
+use crate::ast::{Param, ParamMode, Prototype, UncompiledCompositeType, UncompiledProtocol};
 use crate::type_provider::TypeStorage;
 
 pub type TypeId = usize;
@@ -27,7 +25,7 @@ impl From<UncompiledProtocol> for ProtocolType {
         let methods = protocol
             .methods
             .iter()
-            .map(|p| Rc::new(p.borrow().function_type(None)))
+            .map(|p| Rc::new(p.function_type(None)))
             .collect();
 
         Self {
@@ -54,8 +52,10 @@ pub enum TypeKind {
     Tuple(Vec<TypeId>),
     Nil,
     UnresolvedLiteral(LiteralType),
-    CompositeDefinition(Rc<RefCell<CompositeType>>),
-    CompositeInstance(Rc<RefCell<CompositeType>>),
+    /// A struct or enum type (used uniformly for annotations and runtime values).
+    Composite(Rc<RefCell<CompositeType>>),
+    /// A type name appearing in value/expression position (e.g. `Int` in `Int.maxValue()`).
+    TypeValue(Rc<RefCell<CompositeType>>),
     GenericInstance(TypeId, Vec<TypeId>),
     Protocol(Rc<RefCell<ProtocolType>>),
     Function(Rc<FunctionType>),
@@ -79,7 +79,7 @@ impl Hash for TypeKind {
         match self {
             Self::Builtin(b) => b.hash(state),
             Self::Tuple(inner) => inner.hash(state),
-            Self::CompositeDefinition(c) | Self::CompositeInstance(c) => c.borrow().hash(state),
+            Self::Composite(c) | Self::TypeValue(c) => c.borrow().hash(state),
             Self::GenericInstance(base, args) => {
                 base.hash(state);
                 args.hash(state);
@@ -104,7 +104,7 @@ impl Hash for TypeKind {
 impl TypeKind {
     pub fn composite(&self) -> Option<&Rc<RefCell<CompositeType>>> {
         match self {
-            Self::CompositeDefinition(def) | Self::CompositeInstance(def) => Some(def),
+            Self::Composite(def) => Some(def),
             _ => None,
         }
     }
@@ -152,13 +152,16 @@ impl TypeKind {
         match self {
             Self::Function(def) => Some(def.clone()),
             Self::Callable(params, result) => Some(Rc::new(FunctionType {
-                modes: vec![crate::ast::ParamMode::Borrow; params.len()],
                 borrows_result: false,
                 buffer_op: None,
                 params: params
                     .iter()
                     .enumerate()
-                    .map(|(i, &id)| (Symbol::intern(&i.to_string()), Type::new(id, span)))
+                    .map(|(i, &id)| Param {
+                        name: Symbol::intern(&i.to_string()),
+                        ty: Type::new(id, span),
+                        mode: ParamMode::Borrow,
+                    })
                     .collect(),
                 return_type: Type::new(*result, span),
                 is_static: true,
@@ -263,17 +266,15 @@ pub enum BufferOp {
     Take,
     Store,
     Free,
-    Destroy,
     SizeOf,
     NeedsDrop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionType {
-    pub modes: Vec<crate::ast::ParamMode>,
     pub borrows_result: bool,
     pub buffer_op: Option<(BufferOp, Type)>,
-    pub params: Vec<(Symbol, Type)>,
+    pub params: Vec<Param>,
     pub return_type: Type,
     pub is_static: bool,
     pub is_pub: bool,
@@ -283,7 +284,6 @@ pub struct FunctionType {
 
 impl Hash for FunctionType {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.modes.hash(state);
         self.params.hash(state);
         self.return_type.hash(state);
     }
@@ -292,10 +292,9 @@ impl Hash for FunctionType {
 impl Prototype {
     pub fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
         FunctionType {
-            modes: self.modes.clone(),
             borrows_result: false,
             buffer_op: None,
-            params: self.args.clone(),
+            params: self.params.clone(),
             return_type: self.ty,
             is_static: self.is_static,
             is_pub: self.is_pub,
@@ -326,11 +325,11 @@ impl fmt::Display for Type {
 impl fmt::Display for FunctionType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("fn(")?;
-        for (i, (s, t)) in self.params.iter().enumerate() {
+        for (i, p) in self.params.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{s}: {t}")?;
+            write!(f, "{}: {}", p.name, p.ty)?;
         }
         write!(f, ") -> {}", self.return_type)
     }
@@ -356,8 +355,7 @@ impl fmt::Display for TypeKind {
                 f.write_str(")")
             }
             Self::Nil => f.write_str("Nil"),
-            Self::CompositeDefinition(c) => write!(f, "Struct {}", c.borrow().name),
-            Self::CompositeInstance(c) => write!(f, "StructInstance {}", c.borrow().name),
+            Self::Composite(c) | Self::TypeValue(c) => write!(f, "Struct {}", c.borrow().name),
             Self::GenericInstance(base, args) => {
                 write!(f, "TypeId({base})<")?;
                 fmt_type_ids(f, args)?;

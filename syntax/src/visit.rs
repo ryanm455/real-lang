@@ -12,106 +12,6 @@ pub trait AstVisit {
     }
 }
 
-pub fn walk_stmt<V: AstVisit + ?Sized>(v: &mut V, stmt: &Stmt) {
-    match &stmt.kind {
-        StmtKind::If { cond, body, r#else } => {
-            v.visit_expr(cond);
-            body.iter().for_each(|s| v.visit_stmt(s));
-            r#else.iter().for_each(|s| v.visit_stmt(s));
-        }
-        StmtKind::Return(value) => {
-            if let Some(expr) = value {
-                v.visit_expr(expr);
-            }
-        }
-        StmtKind::While(cond, body) => {
-            v.visit_expr(cond);
-            body.iter().for_each(|s| v.visit_stmt(s));
-        }
-        StmtKind::For {
-            init,
-            cond,
-            inc,
-            body,
-        } => {
-            v.visit_stmt(init);
-            v.visit_expr(cond);
-            v.visit_expr(inc);
-            body.iter().for_each(|s| v.visit_stmt(s));
-        }
-        StmtKind::VarDecl(_, _, _, value) => {
-            if let Some(expr) = value {
-                v.visit_expr(expr);
-            }
-        }
-        StmtKind::Expr(expr) => v.visit_expr(expr),
-        StmtKind::Fn(func) => func.borrow().body.iter().for_each(|s| v.visit_stmt(s)),
-        StmtKind::Struct(def) => {
-            def.body.iter().for_each(|s| v.visit_stmt(s));
-            for c in &def.conditional {
-                c.methods.iter().for_each(|s| v.visit_stmt(s));
-            }
-        }
-        StmtKind::ExternBlock(stmts) => stmts.iter().for_each(|s| v.visit_stmt(s)),
-        StmtKind::Break
-        | StmtKind::Continue
-        | StmtKind::Prototype(_)
-        | StmtKind::Protocol(_)
-        | StmtKind::Type(..)
-        | StmtKind::GlobalDecl(_) => {}
-    }
-}
-
-pub fn walk_expr<V: AstVisit + ?Sized>(v: &mut V, expr: &Expr) {
-    match &expr.kind {
-        ExprKind::Copy(inner)
-        | ExprKind::DropClosure(inner)
-        | ExprKind::Access(inner, _)
-        | ExprKind::Coercion { expr: inner, .. } => v.visit_expr(inner),
-        ExprKind::Sequence(effects, value) | ExprKind::Temporary(value, _, effects) => {
-            if matches!(expr.kind, ExprKind::Temporary(..)) {
-                v.visit_expr(value);
-                effects.iter().for_each(|e| v.visit_expr(e));
-            } else {
-                effects.iter().for_each(|e| v.visit_expr(e));
-                v.visit_expr(value);
-            }
-        }
-        ExprKind::Closure(func) => func.borrow().body.iter().for_each(|s| v.visit_stmt(s)),
-        ExprKind::ClosureValue { captures, .. }
-        | ExprKind::Array(captures)
-        | ExprKind::Tuple(captures) => captures.iter().for_each(|e| v.visit_expr(e)),
-        ExprKind::UnaryOp(op) => v.visit_expr(&op.rhs),
-        ExprKind::BinOp(op) => {
-            v.visit_expr(&op.lhs);
-            v.visit_expr(&op.rhs);
-        }
-        ExprKind::Call(call) => {
-            v.visit_expr(&call.callee);
-            call.args.iter().for_each(|e| v.visit_expr(e));
-        }
-        ExprKind::Index(obj, idx) => {
-            v.visit_expr(obj);
-            v.visit_expr(idx);
-        }
-        ExprKind::StructInstantiation(inst) => inst.fields.iter().for_each(|(_, e)| v.visit_expr(e)),
-        ExprKind::Record(fields) => fields.iter().for_each(|(_, e)| v.visit_expr(e)),
-        ExprKind::Match(m) => {
-            v.visit_expr(&m.subject);
-            for arm in &m.arms {
-                v.visit_expr(&arm.value);
-                arm.cleanup.iter().for_each(|e| v.visit_expr(e));
-            }
-        }
-        ExprKind::Ternary { cond, then, r#else } => {
-            v.visit_expr(cond);
-            v.visit_expr(then);
-            v.visit_expr(r#else);
-        }
-        ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => {}
-    }
-}
-
 pub trait TryAstMut {
     type Error;
 
@@ -124,151 +24,6 @@ pub trait TryAstMut {
     }
 }
 
-pub fn try_walk_stmt_mut<V: TryAstMut + ?Sized>(v: &mut V, stmt: &mut Stmt) -> Result<(), V::Error> {
-    match &mut stmt.kind {
-        StmtKind::If { cond, body, r#else } => {
-            v.visit_expr(cond)?;
-            for s in body {
-                v.visit_stmt(s)?;
-            }
-            for s in r#else {
-                v.visit_stmt(s)?;
-            }
-        }
-        StmtKind::Return(value) => {
-            if let Some(expr) = value {
-                v.visit_expr(expr)?;
-            }
-        }
-        StmtKind::While(cond, body) => {
-            v.visit_expr(cond)?;
-            for s in body {
-                v.visit_stmt(s)?;
-            }
-        }
-        StmtKind::For {
-            init,
-            cond,
-            inc,
-            body,
-        } => {
-            v.visit_stmt(init)?;
-            v.visit_expr(cond)?;
-            v.visit_expr(inc)?;
-            for s in body {
-                v.visit_stmt(s)?;
-            }
-        }
-        StmtKind::VarDecl(_, _, _, value) => {
-            if let Some(expr) = value {
-                v.visit_expr(expr)?;
-            }
-        }
-        StmtKind::Expr(expr) => v.visit_expr(expr)?,
-        StmtKind::Fn(func) => {
-            for s in &mut func.borrow_mut().body {
-                v.visit_stmt(s)?;
-            }
-        }
-        StmtKind::Struct(def) => {
-            for s in &mut def.body {
-                v.visit_stmt(s)?;
-            }
-            for c in &mut def.conditional {
-                for s in &mut c.methods {
-                    v.visit_stmt(s)?;
-                }
-            }
-        }
-        StmtKind::ExternBlock(stmts) => {
-            for s in stmts {
-                v.visit_stmt(s)?;
-            }
-        }
-        StmtKind::Break
-        | StmtKind::Continue
-        | StmtKind::Prototype(_)
-        | StmtKind::Protocol(_)
-        | StmtKind::Type(..)
-        | StmtKind::GlobalDecl(_) => {}
-    }
-    Ok(())
-}
-
-pub fn try_walk_expr_mut<V: TryAstMut + ?Sized>(v: &mut V, expr: &mut Expr) -> Result<(), V::Error> {
-    match &mut expr.kind {
-        ExprKind::Copy(inner)
-        | ExprKind::DropClosure(inner)
-        | ExprKind::Access(inner, _)
-        | ExprKind::Coercion { expr: inner, .. } => v.visit_expr(inner)?,
-        ExprKind::Sequence(effects, value) => {
-            for e in effects {
-                v.visit_expr(e)?;
-            }
-            v.visit_expr(value)?;
-        }
-        ExprKind::Temporary(value, _, cleanup) => {
-            v.visit_expr(value)?;
-            for e in cleanup {
-                v.visit_expr(e)?;
-            }
-        }
-        ExprKind::Closure(func) => {
-            for s in &mut func.borrow_mut().body {
-                v.visit_stmt(s)?;
-            }
-        }
-        ExprKind::ClosureValue { captures, .. }
-        | ExprKind::Array(captures)
-        | ExprKind::Tuple(captures) => {
-            for e in captures {
-                v.visit_expr(e)?;
-            }
-        }
-        ExprKind::UnaryOp(op) => v.visit_expr(&mut op.rhs)?,
-        ExprKind::BinOp(op) => {
-            v.visit_expr(&mut op.lhs)?;
-            v.visit_expr(&mut op.rhs)?;
-        }
-        ExprKind::Call(call) => {
-            v.visit_expr(&mut call.callee)?;
-            for e in &mut call.args {
-                v.visit_expr(e)?;
-            }
-        }
-        ExprKind::Index(obj, idx) => {
-            v.visit_expr(obj)?;
-            v.visit_expr(idx)?;
-        }
-        ExprKind::StructInstantiation(inst) => {
-            for (_, e) in &mut inst.fields {
-                v.visit_expr(e)?;
-            }
-        }
-        ExprKind::Record(fields) => {
-            for (_, e) in fields {
-                v.visit_expr(e)?;
-            }
-        }
-        ExprKind::Match(m) => {
-            v.visit_expr(&mut m.subject)?;
-            for arm in &mut m.arms {
-                v.visit_expr(&mut arm.value)?;
-                for e in &mut arm.cleanup {
-                    v.visit_expr(e)?;
-                }
-            }
-        }
-        ExprKind::Ternary { cond, then, r#else } => {
-            v.visit_expr(cond)?;
-            v.visit_expr(then)?;
-            v.visit_expr(r#else)?;
-        }
-        ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => {}
-    }
-    Ok(())
-}
-
 pub trait AstMut {
     fn visit_stmt(&mut self, stmt: &mut Stmt) {
         walk_stmt_mut(self, stmt);
@@ -278,6 +33,179 @@ pub trait AstMut {
         walk_expr_mut(self, expr);
     }
 }
+
+macro_rules! define_walkers {
+    (
+        $walk_stmt:ident, $walk_expr:ident,
+        $trait:ident,
+        $ret:ty,
+        $ok:expr,
+        ($($mut:tt)*),
+        ($($q:tt)*)
+    ) => {
+        pub fn $walk_stmt<V: $trait + ?Sized>(v: &mut V, stmt: &$($mut)* Stmt) -> $ret {
+            match &$($mut)* stmt.kind {
+                StmtKind::Block(body) => {
+                    for s in body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                StmtKind::If { cond, body, r#else } => {
+                    v.visit_expr(cond)$($q)*;
+                    for s in body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                    for s in r#else {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                StmtKind::Return(value) => {
+                    if let Some(expr) = value {
+                        v.visit_expr(expr)$($q)*;
+                    }
+                }
+                StmtKind::While(cond, body) => {
+                    v.visit_expr(cond)$($q)*;
+                    for s in body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                StmtKind::For {
+                    init,
+                    cond,
+                    inc,
+                    body,
+                } => {
+                    v.visit_stmt(init)$($q)*;
+                    v.visit_expr(cond)$($q)*;
+                    v.visit_expr(inc)$($q)*;
+                    for s in body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                StmtKind::VarDecl(_, _, _, value) => {
+                    if let Some(expr) = value {
+                        v.visit_expr(expr)$($q)*;
+                    }
+                }
+                StmtKind::Expr(expr) => {
+                    v.visit_expr(expr)$($q)*;
+                }
+                StmtKind::Fn(func) => {
+                    for s in &$($mut)* func.body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                StmtKind::Struct(def) => {
+                    for s in &$($mut)* def.body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                    for c in &$($mut)* def.conditional {
+                        for s in &$($mut)* c.methods {
+                            v.visit_stmt(s)$($q)*;
+                        }
+                    }
+                }
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Prototype(_)
+                | StmtKind::Protocol(_)
+                | StmtKind::Type(..)
+                | StmtKind::GlobalDecl(_) => {}
+            }
+            $ok
+        }
+
+        pub fn $walk_expr<V: $trait + ?Sized>(v: &mut V, expr: &$($mut)* Expr) -> $ret {
+            match &$($mut)* expr.kind {
+                ExprKind::Copy(inner)
+                | ExprKind::DropClosure(inner)
+                | ExprKind::Access(inner, _)
+                | ExprKind::Coercion { expr: inner, .. } => {
+                    v.visit_expr(inner)$($q)*;
+                }
+                ExprKind::Sequence(effects, value) => {
+                    for e in effects {
+                        v.visit_expr(e)$($q)*;
+                    }
+                    v.visit_expr(value)$($q)*;
+                }
+                ExprKind::Temporary(value, _, cleanup) => {
+                    v.visit_expr(value)$($q)*;
+                    for e in cleanup {
+                        v.visit_expr(e)$($q)*;
+                    }
+                }
+                ExprKind::Closure(func) => {
+                    for s in &$($mut)* func.body {
+                        v.visit_stmt(s)$($q)*;
+                    }
+                }
+                ExprKind::ClosureValue { captures, .. }
+                | ExprKind::Array(captures)
+                | ExprKind::Tuple(captures) => {
+                    for e in captures {
+                        v.visit_expr(e)$($q)*;
+                    }
+                }
+                ExprKind::UnaryOp(op) => {
+                    v.visit_expr(&$($mut)* op.rhs)$($q)*;
+                }
+                ExprKind::BinOp(op) => {
+                    v.visit_expr(&$($mut)* op.lhs)$($q)*;
+                    v.visit_expr(&$($mut)* op.rhs)$($q)*;
+                }
+                ExprKind::Call(call) => {
+                    v.visit_expr(&$($mut)* call.callee)$($q)*;
+                    for e in &$($mut)* call.args {
+                        v.visit_expr(e)$($q)*;
+                    }
+                }
+                ExprKind::Index(obj, idx) => {
+                    v.visit_expr(obj)$($q)*;
+                    v.visit_expr(idx)$($q)*;
+                }
+                ExprKind::StructInstantiation(inst) => {
+                    for (_, e) in &$($mut)* inst.fields {
+                        v.visit_expr(e)$($q)*;
+                    }
+                }
+                ExprKind::Record(fields) => {
+                    for (_, e) in fields {
+                        v.visit_expr(e)$($q)*;
+                    }
+                }
+                ExprKind::Match(m) => {
+                    v.visit_expr(&$($mut)* m.subject)$($q)*;
+                    for arm in &$($mut)* m.arms {
+                        v.visit_expr(&$($mut)* arm.value)$($q)*;
+                        for e in &$($mut)* arm.cleanup {
+                            v.visit_expr(e)$($q)*;
+                        }
+                    }
+                }
+                ExprKind::Ternary { cond, then, r#else } => {
+                    v.visit_expr(cond)$($q)*;
+                    v.visit_expr(then)$($q)*;
+                    v.visit_expr(r#else)$($q)*;
+                }
+                ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => {}
+            }
+            $ok
+        }
+    };
+}
+
+define_walkers!(walk_stmt, walk_expr, AstVisit, (), (), (), ());
+define_walkers!(
+    try_walk_stmt_mut,
+    try_walk_expr_mut,
+    TryAstMut,
+    Result<(), V::Error>,
+    Ok(()),
+    (mut),
+    (?)
+);
 
 struct InfallibleAdapter<'a, V: ?Sized>(&'a mut V);
 

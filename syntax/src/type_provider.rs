@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use errors::FileId;
+use errors::{FileId, SimpleSpan};
 use symbols::interner::Symbol;
 
 use crate::ty::{BuiltinType, LiteralType, Type, TypeId, TypeKind};
@@ -10,8 +10,7 @@ use crate::ty::{BuiltinType, LiteralType, Type, TypeId, TypeKind};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedType {
     Builtin(BuiltinType),
-    Definition(Symbol),
-    Instance(Symbol),
+    Composite(Symbol),
     Tuple(Vec<ResolvedType>),
     Callable(Vec<ResolvedType>, Box<ResolvedType>),
     Nil,
@@ -42,6 +41,10 @@ impl TypeStorage {
         Self::default()
     }
 
+    pub fn nil(&mut self, span: SimpleSpan) -> Type {
+        Type::new(self.add(TypeKind::Nil), span)
+    }
+
     pub(crate) fn mark_stdlib_file(&mut self, file: FileId) {
         self.stdlib_files.insert(file);
     }
@@ -59,9 +62,7 @@ impl TypeStorage {
     pub fn add(&mut self, kind: TypeKind) -> TypeId {
         let interned = !matches!(
             kind,
-            TypeKind::CompositeDefinition(_)
-                | TypeKind::CompositeInstance(_)
-                | TypeKind::Function(_)
+            TypeKind::Composite(_) | TypeKind::TypeValue(_) | TypeKind::Function(_)
         );
         if interned && let Some(&internal) = self.type_map.get(&kind) {
             return self.alloc_external(internal);
@@ -86,8 +87,7 @@ impl TypeStorage {
     pub fn resolved(&self, kind: &TypeKind) -> Option<ResolvedType> {
         Some(match kind {
             TypeKind::Builtin(b) => ResolvedType::Builtin(b.clone()),
-            TypeKind::CompositeDefinition(d) => ResolvedType::Definition(d.borrow().name),
-            TypeKind::CompositeInstance(d) => ResolvedType::Instance(d.borrow().name),
+            TypeKind::Composite(d) => ResolvedType::Composite(d.borrow().name),
             TypeKind::Nil => ResolvedType::Nil,
             TypeKind::Tuple(items) => ResolvedType::Tuple(
                 items
@@ -125,7 +125,7 @@ impl TypeStorage {
             }
             match store.get(id) {
                 TypeKind::Callable(..) => Shared,
-                TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
+                TypeKind::Composite(def) => {
                     let def = def.borrow();
                     // The library can share the buffer only if detachment can
                     // safely duplicate its elements. Other Drop types are unique.
@@ -165,9 +165,7 @@ impl TypeStorage {
 
     pub fn describe(&self, kind: &TypeKind) -> String {
         match kind {
-            TypeKind::CompositeDefinition(d) | TypeKind::CompositeInstance(d) => {
-                d.borrow().name.to_string()
-            }
+            TypeKind::Composite(d) | TypeKind::TypeValue(d) => d.borrow().name.to_string(),
             TypeKind::Tuple(items) => {
                 let fields = items
                     .iter()

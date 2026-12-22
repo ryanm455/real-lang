@@ -5,14 +5,14 @@ use syntax::ty::BufferOp;
 
 // A single allocation holds an i64 owner count followed by aligned data.
 // All supported native element alignments are at most eight bytes.
-pub(super) const HEADER: i32 = 8;
+const HEADER: i32 = 8;
 
 impl FunctionTranslator<'_> {
     pub(super) fn free_buffer(
         &mut self,
         ptr: Value,
         span: SimpleSpan,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let base = self.builder.ins().iadd_imm(ptr, -i64::from(HEADER));
         self.call_imported("free", &[base], None, span)?;
         Ok(self.null())
@@ -21,7 +21,12 @@ impl FunctionTranslator<'_> {
     fn bytes(&mut self, count: Value, layout: &Layout) -> Value {
         // An unsigned comparison rejects negative counts as well as overflow.
         let max = (isize::MAX as i64 - i64::from(HEADER)) / i64::from(layout.size);
-        self.trap_if_imm(count, IntCC::UnsignedGreaterThan, max, TrapCode::IntegerOverflow);
+        self.trap_if_imm(
+            count,
+            IntCC::UnsignedGreaterThan,
+            max,
+            TrapCode::IntegerOverflow,
+        );
         let bytes = self.builder.ins().imul_imm(count, i64::from(layout.size));
         if self.ptr_type == types::I64 {
             bytes
@@ -35,12 +40,10 @@ impl FunctionTranslator<'_> {
         count: Value,
         layout: &Layout,
         span: SimpleSpan,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let bytes = self.bytes(count, layout);
         let size = self.builder.ins().iadd_imm(bytes, i64::from(HEADER));
-        let base = self
-            .call_imported("malloc", &[size], Some(self.ptr_type), span)?
-            .unwrap();
+        let base = self.call_imported_val("malloc", &[size], self.ptr_type, span)?;
         self.builder.ins().trapz(base, TrapCode::User(1));
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(MemFlags::new(), one, base, 0);
@@ -55,22 +58,14 @@ impl FunctionTranslator<'_> {
 
     fn retain_fields(&mut self, addr: Value, layout: &Layout) {
         if layout.callable {
-            let ptr = self.builder.ins().load(
-                self.ptr_type,
-                MemFlags::new(),
-                addr,
-                self.ptr_type.bytes() as i32,
-            );
+            let ptr = self.load_ptr(addr, self.ptr_type.bytes() as i32);
             self.emit_if(ptr, |this| {
                 this.buffer_ownership(BufferOp::Retain, ptr);
             });
             return;
         }
         if let Some(offset) = layout.array_storage {
-            let ptr = self
-                .builder
-                .ins()
-                .load(self.ptr_type, MemFlags::new(), addr, offset as i32);
+            let ptr = self.load_ptr(addr, offset as i32);
             self.buffer_ownership(BufferOp::Retain, ptr);
             return;
         }
@@ -78,7 +73,7 @@ impl FunctionTranslator<'_> {
             if !field.has_buffers {
                 continue;
             }
-            let child = self.builder.ins().iadd_imm(addr, i64::from(*offset));
+            let child = self.field_addr(addr, *offset);
             if let Some(index) = layout.cases.iter().position(|case| case == name) {
                 let tag = self.builder.ins().load(types::I8, MemFlags::new(), addr, 0);
                 let selected = self.builder.ins().icmp_imm(IntCC::Equal, tag, index as i64);
@@ -115,18 +110,18 @@ impl FunctionTranslator<'_> {
     fn check_range(&mut self, start: Value, end: Value, limit: Value) {
         // Treat all endpoints as unsigned: negative positions and overflowing
         // signed endpoint arithmetic cannot fit within a live buffer.
-        let reversed = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, start, end);
-        let beyond = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, end, limit);
-        let invalid = self.builder.ins().bor(reversed, beyond);
-        self.builder
-            .ins()
-            .trapnz(invalid, TrapCode::HeapOutOfBounds);
+        self.trap_if(
+            start,
+            IntCC::UnsignedGreaterThan,
+            end,
+            TrapCode::HeapOutOfBounds,
+        );
+        self.trap_if(
+            end,
+            IntCC::UnsignedGreaterThan,
+            limit,
+            TrapCode::HeapOutOfBounds,
+        );
     }
 
     pub(super) fn buffer_call(
@@ -135,7 +130,7 @@ impl FunctionTranslator<'_> {
         element: &ty::Type,
         args: &[ast::Expr],
         span: SimpleSpan,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(element, self.store)?;
         let values = args
             .iter()
@@ -187,15 +182,13 @@ impl FunctionTranslator<'_> {
                 );
                 Ok(self.null())
             }
-            (
-                BufferOp::Load | BufferOp::Take | BufferOp::Store | BufferOp::Destroy,
-                [ptr, index, count, rest @ ..],
-            ) => {
-                let bad =
-                    self.builder
-                        .ins()
-                        .icmp(IntCC::UnsignedGreaterThanOrEqual, *index, *count);
-                self.builder.ins().trapnz(bad, TrapCode::HeapOutOfBounds);
+            (BufferOp::Load | BufferOp::Take | BufferOp::Store, [ptr, index, count, rest @ ..]) => {
+                self.trap_if(
+                    *index,
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    *count,
+                    TrapCode::HeapOutOfBounds,
+                );
                 let offset = self.bytes(*index, &layout);
                 let addr = self.builder.ins().iadd(*ptr, offset);
                 if let [value] = rest {
@@ -223,9 +216,9 @@ impl FunctionTranslator<'_> {
         &mut self,
         expr: &ast::Expr,
         items: &[ast::Expr],
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
-        let TypeKind::CompositeInstance(def) = expr.ty.get_kind(self.store) else {
+        let TypeKind::Composite(def) = expr.ty.get_kind(self.store) else {
             unreachable!()
         };
         let element = def.borrow().types[&Symbol::intern("Element")];
@@ -247,7 +240,7 @@ impl FunctionTranslator<'_> {
         &mut self,
         expr: &ast::Expr,
         bytes: &[u8],
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let count = self.builder.ins().iconst(types::I64, bytes.len() as i64);
         let ptr = self.buffer(count, &Layout::scalar(types::I8), expr.span)?;
@@ -276,7 +269,7 @@ impl FunctionTranslator<'_> {
         layout: &Layout,
         ptr: Value,
         count: Value,
-    ) -> Result<Value, Located<CodegenError>> {
+    ) -> Result<Value, Diagnostic> {
         let result = self.allocate(layout);
         for (name, offset, _) in &layout.fields {
             let value = match name.as_str() {

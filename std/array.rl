@@ -156,10 +156,8 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
 
         pub fn slice(self: Self, start: Int, end: Int) -> Array<T> {
             Builtin.checkRange::<T>(start, end, self.count);
-            let capacity = end - start;
-            let mut result = new Array::<T> {
-                storage: Builtin.allocate::<T>(capacity), count: 0, reserved: capacity
-            };
+            let mut result: Array<T> = [];
+            result.reserve(end - start);
             let mut index = start;
             while index < end {
                 result.append(self[index]);

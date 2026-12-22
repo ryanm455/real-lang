@@ -1,13 +1,12 @@
 mod test_runner;
 
 use clap::Parser;
-use cli::FILE_OUT;
 use codegen::compiler::Compiler;
-use console::{Emoji, style};
 
 use std::{
     env::consts::EXE_EXTENSION,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
@@ -69,10 +68,6 @@ enum CommandMode {
     Test(test_runner::Options),
 }
 
-static PACKAGING: Emoji<'_, '_> = Emoji("🚚  ", "");
-static FINISHED: Emoji<'_, '_> = Emoji("✨ ", ":)");
-static LINKING: Emoji<'_, '_> = Emoji("🔗 ", "");
-
 fn package_file(
     compiler: Compiler,
     output_path: &Path,
@@ -80,32 +75,39 @@ fn package_file(
     verbose: bool,
 ) -> Result<(), String> {
     if compiler.verbose {
-        println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
+        println!("\n[1/2] Packaging");
     }
 
-    let compiled_file = output_path.with_extension("o");
-    let object = compiler.output().map_err(|error| error.value.to_string())?;
-    fs::write(&compiled_file, object).map_err(|err| format!("Error during packaging: {err}"))?;
+    let object = compiler.output().map_err(|error| error.to_string())?;
+    let mut compiled_file = tempfile::Builder::new()
+        .prefix("real-obj-")
+        .suffix(".o")
+        .tempfile()
+        .map_err(|err| format!("Error during packaging: {err}"))?;
+    compiled_file
+        .write_all(&object)
+        .map_err(|err| format!("Error during packaging: {err}"))?;
+    compiled_file
+        .flush()
+        .map_err(|err| format!("Error during packaging: {err}"))?;
 
     if verbose {
-        println!(
-            "{} {}Creating Executable",
-            style("[2/2]").bold().dim(),
-            LINKING
-        );
+        println!("[2/2] Creating Executable");
     }
 
     let mut command = if cfg!(not(target_os = "windows")) {
-        let mut cmd = Command::new("gcc");
-        cmd.args(["-no-pie", "-o"])
-            .arg(output_path)
-            .arg(&compiled_file);
+        let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let mut cmd = Command::new(cc);
+        if cfg!(target_os = "linux") {
+            cmd.arg("-no-pie");
+        }
+        cmd.arg("-o").arg(output_path).arg(compiled_file.path());
         cmd
     } else {
         let mut cmd = Command::new("link");
         let mut output_arg = std::ffi::OsString::from("/out:");
         output_arg.push(output_path);
-        cmd.arg(&compiled_file)
+        cmd.arg(compiled_file.path())
             .arg("/subsystem:console")
             .arg(output_arg)
             .args(["kernel32.lib", "legacy_stdio_definitions.lib", "msvcrt.lib"]);
@@ -113,7 +115,7 @@ fn package_file(
     };
 
     command.args(includes);
-    if cfg!(not(target_os = "windows")) {
+    if cfg!(target_os = "linux") {
         // Cranelift can lower rounding to libm calls on baseline CPUs.
         command.arg("-lm");
     }
@@ -127,44 +129,39 @@ fn package_file(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    fs::remove_file(compiled_file).map_err(|err| format!("Error during packaging: {err}"))?;
     if verbose {
-        println!("\n{} Output Executable {}", FILE_OUT, output_path.display());
+        println!("\nOutput Executable {}", output_path.display());
     }
     Ok(())
 }
 
-fn main() {
-    let args = Args::parse();
-
+fn run(args: Args) -> Result<(), (i32, String)> {
     if let Some(CommandMode::Test(options)) = args.command {
         if args.emit_docs {
-            eprintln!("--emit-docs cannot be combined with the test subcommand");
-            std::process::exit(2);
+            return Err((
+                2,
+                "--emit-docs cannot be combined with the test subcommand".into(),
+            ));
         }
-        match test_runner::run(options) {
-            Ok(true) => return,
-            Ok(false) => std::process::exit(1),
-            Err(error) => {
-                eprintln!("Could not run Real tests: {error}");
-                std::process::exit(1);
-            }
-        }
+        return match test_runner::run(options) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err((1, String::new())),
+            Err(error) => Err((1, format!("Could not run Real tests: {error}"))),
+        };
     }
 
     let started = Instant::now();
-
     let project = match (&args.input, &args.manifest_path) {
         (None, Some(path)) => Some(
-            cli::packages::open(path, args.locked).unwrap_or_else(|err| {
-                eprintln!("Package error: {err}");
-                std::process::exit(1);
-            }),
+            cli::packages::open(path, args.locked)
+                .map_err(|err| (1, format!("Package error: {err}")))?,
         ),
         (Some(_), None) if !args.locked => None,
         _ => {
-            eprintln!("Specify one entry file or --manifest-path; --locked requires a manifest");
-            std::process::exit(2);
+            return Err((
+                2,
+                "Specify one entry file or --manifest-path; --locked requires a manifest".into(),
+            ));
         }
     };
     let input = project
@@ -172,28 +169,30 @@ fn main() {
         .map(|project| &project.entry)
         .or(args.input.as_ref())
         .unwrap();
+
     if args.emit_docs {
         if args.emit_ir || args.parse_only || args.analyze_only {
-            eprintln!(
+            return Err((
+                2,
                 "--emit-docs cannot be combined with --emit-ir, --parse-only or --analyze-only"
-            );
-            std::process::exit(2);
+                    .into(),
+            ));
         }
-        let documentation =
-            cli::generate_api_docs(input, project.as_ref()).unwrap_or_else(|diagnostics| {
-                eprint!("{}", cli::diagnostics(diagnostics));
-                std::process::exit(1);
-            });
+        let documentation = cli::generate_api_docs(input, project.as_ref())
+            .map_err(|diagnostics| (1, cli::diagnostics(diagnostics)))?;
         if let Some(path) = &args.output {
-            if let Err(error) = fs::write(path, documentation) {
-                eprintln!("Cannot write API documentation {}: {error}", path.display());
-                std::process::exit(1);
-            }
+            fs::write(path, documentation).map_err(|err| {
+                (
+                    1,
+                    format!("Cannot write API documentation {}: {err}", path.display()),
+                )
+            })?;
         } else {
             print!("{documentation}");
         }
-        return;
+        return Ok(());
     }
+
     let output_path = args
         .output
         .unwrap_or_else(|| input.with_extension(EXE_EXTENSION));
@@ -204,44 +203,35 @@ fn main() {
         println!("Optimization level: {}", args.opt_level);
     }
 
-    let result = cli::compile(
+    let compiled = cli::compile(
         input,
         project.as_ref(),
         &args.opt_level,
         args.verbose,
+        args.emit_ir,
         args.parse_only,
         args.analyze_only,
-    );
-    match result {
-        Ok(Some(compiler)) => {
-            if args.emit_ir {
-                // Emit IR
-                let output_ir = compiler.emit_ir();
-                let output_file = output_path.with_extension("ll");
-                if let Err(error) = fs::write(&output_file, output_ir) {
-                    eprintln!("Cannot write IR to {}: {error}", output_file.display());
-                    std::process::exit(1);
-                }
-            }
+    )
+    .map_err(|diagnostics| (1, cli::diagnostics(diagnostics)))?;
 
-            if let Err(err) = package_file(compiler, &output_path, &args.include_paths, args.verbose)
-            {
-                eprintln!("{err}");
-                std::process::exit(1);
-            }
-            if let Some(project) = &project
-                && let Err(err) = project.write_lock()
-            {
-                eprintln!("Package error: {err}");
-                std::process::exit(1);
-            }
+    if let Some(compiler) = compiled {
+        if args.emit_ir {
+            let output_file = output_path.with_extension("ll");
+            fs::write(&output_file, compiler.emit_ir()).map_err(|err| {
+                (
+                    1,
+                    format!("Cannot write IR to {}: {err}", output_file.display()),
+                )
+            })?;
         }
-        Err((errs, sources_map)) => {
-            eprint!("{}", cli::diagnostics((errs, sources_map)));
-            std::process::exit(1);
+        package_file(compiler, &output_path, &args.include_paths, args.verbose)
+            .map_err(|err| (1, err))?;
+        if let Some(project) = &project {
+            project
+                .write_lock()
+                .map_err(|err| (1, format!("Package error: {err}")))?;
         }
-        _ => {}
-    };
+    }
 
     let elapsed = started.elapsed();
     let time = if elapsed.as_secs() >= 60 {
@@ -251,5 +241,19 @@ fn main() {
     } else {
         format!("{}ms", elapsed.as_millis())
     };
-    println!("{FINISHED} Done in {}", style(time).bold());
+    println!("Done in {time}");
+    Ok(())
+}
+
+fn main() {
+    if let Err((code, message)) = run(Args::parse()) {
+        if !message.is_empty() {
+            if message.ends_with('\n') {
+                eprint!("{message}");
+            } else {
+                eprintln!("{message}");
+            }
+        }
+        std::process::exit(code);
+    }
 }

@@ -1,7 +1,7 @@
 //! Conservative x86-64 Linux System V C aggregate classification.
 //! This does not change Real's internal pointer-and-destination convention.
 use super::*;
-use errors::SimpleSpan;
+use errors::{Diagnostic, SimpleSpan};
 use syntax::ast::{ParamMode, Prototype};
 
 #[derive(Clone)]
@@ -28,8 +28,11 @@ pub(crate) struct Field {
     pub(crate) ty: Type,
 }
 
-fn unsupported(span: SimpleSpan, reason: &str) -> Located<CodegenError> {
-    crate::unsupported(span, format!("Aggregate values in extern signatures: {reason}"))
+fn unsupported(span: SimpleSpan, reason: &str) -> Diagnostic {
+    crate::unsupported(
+        span,
+        format!("Aggregate values in extern signatures: {reason}"),
+    )
 }
 
 impl ForeignAbi {
@@ -37,19 +40,19 @@ impl ForeignAbi {
         proto: &Prototype,
         layouts: &mut Layouts,
         store: &TypeStorage,
-    ) -> Result<Option<Self>, Located<CodegenError>> {
+    ) -> Result<Option<Self>, Diagnostic> {
         let result = layouts.get(&proto.ty, store)?;
         let result = classify_value(&proto.ty, &result, store)?;
-        let mut params = Vec::with_capacity(proto.args.len());
+        let mut params = Vec::with_capacity(proto.params.len());
         let mut integer = 0;
         let mut sse = 0;
-        for ((_, ty), mode) in proto.args.iter().zip(&proto.modes) {
-            let layout = layouts.value(ty, store)?;
-            let class = classify_value(ty, &layout, store)?;
+        for param in &proto.params {
+            let layout = layouts.value(&param.ty, store)?;
+            let class = classify_value(&param.ty, &layout, store)?;
             if let Some(aggregate) = &class {
-                if *mode != ParamMode::Borrow {
+                if param.mode != ParamMode::Borrow {
                     return Err(unsupported(
-                        ty.span,
+                        param.ty.span,
                         "C aggregate parameters must be passed by value",
                     ));
                 }
@@ -65,13 +68,13 @@ impl ForeignAbi {
                     || (sse_lanes != 0 && sse + sse_lanes > 8)
                 {
                     return Err(unsupported(
-                        ty.span,
+                        param.ty.span,
                         "stack aggregate arguments are not supported",
                     ));
                 }
                 integer += integer_lanes;
                 sse += sse_lanes;
-            } else if layout.scalar == Some(types::F64) && *mode != ParamMode::Mutate {
+            } else if layout.scalar == Some(types::F64) && param.mode != ParamMode::Mutate {
                 sse += 1;
             } else {
                 integer += 1;
@@ -90,7 +93,7 @@ fn classify_value(
     ty: &ty::Type,
     layout: &Layout,
     store: &TypeStorage,
-) -> Result<Option<RegisterAggregate>, Located<CodegenError>> {
+) -> Result<Option<RegisterAggregate>, Diagnostic> {
     if contains_callable(layout) {
         return Err(unsupported(
             ty.span,
@@ -111,7 +114,7 @@ fn classify_value(
     // record in the same register class as a bare double.
     let primitive = match ty.get_kind(store) {
         TypeKind::Builtin(_) | TypeKind::Nil => true,
-        TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
+        TypeKind::Composite(def) => {
             matches!(def.borrow().name.as_str(), "Int" | "Bool" | "Float")
         }
         _ => false,

@@ -1,6 +1,6 @@
 //! Insert deterministic cleanup after desugaring, while lexical scopes and
 //! returns are still explicit. Each local has a distinct symbol after lowering.
-use errors::{Located, SemanticError, SimpleSpan};
+use errors::{Diagnostic, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{
     BinOp, BinOpExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt, StmtKind,
@@ -10,7 +10,7 @@ use syntax::type_provider::{TypeStorage, ValueSemantics};
 
 use crate::invalid;
 
-type Result<T> = std::result::Result<T, Located<SemanticError>>;
+type Result<T> = std::result::Result<T, Diagnostic>;
 
 #[derive(Clone)]
 struct Binding {
@@ -224,23 +224,26 @@ impl<'a> Ownership<'a> {
         }
         match value.ty.get_kind(self.store).clone() {
             TypeKind::Callable(..) => {
-                let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                let nil = self.store.nil(span);
                 emit(Expr::new(ExprKind::DropClosure(Box::new(value)), nil, span));
                 return Ok(());
             }
-            TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
+            TypeKind::Composite(def) => {
                 path.push(id);
                 let (cases, fields, has_destructor) = {
                     let d = def.borrow();
                     (
                         d.cases.clone(),
-                        d.fields.iter().map(|(n, ty, _)| (*n, *ty)).collect::<Vec<_>>(),
+                        d.fields
+                            .iter()
+                            .map(|(n, ty, _)| (*n, *ty))
+                            .collect::<Vec<_>>(),
                         d.has_destructor(),
                     )
                 };
                 if !cases.is_empty() {
                     // The payload slots overlap. Dispatch by tag before projecting any field.
-                    let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                    let nil = self.store.nil(span);
                     let mut arms = Vec::with_capacity(cases.len());
                     for case in cases {
                         let mut cleanup = vec![];
@@ -348,11 +351,9 @@ impl<'a> Ownership<'a> {
             .lookup(name)
             .is_some_and(|i| self.bindings[i].mutable && i >= self.captures)
         {
-            return Err(Located::new(
-                SemanticError::ImmutableAssignment {
-                    name: name.to_string(),
-                },
+            return Err(Diagnostic::error(
                 current.span,
+                format!("Cannot assign to immutable variable: {name}"),
             ));
         }
         Ok(())
@@ -434,7 +435,7 @@ impl<'a> Ownership<'a> {
         Ok(())
     }
 
-    fn copy_error(&self, span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
+    fn copy_error(&self, span: SimpleSpan, message: impl Into<String>) -> Diagnostic {
         let mut message = message.into();
         if !self.store.abstract_parameters.is_empty() {
             message.push_str(". A generic copy requires a Copyable bound");
@@ -509,13 +510,11 @@ impl<'a> Ownership<'a> {
                 match b.state {
                     OwnerState::Live => {}
                     OwnerState::Moved(moved_at) => {
-                        return Err(Located::new(
-                            SemanticError::UseAfterMove {
-                                name: name.to_string(),
-                                moved_at,
-                            },
-                            span,
-                        ));
+                        return Err(
+                            Diagnostic::error(span, format!("Use of moved value: {name}"))
+                                .with_note(moved_at, "Ownership moved here")
+                                .with_note(span, "Used after move"),
+                        );
                     }
                     OwnerState::MaybeMoved(_) => {
                         return Err(invalid(
@@ -573,7 +572,7 @@ impl<'a> Ownership<'a> {
                 for (index, arg) in call.args.iter_mut().enumerate() {
                     self.argument(
                         arg,
-                        f.modes.get(index).copied().unwrap_or_default(),
+                        f.params.get(index).map(|p| p.mode).unwrap_or_default(),
                         base,
                         f.borrows_result,
                     )?;
@@ -621,7 +620,7 @@ impl<'a> Ownership<'a> {
                     self.expr(item, true)?;
                 }
             }
-            ExprKind::Closure(f) => self.lower_function(&mut f.borrow_mut(), span, true)?,
+            ExprKind::Closure(f) => self.lower_function(f, span, true)?,
             ExprKind::Literal(_) | ExprKind::FunctionValue(_) => {}
             _ => return Err(invalid(span, "Unexpected expression after desugaring")),
         }
@@ -641,7 +640,7 @@ impl<'a> Ownership<'a> {
             loans,
             true,
         )?;
-        let TypeKind::CompositeInstance(def) = m.subject.ty.get_kind(self.store).clone() else {
+        let TypeKind::Composite(def) = m.subject.ty.get_kind(self.store).clone() else {
             return Err(invalid(span, "Expected enum subject"));
         };
         let before = self.bindings.clone();
@@ -687,7 +686,7 @@ impl<'a> Ownership<'a> {
                         let flag = b
                             .drop_flag
                             .ok_or_else(|| invalid(span, "Missing ownership flag"))?;
-                        let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                        let nil = self.store.nil(span);
                         let nothing = Expr::new(ExprKind::Literal(Literal::Nil), nil, span);
                         arm.cleanup.push(Expr::new(
                             ExprKind::Ternary {
@@ -822,11 +821,9 @@ impl<'a> Ownership<'a> {
             .lookup(name)
             .ok_or_else(|| invalid(lhs.span, "Cannot replace a non-local resource"))?;
         if !self.bindings[i].mutable || i < self.captures {
-            return Err(Located::new(
-                SemanticError::ImmutableAssignment {
-                    name: name.to_string(),
-                },
+            return Err(Diagnostic::error(
                 lhs.span,
+                format!("Cannot assign to immutable variable: {name}"),
             ));
         }
         self.expr(rhs, true)?;
@@ -868,17 +865,15 @@ impl<'a> Ownership<'a> {
         for binding in &mut bindings {
             binding.borrowed = true;
         }
-        bindings.extend(f.prototype.args.iter().zip(&f.prototype.modes).map(
-            |(&(name, ty), mode)| Binding {
-                source: name,
-                local: name,
-                ty,
-                borrowed: *mode != ParamMode::Consume,
-                mutable: *mode == ParamMode::Mutate,
-                state: OwnerState::Live,
-                drop_flag: None,
-            },
-        ));
+        bindings.extend(f.prototype.params.iter().map(|p| Binding {
+            source: p.name,
+            local: p.name,
+            ty: p.ty,
+            borrowed: p.mode != ParamMode::Consume,
+            mutable: p.mode == ParamMode::Mutate,
+            state: OwnerState::Live,
+            drop_flag: None,
+        }));
         let return_type = f.prototype.ty;
         let mut function = Ownership::new(self.store);
         function.bindings = bindings;
@@ -912,7 +907,8 @@ impl<'a> Ownership<'a> {
             let span = stmt.span;
             let mut set_live_after = None;
             match &mut stmt.kind {
-                StmtKind::Fn(f) => self.lower_function(&mut f.borrow_mut(), span, false)?,
+                StmtKind::Block(inner) => returns = self.block(inner)?,
+                StmtKind::Fn(f) => self.lower_function(f, span, false)?,
                 StmtKind::VarDecl(name, mutable, ty, init) => {
                     if let Some(value) = init {
                         self.expr(value, true)?;

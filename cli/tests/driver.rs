@@ -23,10 +23,14 @@ check(before(), x);
     for emit in [false, true, true] {
         let exe = dir.path().join("program");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
-        cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-            .arg(&source)
-            .args(["-I", "cli/tests/fixtures/check.c", "-o"])
-            .arg(&exe);
+        cmd.current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .arg(&source)
+        .args(["-I", "cli/tests/fixtures/check.c", "-o"])
+        .arg(&exe);
         if emit {
             cmd.arg("--emit-ir");
         }

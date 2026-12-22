@@ -3,7 +3,7 @@ mod common;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn exchanges_register_records_and_tuples_with_c_both_ways() {
-    use std::{fs, path::Path, process::Command};
+    use std::{fs, process::Command};
     let scratch = tempfile::tempdir().unwrap();
     let binary = scratch.path().join("ffi");
     fs::write(

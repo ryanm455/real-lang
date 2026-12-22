@@ -1,16 +1,14 @@
+use std::fmt::Write;
+
 use cranelift_codegen::Context;
-use cranelift_module::DataDescription;
-use cranelift_module::Linkage;
-use cranelift_module::Module;
-use cranelift_object::ObjectBuilder;
-use cranelift_object::ObjectModule;
+use cranelift_module::{DataDescription, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
 use func_translator::FunctionTranslator;
-use std::rc::Rc;
 use syntax::ast;
 use target_lexicon::Triple;
 
 use crate::*;
-use errors::{CodegenError, FileId, Located, SimpleSpan};
+use errors::{Diagnostic, FileId, SimpleSpan};
 
 pub struct Compiler {
     module: ObjectModule,
@@ -19,6 +17,7 @@ pub struct Compiler {
     fn_env: FuncEnv,
     global_vars: GlobalVars,
     function_ir: HashMap<FuncId, String>,
+    emit_ir: bool,
     pub verbose: bool,
     file_id: FileId,
     store: TypeStorage,
@@ -26,17 +25,19 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn new(opt_level: &str, verbose: bool, file_id: FileId, store: TypeStorage) -> Self {
+    pub fn new(
+        opt_level: &str,
+        verbose: bool,
+        emit_ir: bool,
+        file_id: FileId,
+        store: TypeStorage,
+    ) -> Self {
         let module = Self::init_module(opt_level);
-
         if verbose {
-            println!(
-                "\nModule is initialized with optimization level of: {}",
-                opt_level
-            );
+            println!("\nModule is initialized with optimization level of: {opt_level}");
         }
-
         let fn_ctx = module.make_context();
+        let layouts = Layouts::new(module.target_config().pointer_type());
         Self {
             module,
             builder_ctx: FunctionBuilderContext::new(),
@@ -44,35 +45,29 @@ impl Compiler {
             fn_env: Default::default(),
             global_vars: Default::default(),
             function_ir: HashMap::new(),
-
+            emit_ir,
             verbose,
             file_id,
             store,
-            layouts: Layouts::default(),
+            layouts,
         }
     }
 
     pub fn emit_ir(&self) -> String {
         let mut result = String::new();
         for (func_id, func) in self.module.declarations().get_functions() {
+            let name = func.name.as_deref().unwrap();
             if let Some(ir) = self.function_ir.get(&func_id) {
-                result.push_str(&format!("Function {} IR:\n", func.name.clone().unwrap()));
-                result.push_str(ir);
-                result.push_str("\n\n");
+                let _ = writeln!(result, "Function {name} IR:\n{ir}\n");
             } else {
-                result.push_str(&format!(
-                    "Function {} (IR not available)\n\n",
-                    func.name.clone().unwrap()
-                ));
+                let _ = writeln!(result, "Function {name} (IR not available)\n");
             }
         }
-
         result
     }
 
     fn init_module(opt_level: &str) -> ObjectModule {
         let triple = Triple::host();
-
         let mut flag_builder = settings::builder();
         flag_builder.set("use_colocated_libcalls", "false").unwrap();
         flag_builder.set("is_pic", "true").unwrap();
@@ -88,119 +83,72 @@ impl Compiler {
         ObjectModule::new(builder)
     }
 
-    fn register_prototypes(
-        &mut self,
-        protos: &[ast::Prototype],
-    ) -> Result<(), Located<CodegenError>> {
-        for proto in protos {
-            let linkage = if proto.is_extern {
-                Linkage::Import
-            } else {
-                Linkage::Local
-            };
-            self.declare_function(proto, linkage)?;
+    fn register_global(&mut self, (name, ty): &ast::GlobalDecl) -> Result<(), Diagnostic> {
+        if self.global_vars.contains_key(name) {
+            return Err(unsupported(
+                ty.span,
+                format!("Global shadowing is unsupported: {name}"),
+            ));
         }
+        let layout = self.layouts.value(ty, &self.store)?;
+        let data_id = self
+            .module
+            .declare_data(
+                &format!(".Lvar_{}", name.as_str()),
+                Linkage::Local,
+                true,
+                false,
+            )
+            .map_err(module_error(ty.span))?;
 
+        let mut data_ctx = DataDescription::new();
+        data_ctx.set_align(layout.align.into());
+        data_ctx.define_zeroinit(layout.size as usize);
+        self.module
+            .define_data(data_id, &data_ctx)
+            .map_err(module_error(ty.span))?;
+
+        self.global_vars.insert(*name, data_id);
         Ok(())
     }
 
-    fn register_globals(
-        &mut self,
-        globals: &[ast::GlobalDecl],
-    ) -> Result<(), Located<CodegenError>> {
-        for (name, ty) in globals {
-            if self.global_vars.contains_key(name) {
-                return Err(unsupported(
-                    ty.span,
-                    format!("Global shadowing is unsupported: {name}"),
-                ));
-            }
-            let layout = self.layouts.value(ty, &self.store)?;
-            let data_id = self
-                .module
-                .declare_data(
-                    &format!(".Lvar_{}", name.as_str()),
-                    Linkage::Local,
-                    true,
-                    false,
-                )
-                .map_err(module_error(ty.span))?;
-
-            let mut data_ctx = DataDescription::new();
-            data_ctx.set_align(layout.align.into());
-            data_ctx.define_zeroinit(layout.size as usize);
-            self.module
-                .define_data(data_id, &data_ctx)
-                .map_err(module_error(ty.span))?;
-
-            self.global_vars.insert(*name, data_id);
-        }
-
-        Ok(())
-    }
-
-    fn extract_declarations(
-        &self,
-        ast: Vec<ast::Stmt>,
-    ) -> (
-        Vec<ast::Prototype>,
-        Vec<ast::Function>,
-        Vec<ast::GlobalDecl>,
-    ) {
-        ast.into_iter()
-            .fold((vec![], vec![], vec![]), |(mut p, mut f, mut g), stmt| {
-                match stmt.kind {
-                    ast::StmtKind::Prototype(proto) => {
-                        p.push(Rc::try_unwrap(proto).unwrap().into_inner())
-                    }
-                    ast::StmtKind::Fn(func) => f.push(Rc::try_unwrap(func).unwrap().into_inner()),
-                    ast::StmtKind::GlobalDecl(global) => g.push(global),
-                    _ => unreachable!(),
+    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), Diagnostic> {
+        let mut funcs = Vec::new();
+        for stmt in ast {
+            match stmt.kind {
+                ast::StmtKind::Prototype(proto) => {
+                    let linkage = if proto.is_extern {
+                        Linkage::Import
+                    } else {
+                        Linkage::Local
+                    };
+                    self.declare_function(&proto, linkage)?;
                 }
-                (p, f, g)
-            })
-    }
-
-    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), Located<CodegenError>> {
-        let (prototypes, funcs, globals) = self.extract_declarations(ast);
-
-        self.register_prototypes(&prototypes)?;
-        self.register_globals(&globals)?;
-
-        let mut func_info = Vec::with_capacity(funcs.len());
-
-        /*
-        Functions can be compiled in any order - at this level at least.
-        Useful as they may be moved during in sematic processing.
-        In future optimize this for all levels.
-         */
-
-        for func in funcs.iter() {
-            let linkage = if func.prototype.is_extern {
-                Linkage::Export
-            } else {
-                Linkage::Local
-            };
-
-            let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
-            func_info.push((func, func_id, sig));
+                ast::StmtKind::GlobalDecl(global) => self.register_global(&global)?,
+                ast::StmtKind::Fn(func) => {
+                    let linkage = if func.prototype.is_extern {
+                        Linkage::Export
+                    } else {
+                        Linkage::Local
+                    };
+                    let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
+                    funcs.push((*func, func_id, sig));
+                }
+                _ => unreachable!(),
+            }
         }
 
-        for (func, func_id, sig) in func_info {
-            self.define_function(func, func_id, sig)?;
+        for (func, func_id, sig) in funcs {
+            self.define_function(&func, func_id, sig)?;
         }
-
         Ok(())
     }
 
-    pub fn output(self) -> Result<Vec<u8>, Located<CodegenError>> {
-        let finished_object = self.module.finish();
-        finished_object.emit().map_err(|e| {
-            Located::new(
-                CodegenError::EmissionError {
-                    message: e.to_string(),
-                },
+    pub fn output(self) -> Result<Vec<u8>, Diagnostic> {
+        self.module.finish().emit().map_err(|e| {
+            Diagnostic::error(
                 SimpleSpan::new(0, 0, self.file_id),
+                format!("Emission error: {e}"),
             )
         })
     }
@@ -209,7 +157,7 @@ impl Compiler {
         &mut self,
         prototype: &ast::Prototype,
         linkage: Linkage,
-    ) -> Result<(FuncId, Signature), Located<CodegenError>> {
+    ) -> Result<(FuncId, Signature), Diagnostic> {
         let foreign = if prototype.is_extern {
             ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, &self.store)?
         } else {
@@ -235,28 +183,29 @@ impl Compiler {
         func: &ast::Function,
         func_id: FuncId,
         sig: Signature,
-    ) -> Result<(), Located<CodegenError>> {
+    ) -> Result<(), Diagnostic> {
         self.fn_ctx.func.signature = sig;
 
         let builder = FunctionBuilder::new(&mut self.fn_ctx.func, &mut self.builder_ctx);
-        let translator = FunctionTranslator::new(
+        FunctionTranslator::new(
             &mut self.module,
             builder,
             &self.fn_env,
             &self.global_vars,
             &self.store,
             &mut self.layouts,
-        );
-        translator.translate_func(func)?;
+        )
+        .translate_func(func)?;
 
-        let ir = self.fn_ctx.func.display().to_string();
-        self.function_ir.insert(func_id, ir);
+        if self.emit_ir {
+            self.function_ir
+                .insert(func_id, self.fn_ctx.func.display().to_string());
+        }
 
         self.module
             .define_function(func_id, &mut self.fn_ctx)
             .map_err(module_error(func.prototype.ty.span))?;
         self.module.clear_context(&mut self.fn_ctx);
-
         Ok(())
     }
 
@@ -264,7 +213,7 @@ impl Compiler {
         &mut self,
         proto: &ast::Prototype,
         foreign: Option<&ffi::ForeignAbi>,
-    ) -> Result<Signature, Located<CodegenError>> {
+    ) -> Result<Signature, Diagnostic> {
         let mut sig = self.module.make_signature();
         let ptr = self.module.target_config().pointer_type();
         let result = self.layouts.get(&proto.ty, &self.store)?;
@@ -277,19 +226,19 @@ impl Compiler {
         } else if let Some(ty) = result.scalar {
             sig.returns.push(AbiParam::new(ty));
         }
-        for (index, ((_, ty), mode)) in proto.args.iter().zip(&proto.modes).enumerate() {
+        for (index, param) in proto.params.iter().enumerate() {
             if let Some(aggregate) = foreign.and_then(|abi| abi.params[index].as_ref()) {
                 sig.params
                     .extend(aggregate.lanes.iter().map(|lane| AbiParam::new(lane.ty)));
                 continue;
             }
-            let layout = self.layouts.value(ty, &self.store)?;
-            let param = if *mode == ast::ParamMode::Mutate {
+            let layout = self.layouts.value(&param.ty, &self.store)?;
+            let abi = if param.mode == ast::ParamMode::Mutate {
                 ptr
             } else {
                 layout.scalar.unwrap_or(ptr)
             };
-            sig.params.push(AbiParam::new(param));
+            sig.params.push(AbiParam::new(abi));
         }
         Ok(sig)
     }

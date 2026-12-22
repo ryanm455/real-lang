@@ -1,7 +1,6 @@
 use ariadne::Report;
 use codegen::compiler::Compiler;
-use console::{Emoji, style};
-use errors::{IntoDiagnosticReport, error_report};
+use errors::{Diagnostic, FileId, SimpleSpan, error_report};
 use semantic::semantic_processing;
 use std::{borrow::Cow, collections::HashMap, path::Path};
 
@@ -10,22 +9,15 @@ mod modules;
 pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 
-type ReportTy = Report<'static, errors::SimpleSpan>;
+type ReportTy = Report<'static, SimpleSpan>;
 type SourceMap = HashMap<&'static str, Cow<'static, str>>;
 type Diagnostics = (Vec<ReportTy>, SourceMap);
 
-static LEXICAL: Emoji<'_, '_> = Emoji("🔍  ", "");
-static SEMANTIC: Emoji<'_, '_> = Emoji("🧠  ", "");
-static COMPILING: Emoji<'_, '_> = Emoji("📦  ", "");
-pub static FILE_OUT: Emoji<'_, '_> = Emoji("📄 ", "->");
 include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
 
-fn to_diagnostics<E: IntoDiagnosticReport>(
-    errs: impl IntoIterator<Item = E>,
-    sources: SourceMap,
-) -> Diagnostics {
+fn to_diagnostics(errs: impl IntoIterator<Item = Diagnostic>, sources: SourceMap) -> Diagnostics {
     (
-        errs.into_iter().map(|err| err.to_diagnostic_report()).collect(),
+        errs.into_iter().map(Diagnostic::to_report).collect(),
         sources,
     )
 }
@@ -35,6 +27,7 @@ pub fn compile(
     project: Option<&packages::Project>,
     opt_level: &str,
     verbose: bool,
+    emit_ir: bool,
     parse_only: bool,
     analyze_only: bool,
 ) -> Result<Option<Compiler>, Diagnostics> {
@@ -51,11 +44,7 @@ pub fn compile(
     }
 
     if verbose {
-        println!(
-            "{} {}Running Semantic Analysis & Transformations",
-            style("[2/3]").bold().dim(),
-            SEMANTIC
-        );
+        println!("[2/3] Running Semantic Analysis & Transformations");
     }
 
     type_store = semantic_processing(&mut combined_ast, file, type_store, analyze_only)
@@ -66,10 +55,10 @@ pub fn compile(
     }
 
     if verbose {
-        println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
+        println!("[3/3] Compiling");
     }
 
-    let mut compiler = Compiler::new(opt_level, verbose, file, type_store);
+    let mut compiler = Compiler::new(opt_level, verbose, emit_ir, file, type_store);
     compiler
         .compile(combined_ast)
         .map_err(|err| to_diagnostics([err], sources_map))?;
@@ -81,42 +70,39 @@ fn load_program(
     project: Option<&packages::Project>,
     verbose: bool,
     document: bool,
-) -> Result<(errors::FileId, modules::ParsedProgram), Diagnostics> {
+) -> Result<(FileId, modules::ParsedProgram), Diagnostics> {
     let mut type_store = TypeStorage::new();
     let mut combined_ast = Vec::new();
     let mut sources_map: SourceMap = HashMap::new();
     // A lexical filename such as "<std/int.rl>" is valid on Unix. Give
     // user sources absolute IDs so they cannot share an embedded-source ID.
     let absolute = std::path::absolute(file_name).map_err(|err| {
-        let name: &'static str = Box::leak(file_name.display().to_string().into_boxed_str());
-        let span = errors::SimpleSpan::dummy(errors::FileId::new(name));
-        let report = error_report(span)
+        let file = FileId::intern(&file_name.display().to_string());
+        let name = file.as_str();
+        let report = error_report(SimpleSpan::dummy(file))
             .with_message(format!("Cannot resolve {name}: {err}"))
             .finish();
         (vec![report], HashMap::from([(name, Cow::Borrowed(""))]))
     })?;
-    let err_fn: &'static str = Box::leak(absolute.display().to_string().into_boxed_str());
+    let file = FileId::intern(&absolute.display().to_string());
     if verbose {
-        println!(
-            "{} {}Loading standard library",
-            style("[1/3]").bold().dim(),
-            FILE_OUT
-        );
+        println!("[1/3] Loading standard library");
     }
-    for &(file, text) in STDLIB {
+    for &(stdlib_file, text) in STDLIB {
         if verbose {
-            println!("{LEXICAL} Parsing {file}");
+            println!("Parsing {stdlib_file}");
         }
-        sources_map.insert(file, Cow::Borrowed(text));
-        let (ast, store) = parse_source(file, text, type_store, SourceOrigin::StandardLibrary)
-            .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
+        sources_map.insert(stdlib_file, Cow::Borrowed(text));
+        let (ast, store) =
+            parse_source(stdlib_file, text, type_store, SourceOrigin::StandardLibrary)
+                .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
         type_store = store;
         combined_ast.extend(ast);
     }
 
     let mut user = modules::load(
         &absolute,
-        err_fn,
+        file.as_str(),
         type_store,
         sources_map,
         verbose,
@@ -125,7 +111,7 @@ fn load_program(
     )?;
     combined_ast.append(&mut user.statements);
     user.statements = combined_ast;
-    Ok((errors::FileId::new(err_fn), user))
+    Ok((file, user))
 }
 
 pub fn generate_api_docs(

@@ -6,7 +6,7 @@ pub mod type_provider;
 pub mod visit;
 
 use ast::{SourceUnit, Stmt};
-use errors::{FileId, LexerError, Located, SimpleSpan, SyntaxError};
+use errors::{Diagnostic, FileId, LexerError, SimpleSpan};
 use lalrpop_util::lalrpop_mod;
 use type_provider::TypeStorage;
 
@@ -16,11 +16,7 @@ lalrpop_mod!(
     grammar
 );
 
-type ParseResult = Result<(Vec<Stmt>, TypeStorage), Located<SyntaxError>>;
-
-pub fn parse(filename: &'static str, source: &str, type_store: TypeStorage) -> ParseResult {
-    parse_source(filename, source, type_store, SourceOrigin::User)
-}
+type ParseResult = Result<(Vec<Stmt>, TypeStorage), Diagnostic>;
 
 /// Only the compiler's embedded sources are trusted. A filename never grants access.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,11 +33,9 @@ pub fn parse_source(
 ) -> ParseResult {
     let (unit, types) = parse_unit(filename, source, type_store, origin)?;
     if let Some(import) = unit.imports.first() {
-        return Err(Located::new(
-            SyntaxError {
-                message: "Imports require the multi-file compiler driver".into(),
-            },
+        return Err(Diagnostic::error(
             import.span,
+            "Imports require the multi-file compiler driver",
         ));
     }
     Ok((unit.statements, types))
@@ -52,7 +46,7 @@ pub fn parse_unit(
     source: &str,
     mut type_store: TypeStorage,
     origin: SourceOrigin,
-) -> Result<(SourceUnit, TypeStorage), Located<SyntaxError>> {
+) -> Result<(SourceUnit, TypeStorage), Diagnostic> {
     let file_id = FileId::new(filename);
     if origin == SourceOrigin::StandardLibrary {
         type_store.mark_stdlib_file(file_id);
@@ -96,10 +90,12 @@ pub fn parse_unit(
                     SimpleSpan::new(token.0, token.2, file_id),
                 ),
                 lalrpop_util::ParseError::User {
-                    error: error @ (LexerError::PrivateBuiltin(start, end) | LexerError::InvalidToken(start, end)),
+                    error:
+                        error @ (LexerError::PrivateBuiltin(start, end)
+                        | LexerError::InvalidToken(start, end)),
                 } => (error.to_string(), SimpleSpan::new(start, end, file_id)),
             };
-            Located::new(SyntaxError { message }, span)
+            Diagnostic::error(span, message)
         })?;
 
     Ok((ast, type_store))
