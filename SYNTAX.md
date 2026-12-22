@@ -611,3 +611,21 @@ print("\(apply(transform, 5))");
 Capturing local functions are currently callable by name only. This initial
 callable ABI does not erase mutable or consuming argument modes into a
 borrowed-parameter type.
+
+An anonymous closure uses the same callable type. When the expected type is
+known, the compiler supplies omitted parameter and result annotations.
+
+```real-lang
+fn incrementBy(amount: Int) -> fn(Int) -> Int {
+    ret fn(value) { ret value + amount; };
+}
+let plusTwo = incrementBy(2);
+print(plusTwo(4));
+```
+
+Closures capture local values by immutable snapshot. A capture must be
+`Copyable`: an escaping closure owns its own copy, which may share a
+reference-counted buffer, and never retains a borrow of a move-only resource.
+Reassigning the original local does not change the capture. Named nested
+functions can still borrow through direct calls. Capture records are released
+with their final function value, including when a scope returns early.

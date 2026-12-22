@@ -24,6 +24,7 @@ struct Ownership<'a> {
     store: &'a mut TypeStorage,
     bindings: Vec<Binding>,
     captures: usize,
+    closure_captures: bool,
     // Header state and lexical depth for the innermost jump target.
     loops: Vec<Vec<Binding>>,
     // Live only while evaluating a call's arguments. A projection borrows
@@ -36,6 +37,7 @@ pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
         store,
         bindings: vec![],
         captures: 0,
+        closure_captures: false,
         loops: vec![],
         loans: vec![],
     }
@@ -50,6 +52,20 @@ fn invalid(span: SimpleSpan, message: impl Into<String>) -> Located<SemanticErro
         },
         span,
     )
+}
+
+pub(super) fn closure_cleanup(value: Expr, store: &mut TypeStorage) -> Result<Vec<Stmt>> {
+    let mut cleanup = Vec::new();
+    Ownership {
+        store,
+        bindings: Vec::new(),
+        captures: 0,
+        closure_captures: false,
+        loops: Vec::new(),
+        loans: Vec::new(),
+    }
+    .drop_value(value, &mut cleanup)?;
+    Ok(cleanup)
 }
 
 fn variable(name: Symbol, ty: Type, span: SimpleSpan) -> Expr {
@@ -111,6 +127,11 @@ impl Ownership<'_> {
         let id = value.ty.get_id();
         if path.contains(&id) {
             return Err(invalid(span, "Recursive value has infinite size"));
+        }
+        if matches!(value.ty.get_kind(self.store), TypeKind::Callable(..)) {
+            let nil = Type::new(self.store.add(TypeKind::Nil), span);
+            emit(Expr::new(ExprKind::DropClosure(Box::new(value)), nil, span));
+            return Ok(());
         }
         path.push(id);
         // The payload slots overlap. Dispatch by tag before projecting any field.
@@ -342,6 +363,8 @@ impl Ownership<'_> {
                 | ExprKind::Tuple(_)
                 | ExprKind::Array(_)
                 | ExprKind::Match(_)
+                | ExprKind::Closure(_)
+                | ExprKind::FunctionValue(_)
                 | ExprKind::Ternary { .. }
         ) && !self.borrowed_result(expr)
     }
@@ -384,10 +407,17 @@ impl Ownership<'_> {
                     }
                     return Ok(());
                 };
-                if owner && i < self.captures {
+                if owner
+                    && i < self.captures
+                    && !(self.closure_captures && semantics == ValueSemantics::Shared)
+                {
                     return Err(invalid(
                         span,
-                        "Pass the resource as a borrowed parameter instead of capturing it",
+                        if self.closure_captures {
+                            "Closure captures must be Copyable; borrowed resources cannot escape"
+                        } else {
+                            "Pass the resource as a borrowed parameter instead of capturing it"
+                        },
                     ));
                 }
                 if self.loans.iter().any(|(j, _)| i == *j && owner && consume) {
@@ -429,8 +459,9 @@ impl Ownership<'_> {
                 {
                     return Err(invalid(span, "Destructors are called automatically"));
                 }
+                let base = self.loans.len();
                 if matches!(call.callee.ty.get_kind(self.store), TypeKind::Callable(..)) {
-                    self.expr(&mut call.callee, false)?;
+                    self.argument(&mut call.callee, ParamMode::Borrow, base, false)?;
                 }
                 let Some(f) = call
                     .callee
@@ -440,7 +471,6 @@ impl Ownership<'_> {
                 else {
                     return Err(invalid(span, "Expected a resolved function"));
                 };
-                let base = self.loans.len();
                 for (index, arg) in call.args.iter_mut().enumerate() {
                     self.argument(
                         arg,
@@ -496,6 +526,7 @@ impl Ownership<'_> {
                     self.expr(item, true)?;
                 }
             }
+            ExprKind::Closure(f) => self.lower_function(&mut f.borrow_mut(), span, true)?,
             ExprKind::Literal(_) | ExprKind::FunctionValue(_) => {}
             _ => return Err(invalid(span, "Unexpected expression after desugaring")),
         }
@@ -650,6 +681,47 @@ impl Ownership<'_> {
     }
 
     // Returns true when no path falls through to the next statement.
+    fn lower_function(
+        &mut self,
+        f: &mut syntax::ast::Function,
+        span: SimpleSpan,
+        closure_captures: bool,
+    ) -> Result<()> {
+        let mut bindings = self.bindings.clone();
+        for binding in &mut bindings {
+            binding.borrowed = true;
+        }
+        bindings.extend(f.prototype.args.iter().zip(&f.prototype.modes).map(
+            |(&(name, ty), mode)| Binding {
+                source: name,
+                local: name,
+                ty,
+                borrowed: *mode != ParamMode::Consume,
+                mutable: *mode == ParamMode::Mutate,
+                moved: None,
+            },
+        ));
+        let return_type = f.prototype.ty;
+        let mut function = Ownership {
+            store: self.store,
+            bindings,
+            captures: self.bindings.len(),
+            closure_captures,
+            loops: vec![],
+            loans: vec![],
+        };
+        let returns = function.block(&mut f.body)?;
+        // Explicit returns already clean up the whole function. On
+        // fallthrough the block released locals but not parameters.
+        if !returns {
+            function.cleanup(function.captures, &mut f.body)?;
+        }
+        if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
+            return Err(invalid(span, "Missing return on a reachable path"));
+        }
+        Ok(())
+    }
+
     fn block(&mut self, body: &mut Vec<Stmt>) -> Result<bool> {
         let base = self.bindings.len();
         let mut returns = false;
@@ -658,40 +730,7 @@ impl Ownership<'_> {
                 break;
             }
             match &mut stmt.kind {
-                StmtKind::Fn(f) => {
-                    let mut f = f.borrow_mut();
-                    let mut bindings = self.bindings.clone();
-                    for binding in &mut bindings {
-                        binding.borrowed = true;
-                    }
-                    bindings.extend(f.prototype.args.iter().zip(&f.prototype.modes).map(
-                        |(&(name, ty), mode)| Binding {
-                            source: name,
-                            local: name,
-                            ty,
-                            borrowed: *mode != ParamMode::Consume,
-                            mutable: *mode == ParamMode::Mutate,
-                            moved: None,
-                        },
-                    ));
-                    let return_type = f.prototype.ty;
-                    let mut function = Ownership {
-                        store: self.store,
-                        bindings,
-                        captures: self.bindings.len(),
-                        loops: vec![],
-                        loans: vec![],
-                    };
-                    let returns = function.block(&mut f.body)?;
-                    // Explicit returns already clean up the whole function. On
-                    // fallthrough the block released locals but not parameters.
-                    if !returns {
-                        function.cleanup(function.captures, &mut f.body)?;
-                    }
-                    if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
-                        return Err(invalid(stmt.span, "Missing return on a reachable path"));
-                    }
-                }
+                StmtKind::Fn(f) => self.lower_function(&mut f.borrow_mut(), stmt.span, false)?,
                 StmtKind::VarDecl(name, mutable, ty, init) => {
                     if let Some(value) = init {
                         self.expr(value, true)?;
