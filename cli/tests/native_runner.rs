@@ -1,16 +1,13 @@
 #[cfg(target_os = "linux")]
+mod common;
+#[cfg(target_os = "linux")]
+use common::write_file as write;
+#[cfg(target_os = "linux")]
 use std::{
     fs,
     path::Path,
     process::{Command, Output},
 };
-
-#[cfg(target_os = "linux")]
-fn write(root: &Path, path: &str, source: &str) {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, source).unwrap();
-}
 
 #[cfg(target_os = "linux")]
 fn test(root: &Path, args: &[&str]) -> Output {

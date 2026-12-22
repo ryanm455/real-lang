@@ -21,10 +21,6 @@ impl Symbol {
     pub fn as_usize(self) -> usize {
         self.0 as usize
     }
-
-    fn from_usize(n: usize) -> Self {
-        Self(n as u32)
-    }
 }
 
 impl std::fmt::Display for Symbol {
@@ -39,6 +35,7 @@ impl std::fmt::Debug for Symbol {
     }
 }
 
+#[derive(Default)]
 struct Interner {
     strings: Arena<String>,
     string_refs: Vec<&'static str>,
@@ -47,15 +44,6 @@ struct Interner {
 }
 
 impl Interner {
-    fn new() -> Self {
-        Self {
-            strings: Arena::new(),
-            string_refs: Vec::new(),
-            string_to_symbol: HashMap::new(),
-            fresh_id: 0,
-        }
-    }
-
     fn intern(&mut self, string: &str) -> Symbol {
         if let Some(&symbol) = self.string_to_symbol.get(string) {
             return symbol;
@@ -64,7 +52,7 @@ impl Interner {
         let string_ref = self.strings.alloc(string.to_string());
         let string_ref: &'static str = unsafe { &*(string_ref.as_str() as *const str) };
 
-        let symbol = Symbol::from_usize(self.string_refs.len());
+        let symbol = Symbol(self.string_refs.len() as u32);
         self.string_refs.push(string_ref);
         self.string_to_symbol.insert(string_ref, symbol);
         symbol
@@ -87,7 +75,7 @@ impl Interner {
 }
 
 thread_local! {
-    static INTERNER: RefCell<Interner> = RefCell::new(Interner::new());
+    static INTERNER: RefCell<Interner> = RefCell::new(Interner::default());
 }
 
 #[cfg(test)]

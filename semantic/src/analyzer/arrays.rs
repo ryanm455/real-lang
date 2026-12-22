@@ -31,9 +31,10 @@ impl Analyzer {
         let target = self.convert_definition_to_instance(&element);
         for (index, item) in items.iter_mut().enumerate() {
             if index != 0 || !visited {
-                self.analyze_expected(item, target, resolving);
+                self.check_expected(item, target, resolving);
+            } else {
+                self.coerce_expr_error(item, &target);
             }
-            self.coerce_expr_error(item, &target);
         }
         let def = self.instantiate_struct(Symbol::intern("Array"), &[element], span)?;
         Ok(self.convert_definition_to_instance(&def))
@@ -71,15 +72,8 @@ impl Analyzer {
             "needsDrop" => BufferOp::NeedsDrop,
             _ => return None,
         };
-        let invalid = |msg: &str| {
-            Some(Err(Located::new(
-                SemanticError::InvalidOperation {
-                    message: msg.into(),
-                },
-                span,
-            )))
-        };
-        if span.file_id == self.file_id {
+        let invalid = |msg: &str| Some(Err(crate::invalid(span, msg)));
+        if !self.type_store.is_stdlib_file(span.file_id) {
             return invalid("Buffer operations are private to the standard library");
         }
         let Some([element]) = call.generic_args.as_deref() else {
@@ -95,6 +89,10 @@ impl Analyzer {
         let int = *self.symbol_table.lookup(&Symbol::intern("Int"))?;
         let int = self.convert_definition_to_instance(&int);
         let nil = Type::new(self.type_store.add(TypeKind::Nil), span);
+        let mut bool_ty = || {
+            let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
+            Some(self.convert_definition_to_instance(&flag))
+        };
         let (params, result) = match op {
             BufferOp::Allocate => (vec![int], ptr),
             BufferOp::Copy => (vec![ptr, ptr, int], nil),
@@ -103,22 +101,15 @@ impl Analyzer {
             BufferOp::Store => (vec![ptr, int, int, value], nil),
             BufferOp::Load | BufferOp::Take | BufferOp::Destroy => (vec![ptr, int, int], value),
             BufferOp::Free | BufferOp::Retain => (vec![ptr], nil),
-            BufferOp::Release | BufferOp::IsUnique => {
-                let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
-                (vec![ptr], self.convert_definition_to_instance(&flag))
-            }
-            BufferOp::NeedsDrop => {
-                let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
-                (vec![], self.convert_definition_to_instance(&flag))
-            }
+            BufferOp::Release | BufferOp::IsUnique => (vec![ptr], bool_ty()?),
+            BufferOp::NeedsDrop => (vec![], bool_ty()?),
             BufferOp::SizeOf => (vec![], int),
         };
         if params.len() != call.args.len() {
             return invalid("Invalid buffer operation arity");
         }
         for (arg, target) in call.args.iter_mut().zip(&params) {
-            self.analyze_expected(arg, *target, resolving);
-            self.coerce_expr_error(arg, target);
+            self.check_expected(arg, *target, resolving);
         }
         let symbol = Symbol::intern(&format!("@{name}"));
         let signature = FunctionType {

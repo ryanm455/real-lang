@@ -1,22 +1,12 @@
-use std::{fs, path::Path, process::Command};
+mod common;
 
 fn analyze(source: &str, ok: bool) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("types.rl");
-    fs::write(&input, source).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
-        .arg("--analyze-only")
-        .arg(input)
-        .output()
-        .unwrap();
-    let errors = String::from_utf8(result.stderr).unwrap();
-    assert_eq!(
-        result.status.code(),
-        Some(if ok { 0 } else { 1 }),
-        "{errors}"
-    );
-    errors
+    if ok {
+        common::assert_analyze_ok(source);
+        String::new()
+    } else {
+        common::assert_error(source, "")
+    }
 }
 
 #[test]

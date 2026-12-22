@@ -29,12 +29,7 @@ pub(crate) struct Field {
 }
 
 fn unsupported(span: SimpleSpan, reason: &str) -> Located<CodegenError> {
-    Located::new(
-        CodegenError::UnsupportedOperation {
-            message: format!("Aggregate values in extern signatures: {reason}"),
-        },
-        span,
-    )
+    crate::unsupported(span, format!("Aggregate values in extern signatures: {reason}"))
 }
 
 impl ForeignAbi {
@@ -96,7 +91,7 @@ fn classify_value(
     layout: &Layout,
     store: &TypeStorage,
 ) -> Result<Option<RegisterAggregate>, Located<CodegenError>> {
-    if contains_callable(ty.get_id(), store) {
+    if contains_callable(layout) {
         return Err(unsupported(
             ty.span,
             "Real function values cannot cross the C ABI",
@@ -173,17 +168,12 @@ fn classify_value(
 }
 
 // A Real callable handle does not describe a C callable ABI.
-fn contains_callable(id: ty::TypeId, store: &TypeStorage) -> bool {
-    match store.get(id) {
-        TypeKind::Callable(..) | TypeKind::Function(..) => true,
-        TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => def
-            .borrow()
+fn contains_callable(layout: &Layout) -> bool {
+    layout.callable
+        || layout
             .fields
             .iter()
-            .any(|(_, ty, _)| contains_callable(ty.get_id(), store)),
-        TypeKind::Tuple(items) => items.iter().any(|id| contains_callable(*id, store)),
-        _ => false,
-    }
+            .any(|(_, _, field)| contains_callable(field))
 }
 
 fn collect_fields(layout: &Layout, offset: u32, out: &mut Vec<Field>) -> bool {

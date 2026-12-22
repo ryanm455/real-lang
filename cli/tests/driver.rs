@@ -1,4 +1,5 @@
-use std::{fs, path::Path, process::Command};
+mod common;
+use std::{fs, process::Command};
 
 #[test]
 #[cfg(target_os = "linux")]
@@ -51,68 +52,18 @@ check(before(), x);
 #[test]
 #[cfg(target_os = "linux")]
 fn out_of_bounds_indices_trap() {
-    use std::os::unix::process::ExitStatusExt;
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("bounds.rl");
-    let exe = dir.path().join("bounds");
     for (items, index) in [("[]", "0"), ("[42]", "1"), ("[42]", "-1")] {
         for op in ["let n = a[i];", "a[i] = 43;"] {
-            fs::write(
-                &input,
-                format!("let mut a: Array<Int> = {items}; a.reserve(8); let i = {index}; {op}"),
-            )
-            .unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_cli"))
-                .arg(&input)
-                .arg("-o")
-                .arg(&exe)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let status = Command::new(&exe).current_dir(dir.path()).status().unwrap();
-            assert!(
-                matches!(status.signal(), Some(4 | 5)),
-                "expected a bounds trap for {op}, got {status}"
-            );
+            common::assert_trap(&format!(
+                "let mut a: Array<Int> = {items}; a.reserve(8); let i = {index}; {op}"
+            ));
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn check_allocations(source: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("allocations.rl");
-    let exe = dir.path().join("allocations");
-    fs::write(
-        &input,
-        format!("extern fn counts(allocations: Int, releases: Int);\n{source}"),
-    )
-    .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .arg(input)
-        .args(["--include=-Wl,--wrap=malloc,--wrap=free", "-I"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/allocations.c"))
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        Command::new(exe)
-            .current_dir(dir.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    common::assert_allocations(source, b"");
 }
 
 #[test]
@@ -250,10 +201,6 @@ counts(3, 3);
 #[test]
 #[cfg(target_os = "linux")]
 fn invalid_array_operation_indices_trap_even_with_reserved_space() {
-    use std::os::unix::process::ExitStatusExt;
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("bounds.rl");
-    let exe = dir.path().join("bounds");
     for op in [
         "a.insert(-1, 3);",
         "a.insert(3, 3);",
@@ -265,23 +212,7 @@ fn invalid_array_operation_indices_trap_even_with_reserved_space() {
         "a.slice(3, 3);",
         "a.slice(0, 3);",
     ] {
-        fs::write(&input, format!("let mut a = [1, 2]; a.reserve(8); {op}")).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .arg(&input)
-            .arg("-o")
-            .arg(&exe)
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        let status = Command::new(&exe).current_dir(dir.path()).status().unwrap();
-        assert!(
-            matches!(status.signal(), Some(4 | 5)),
-            "expected bounds trap for {op}, got {status}"
-        );
+        common::assert_trap(&format!("let mut a = [1, 2]; a.reserve(8); {op}"));
     }
 }
 

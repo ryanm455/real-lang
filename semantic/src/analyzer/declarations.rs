@@ -1,15 +1,12 @@
 //! Declaration registration and signature population before expression checking.
 
-use super::{Analyzer, enums};
-use errors::{Located, SemanticError};
+use super::Analyzer;
+use errors::{Located, SemanticError, SimpleSpan};
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use symbols::interner::Symbol;
 use syntax::{
     ast::{Prototype, Stmt, StmtKind},
-    ty::{
-        CompositeType as SyntaxCompositeType, ConvertFunctionType, FunctionType, ProtocolType,
-        Type, TypeKind,
-    },
+    ty::{CompositeType as SyntaxCompositeType, ProtocolType, Type, TypeKind},
 };
 
 impl Analyzer {
@@ -41,6 +38,51 @@ impl Analyzer {
         Ok(())
     }
 
+    fn register_function(&mut self, prototype: &Prototype) {
+        let fn_ty = Rc::new(prototype.function_type(None));
+        self.symbol_table.add_symbol(
+            prototype.name,
+            Type::new(
+                self.type_store.add(TypeKind::Function(fn_ty)),
+                prototype.ty.span,
+            ),
+        );
+    }
+
+    pub(super) fn lookup_struct_def(
+        &self,
+        name: Symbol,
+    ) -> Option<Rc<RefCell<SyntaxCompositeType>>> {
+        match self
+            .symbol_table
+            .lookup(&name)?
+            .get_kind(&self.type_store)
+        {
+            TypeKind::CompositeDefinition(def) => Some(def.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_protocol(&self, name: Symbol, span: SimpleSpan) -> Result<Type, Located<SemanticError>> {
+        let Some(&ty) = self.symbol_table.lookup(&name) else {
+            return Err(Located::new(
+                SemanticError::ProtocolNotFound {
+                    name: name.to_string(),
+                },
+                span,
+            ));
+        };
+        if matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
+            Ok(ty)
+        } else {
+            Err(Located::new(
+                SemanticError::NotAProtocol {
+                    name: name.to_string(),
+                },
+                span,
+            ))
+        }
+    }
     pub(super) fn register_names(&mut self, stmt: &Stmt) {
         if let StmtKind::Struct(def) = &stmt.kind {
             let mut cases = HashSet::new();
@@ -66,25 +108,8 @@ impl Analyzer {
                 let binding = self.declare_alias(*name, params, *target, None, stmt.span);
                 self.symbol_table.add_symbol(*name, binding);
             }
-            StmtKind::Prototype(p) => {
-                let p = p.borrow();
-                let p_ty_rc = Rc::new(p.function_type(None));
-                self.symbol_table.add_symbol(
-                    p.name,
-                    Type::new(self.type_store.add(TypeKind::Function(p_ty_rc)), p.ty.span),
-                );
-            }
-            StmtKind::Fn(f) => {
-                let f = f.borrow();
-                let fn_ty_rc: Rc<FunctionType> = Rc::new(f.prototype.function_type(None));
-                self.symbol_table.add_symbol(
-                    f.prototype.name,
-                    Type::new(
-                        self.type_store.add(TypeKind::Function(fn_ty_rc)),
-                        f.prototype.ty.span,
-                    ),
-                );
-            }
+            StmtKind::Prototype(p) => self.register_function(&p.borrow()),
+            StmtKind::Fn(f) => self.register_function(&f.borrow().prototype),
             StmtKind::Struct(uncomp_composite_ty) => {
                 let composite_type_def: Rc<RefCell<SyntaxCompositeType>> =
                     Rc::new(RefCell::new(uncomp_composite_ty.clone().into()));
@@ -129,6 +154,7 @@ impl Analyzer {
     pub(super) fn resolve_signature(
         &mut self,
         prototype: &Prototype,
+        owner: &Option<Rc<RefCell<SyntaxCompositeType>>>,
         resolving: &mut HashSet<Symbol>,
     ) {
         if prototype.is_extern
@@ -145,21 +171,31 @@ impl Analyzer {
             ));
         }
         for (_, ty) in &prototype.args {
-            self.resolve_type(ty, &None, resolving);
+            self.resolve_type(ty, owner, resolving);
         }
-        self.resolve_type(&prototype.ty, &None, resolving);
+        if let Some(cp) = owner
+            && let Some((name, ty)) = prototype.args.first()
+            && name.as_str() == "self"
+            && !matches!(ty.get_kind(&self.type_store), TypeKind::CompositeDefinition(o) if Rc::ptr_eq(o, cp))
+        {
+            self.errors.push(Located::new(
+                SemanticError::InvalidTypeDeclaration {
+                    message: "Receiver type must match the enclosing struct".into(),
+                },
+                ty.span,
+            ));
+        }
+        self.resolve_type(&prototype.ty, owner, resolving);
     }
 
     pub(super) fn register_struct_types(&mut self, stmt: &Stmt) {
         let StmtKind::Struct(uncomp_ty) = &stmt.kind else {
             return;
         };
-        let ty = self.symbol_table.lookup(&uncomp_ty.name).unwrap();
-        let TypeKind::CompositeDefinition(cp) = ty.get_kind(&self.type_store) else {
+        let Some(cp) = self.lookup_struct_def(uncomp_ty.name) else {
             return;
         };
         // Register witnesses before resolving signatures, including forward references.
-        let cp = cp.clone();
         let alias_scope = uncomp_ty
             .body
             .iter()
@@ -187,24 +223,13 @@ impl Analyzer {
                 }, stmt.span));
                 continue;
             }
-            if let Some(proto_ty) = self.symbol_table.lookup(conformance) {
-                if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store).clone() {
-                    cp.borrow_mut().conformances.push(protocol);
-                } else {
-                    self.errors.push(Located::new(
-                        SemanticError::NotAProtocol {
-                            name: conformance.to_string(),
-                        },
-                        stmt.span,
-                    ));
+            match self.resolve_protocol(*conformance, stmt.span) {
+                Ok(proto_ty) => {
+                    if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store) {
+                        cp.borrow_mut().conformances.push(protocol.clone());
+                    }
                 }
-            } else {
-                self.errors.push(Located::new(
-                    SemanticError::ProtocolNotFound {
-                        name: conformance.to_string(),
-                    },
-                    stmt.span,
-                ));
+                Err(error) => self.errors.push(error),
             }
         }
     }
@@ -229,14 +254,10 @@ impl Analyzer {
 
     pub(super) fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
         match &stmt.kind {
-            StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, resolving),
-            StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), resolving),
+            StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, &None, resolving),
+            StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), &None, resolving),
             StmtKind::Struct(uncomp_ty) => {
-                let Some(TypeKind::CompositeDefinition(cp)) = self
-                    .symbol_table
-                    .lookup(&uncomp_ty.name)
-                    .map(|ty| ty.get_kind(&self.type_store).clone())
-                else {
+                let Some(cp) = self.lookup_struct_def(uncomp_ty.name) else {
                     self.errors.push(Located::new(
                         SemanticError::Redeclaration {
                             name: uncomp_ty.name.to_string(),
@@ -245,15 +266,16 @@ impl Analyzer {
                     ));
                     return;
                 };
+                let owner = Some(cp.clone());
 
                 for stmt in &uncomp_ty.body {
                     match &stmt.kind {
                         StmtKind::VarDecl(field_name, is_mut, field_ty, _) => {
-                            self.resolve_type(field_ty, &Some(cp.clone()), resolving);
+                            self.resolve_type(field_ty, &owner, resolving);
                             if !uncomp_ty.cases.is_empty()
                                 && matches!(field_ty.get_kind(&self.type_store), TypeKind::Nil)
                             {
-                                self.errors.push(enums::invalid(
+                                self.errors.push(crate::invalid(
                                     field_ty.span,
                                     "Nil cannot be a payload. Declare a case without parentheses",
                                 ));
@@ -264,35 +286,11 @@ impl Analyzer {
                         }
                         StmtKind::Fn(f) => {
                             let method = f.borrow();
-                            for (_, param) in &method.prototype.args {
-                                self.resolve_type(param, &Some(cp.clone()), resolving);
-                            }
-                            if let Some((name, ty)) = method.prototype.args.first()
-                                && name.as_str() == "self"
-                                && !matches!(ty.get_kind(&self.type_store), TypeKind::CompositeDefinition(owner) if Rc::ptr_eq(owner,&cp))
-                            {
-                                self.errors.push(Located::new(
-                                    SemanticError::InvalidTypeDeclaration {
-                                        message: "Receiver type must match the enclosing struct"
-                                            .into(),
-                                    },
-                                    ty.span,
-                                ));
-                            }
-                            self.resolve_type(&method.prototype.ty, &Some(cp.clone()), resolving);
-
-                            let fn_ty = Rc::new(f.borrow().function_type(Some(cp.clone())));
-
+                            self.resolve_signature(&method.prototype, &owner, resolving);
+                            let fn_ty = Rc::new(method.prototype.function_type(owner.clone()));
                             cp.borrow_mut()
                                 .methods
-                                .push((f.borrow().prototype.name, fn_ty));
-                        }
-                        StmtKind::Prototype(f) => {
-                            self.resolve_type(&f.borrow().ty, &Some(cp.clone()), resolving);
-
-                            let fn_ty = Rc::new(f.borrow().function_type(Some(cp.clone())));
-
-                            cp.borrow_mut().methods.push((f.borrow().name, fn_ty));
+                                .push((method.prototype.name, fn_ty));
                         }
                         StmtKind::Type(_, (name, _), params) => {
                             if params.is_empty() {

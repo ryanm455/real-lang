@@ -18,20 +18,16 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
         let mut capacity = self.reserved;
         if minimum > capacity { capacity = minimum; }
         let data = Builtin.allocate::<T>(capacity);
-        if unique {
-            // Relocate the live elements without dropping them.
-            Builtin.copy::<T>(data, self.storage, self.count);
-        } else {
-            if Builtin.needsDrop::<T>() {
-                let mut i = 0;
-                while i < self.count {
-                    Builtin.initialize::<T>(data, i, capacity,
-                        Builtin.duplicate::<T>(self.storage, i, self.count));
-                    i = i + 1;
-                }
-            } else {
-                Builtin.copy::<T>(data, self.storage, self.count);
+        if !unique && Builtin.needsDrop::<T>() {
+            let mut i = 0;
+            while i < self.count {
+                Builtin.initialize::<T>(data, i, capacity,
+                    Builtin.duplicate::<T>(self.storage, i, self.count));
+                i = i + 1;
             }
+        } else {
+            // Relocate live elements without dropping them, or bitwise copy trivial elements.
+            Builtin.copy::<T>(data, self.storage, self.count);
         }
         if Builtin.release::<T>(self.storage) { Builtin.free::<T>(self.storage); }
         self.storage = data;

@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use syntax::lexer::{Lexer, Token};
 
-const MANIFEST: &str = "real.json";
+pub const MANIFEST: &str = "real.json";
 const LOCK: &str = "real.lock";
 const FORMAT: u32 = 1;
 
@@ -119,6 +119,10 @@ pub fn open(path: &Path, locked: bool) -> Result<Project> {
 }
 
 impl Project {
+    pub fn root_dir(&self) -> &Path {
+        self.lock_path.parent().unwrap()
+    }
+
     fn previous_lock(&self) -> Result<Option<String>> {
         match fs::symlink_metadata(&self.lock_path) {
             Ok(meta) if meta.is_file() => fs::read_to_string(&self.lock_path)

@@ -25,22 +25,9 @@ pub struct Compiler {
     layouts: Layouts,
 }
 
-fn module_error(
-    span: SimpleSpan,
-) -> impl FnOnce(cranelift_module::ModuleError) -> Located<CodegenError> {
-    move |error| {
-        Located::new(
-            CodegenError::UnsupportedOperation {
-                message: error.to_string(),
-            },
-            span,
-        )
-    }
-}
-
 impl Compiler {
     pub fn new(opt_level: &str, verbose: bool, file_id: FileId, store: TypeStorage) -> Self {
-        let module = Self::init_module(opt_level).expect("Failed to initialize module");
+        let module = Self::init_module(opt_level);
 
         if verbose {
             println!(
@@ -83,7 +70,7 @@ impl Compiler {
         result
     }
 
-    fn init_module(opt_level: &str) -> Result<ObjectModule, Located<CodegenError>> {
+    fn init_module(opt_level: &str) -> ObjectModule {
         let triple = Triple::host();
 
         let mut flag_builder = settings::builder();
@@ -98,10 +85,10 @@ impl Compiler {
 
         let builder =
             ObjectBuilder::new(isa, "", cranelift_module::default_libcall_names()).unwrap();
-        Ok(ObjectModule::new(builder))
+        ObjectModule::new(builder)
     }
 
-    pub fn register_prototypes(
+    fn register_prototypes(
         &mut self,
         protos: &[ast::Prototype],
     ) -> Result<(), Located<CodegenError>> {
@@ -117,17 +104,15 @@ impl Compiler {
         Ok(())
     }
 
-    pub fn register_globals(
+    fn register_globals(
         &mut self,
         globals: &[ast::GlobalDecl],
     ) -> Result<(), Located<CodegenError>> {
         for (name, ty) in globals {
             if self.global_vars.contains_key(name) {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Global shadowing is unsupported: {name}"),
-                    },
+                return Err(unsupported(
                     ty.span,
+                    format!("Global shadowing is unsupported: {name}"),
                 ));
             }
             let layout = self.layouts.value(ty, &self.store)?;
@@ -197,12 +182,12 @@ impl Compiler {
                 Linkage::Local
             };
 
-            let sig = self.declare_function(&func.prototype, linkage)?;
-            func_info.push((func, sig));
+            let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
+            func_info.push((func, func_id, sig));
         }
 
-        for (func, sig) in func_info {
-            self.define_function(func, sig)?;
+        for (func, func_id, sig) in func_info {
+            self.define_function(func, func_id, sig)?;
         }
 
         Ok(())
@@ -224,7 +209,7 @@ impl Compiler {
         &mut self,
         prototype: &ast::Prototype,
         linkage: Linkage,
-    ) -> Result<Signature, Located<CodegenError>> {
+    ) -> Result<(FuncId, Signature), Located<CodegenError>> {
         let foreign = if prototype.is_extern {
             ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, &self.store)?
         } else {
@@ -242,12 +227,13 @@ impl Compiler {
             self.fn_env.foreign.insert(prototype.name, foreign);
         }
 
-        Ok(sig)
+        Ok((func_id, sig))
     }
 
     fn define_function(
         &mut self,
         func: &ast::Function,
+        func_id: FuncId,
         sig: Signature,
     ) -> Result<(), Located<CodegenError>> {
         self.fn_ctx.func.signature = sig;
@@ -260,24 +246,14 @@ impl Compiler {
             &self.global_vars,
             &self.store,
             &mut self.layouts,
-            self.file_id,
         );
         translator.translate_func(func)?;
 
-        let func_id = self.fn_env.ids.get(&func.prototype.name).ok_or_else(|| {
-            Located::new(
-                CodegenError::UndefinedFunction {
-                    name: func.prototype.name.to_string(),
-                },
-                SimpleSpan::new(0, 0, self.file_id),
-            )
-        })?;
-
         let ir = self.fn_ctx.func.display().to_string();
-        self.function_ir.insert(*func_id, ir);
+        self.function_ir.insert(func_id, ir);
 
         self.module
-            .define_function(*func_id, &mut self.fn_ctx)
+            .define_function(func_id, &mut self.fn_ctx)
             .map_err(module_error(func.prototype.ty.span))?;
         self.module.clear_context(&mut self.fn_ctx);
 

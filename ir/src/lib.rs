@@ -1,6 +1,6 @@
 //! Experimental lowering for inspecting typed programs. The native backend
 //! consumes the typed AST directly, independently of this module.
-use errors::{FileId, IRError, Located};
+use errors::{FileId, IRError, Located, SimpleSpan};
 use syntax::{ast::Stmt, type_provider::TypeStorage};
 
 pub mod ir;
@@ -11,6 +11,15 @@ mod global_builder;
 mod transform;
 
 pub use global_builder::GlobalBuilder;
+
+pub(crate) fn invalid_ir(span: SimpleSpan, message: impl Into<String>) -> Located<IRError> {
+    Located::new(
+        IRError::InvalidIR {
+            message: message.into(),
+        },
+        span,
+    )
+}
 
 pub fn compile_ir(
     ast: &[Stmt],
@@ -52,7 +61,7 @@ mod tests {
         let outer_span = SimpleSpan::new(13, 18, file);
         let int_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
         let bool_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
-        let array_ty = Type::new(store.add(TypeKind::Array(int_ty.get_id())), outer_span);
+        let tuple_ty = Type::new(store.add(TypeKind::Tuple(vec![int_ty.get_id()])), outer_span);
         let literal = |value| Expr::new(ExprKind::Literal(Literal::Int(value)), int_ty, span);
         let nested = Expr::new(
             ExprKind::Ternary {
@@ -67,7 +76,7 @@ mod tests {
             int_ty,
             span,
         );
-        let array = Expr::new(ExprKind::Array(vec![nested]), array_ty, outer_span);
+        let array = Expr::new(ExprKind::Array(vec![nested]), tuple_ty, outer_span);
         let StmtKind::Fn(f) = &ast[0].kind else {
             panic!()
         };

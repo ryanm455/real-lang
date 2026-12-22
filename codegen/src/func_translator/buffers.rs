@@ -8,48 +8,20 @@ use syntax::ty::BufferOp;
 pub(super) const HEADER: i32 = 8;
 
 impl FunctionTranslator<'_> {
-    pub(super) fn allocator(
+    pub(super) fn free_buffer(
         &mut self,
-        name: &str,
-        arg: Value,
+        ptr: Value,
         span: SimpleSpan,
     ) -> Result<Value, Located<CodegenError>> {
-        let mut sig = self.module.make_signature();
-        sig.params.push(AbiParam::new(self.ptr_type));
-        if name == "malloc" {
-            sig.returns.push(AbiParam::new(self.ptr_type));
-        }
-        let id = self
-            .module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| {
-                Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: e.to_string(),
-                    },
-                    span,
-                )
-            })?;
-        let f = self.module.declare_func_in_func(id, self.builder.func);
-        let call = self.builder.ins().call(f, &[arg]);
-        if name == "free" {
-            return Ok(self.null());
-        }
-        let ptr = self.builder.inst_results(call)[0];
-        self.builder.ins().trapz(ptr, TrapCode::User(1));
-        Ok(ptr)
+        let base = self.builder.ins().iadd_imm(ptr, -i64::from(HEADER));
+        self.call_imported("free", &[base], None, span)?;
+        Ok(self.null())
     }
 
     fn bytes(&mut self, count: Value, layout: &Layout) -> Value {
         // An unsigned comparison rejects negative counts as well as overflow.
         let max = (isize::MAX as i64 - i64::from(HEADER)) / i64::from(layout.size);
-        let invalid = self
-            .builder
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThan, count, max);
-        self.builder
-            .ins()
-            .trapnz(invalid, TrapCode::IntegerOverflow);
+        self.trap_if_imm(count, IntCC::UnsignedGreaterThan, max, TrapCode::IntegerOverflow);
         let bytes = self.builder.ins().imul_imm(count, i64::from(layout.size));
         if self.ptr_type == types::I64 {
             bytes
@@ -66,7 +38,10 @@ impl FunctionTranslator<'_> {
     ) -> Result<Value, Located<CodegenError>> {
         let bytes = self.bytes(count, layout);
         let size = self.builder.ins().iadd_imm(bytes, i64::from(HEADER));
-        let base = self.allocator("malloc", size, span)?;
+        let base = self
+            .call_imported("malloc", &[size], Some(self.ptr_type), span)?
+            .unwrap();
+        self.builder.ins().trapz(base, TrapCode::User(1));
         let one = self.builder.ins().iconst(types::I64, 1);
         self.builder.ins().store(MemFlags::new(), one, base, 0);
         Ok(self.builder.ins().iadd_imm(base, i64::from(HEADER)))
@@ -86,15 +61,9 @@ impl FunctionTranslator<'_> {
                 addr,
                 self.ptr_type.bytes() as i32,
             );
-            let retain = self.builder.create_block();
-            let done = self.builder.create_block();
-            self.builder.ins().brif(ptr, retain, &[], done, &[]);
-            self.builder.seal_block(retain);
-            self.builder.switch_to_block(retain);
-            self.buffer_ownership(BufferOp::Retain, ptr);
-            self.builder.ins().jump(done, &[]);
-            self.builder.seal_block(done);
-            self.builder.switch_to_block(done);
+            self.emit_if(ptr, |this| {
+                this.buffer_ownership(BufferOp::Retain, ptr);
+            });
             return;
         }
         if let Some(offset) = layout.array_storage {
@@ -109,24 +78,13 @@ impl FunctionTranslator<'_> {
             if !field.has_buffers {
                 continue;
             }
-            let next = if let Some(index) = layout.cases.iter().position(|case| case == name) {
-                let active = self.builder.create_block();
-                let done = self.builder.create_block();
+            let child = self.builder.ins().iadd_imm(addr, i64::from(*offset));
+            if let Some(index) = layout.cases.iter().position(|case| case == name) {
                 let tag = self.builder.ins().load(types::I8, MemFlags::new(), addr, 0);
                 let selected = self.builder.ins().icmp_imm(IntCC::Equal, tag, index as i64);
-                self.builder.ins().brif(selected, active, &[], done, &[]);
-                self.builder.seal_block(active);
-                self.builder.switch_to_block(active);
-                Some(done)
+                self.emit_if(selected, |this| this.retain_fields(child, field));
             } else {
-                None
-            };
-            let child = self.builder.ins().iadd_imm(addr, i64::from(*offset));
-            self.retain_fields(child, field);
-            if let Some(done) = next {
-                self.builder.ins().jump(done, &[]);
-                self.builder.seal_block(done);
-                self.builder.switch_to_block(done);
+                self.retain_fields(child, field);
             }
         }
     }
@@ -143,10 +101,7 @@ impl FunctionTranslator<'_> {
             _ => unreachable!("expected an ownership operation"),
         };
         let next = self.builder.ins().iadd_imm(owners, delta);
-        let overflow = self.builder.ins().icmp_imm(IntCC::SignedLessThan, next, 0);
-        self.builder
-            .ins()
-            .trapnz(overflow, TrapCode::IntegerOverflow);
+        self.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
         self.builder
             .ins()
             .store(MemFlags::new(), next, ptr, -HEADER);
@@ -188,10 +143,7 @@ impl FunctionTranslator<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         match (op, values.as_slice()) {
             (BufferOp::Allocate, [count]) => self.buffer(*count, &layout, span),
-            (BufferOp::Free, [ptr]) => {
-                let base = self.builder.ins().iadd_imm(*ptr, -i64::from(HEADER));
-                self.allocator("free", base, span)
-            }
+            (BufferOp::Free, [ptr]) => self.free_buffer(*ptr, span),
             (BufferOp::Retain | BufferOp::Release | BufferOp::IsUnique, [ptr]) => {
                 Ok(self.buffer_ownership(op, *ptr))
             }
@@ -260,11 +212,9 @@ impl FunctionTranslator<'_> {
                     })
                 }
             }
-            _ => Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: format!("Invalid buffer operation {op:?}"),
-                },
+            _ => Err(unsupported(
                 span,
+                format!("Invalid buffer operation {op:?}"),
             )),
         }
     }
@@ -302,21 +252,15 @@ impl FunctionTranslator<'_> {
         let count = self.builder.ins().iconst(types::I64, bytes.len() as i64);
         let ptr = self.buffer(count, &Layout::scalar(types::I8), expr.span)?;
         if !bytes.is_empty() {
-            let error = |e: cranelift_module::ModuleError| {
-                Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: e.to_string(),
-                    },
-                    expr.span,
-                )
-            };
             let id = self
                 .module
                 .declare_anonymous_data(false, false)
-                .map_err(error)?;
+                .map_err(module_error(expr.span))?;
             let mut data = DataDescription::new();
             data.define(bytes.into());
-            self.module.define_data(id, &data).map_err(error)?;
+            self.module
+                .define_data(id, &data)
+                .map_err(module_error(expr.span))?;
             let global = self.module.declare_data_in_func(id, self.builder.func);
             let src = self.builder.ins().global_value(self.ptr_type, global);
             let size = self.builder.ins().iconst(self.ptr_type, bytes.len() as i64);
@@ -339,11 +283,9 @@ impl FunctionTranslator<'_> {
                 "count" | "reserved" => count,
                 "storage" => ptr,
                 _ => {
-                    return Err(Located::new(
-                        CodegenError::UnsupportedOperation {
-                            message: format!("Unknown array field {name}"),
-                        },
+                    return Err(unsupported(
                         expr.span,
+                        format!("Unknown array field {name}"),
                     ));
                 }
             };

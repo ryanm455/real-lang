@@ -1,14 +1,6 @@
 use super::*;
+use crate::invalid;
 use syntax::ast::{Literal, MatchExpr};
-
-pub(super) fn invalid(span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
-    Located::new(
-        SemanticError::InvalidOperation {
-            message: message.into(),
-        },
-        span,
-    )
-}
 
 pub(super) fn check_constructor(
     def: &SyntaxCompositeType,
@@ -79,12 +71,8 @@ impl Analyzer {
             unreachable!()
         };
         let mut generic_args = call.generic_args.take();
-        if generic_args.is_none()
-            && let TypeKind::CompositeInstance(target) = expr.ty.get_kind(&self.type_store)
-            && let Some((origin, args)) = self.type_store.specializations.get(&target.borrow().name)
-            && *origin == name
-        {
-            generic_args = Some(args.clone());
+        if generic_args.is_none() {
+            generic_args = self.specialized_args(expr.ty, name);
         }
         let mut inst = StructInstantiationExpr {
             name,
@@ -145,11 +133,9 @@ impl Analyzer {
                 self.symbol_table.add_symbol(name, value);
             }
             if let Some(target) = result {
-                self.analyze_expected(&mut arm.value, target, resolving);
-                self.coerce_expr_error(&mut arm.value, &target);
+                self.check_expected(&mut arm.value, target, resolving);
             } else {
-                self.analyze_expr(&mut arm.value, resolving);
-                self.default_unresolved_in_expr(&mut arm.value);
+                self.analyze_defaulted(&mut arm.value, resolving);
                 result = Some(arm.value.ty);
             }
             self.symbol_table.exit_scope();

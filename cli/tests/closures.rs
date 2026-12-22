@@ -77,21 +77,11 @@ fn closures_reject_untyped_parameters_and_move_only_captures() {
         "fn escape(r: Resource) -> fn() -> Int { ret fn() { ret r.n; }; }",
         "fn move_capture(consuming r: Resource) -> fn() -> Resource { ret fn() { ret r; }; }",
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let input = format!(
-            "struct Resource: Drop {{ let n: Int; pub fn drop(self: Self) {{}} }}\n{illegal}"
-        );
-        std::fs::write(dir.path().join("main.rl"), input).unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_cli"))
-            .current_dir(dir.path())
-            .args(["main.rl", "-o", "program"])
-            .output()
-            .unwrap();
-        let errors = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(1), "{errors}");
-        assert!(
-            errors.contains("borrowed resources cannot escape"),
-            "{errors}"
+        common::assert_compile_error(
+            &format!(
+                "struct Resource: Drop {{ let n: Int; pub fn drop(self: Self) {{}} }}\n{illegal}"
+            ),
+            "borrowed resources cannot escape",
         );
     }
 }
@@ -99,15 +89,8 @@ fn closures_reject_untyped_parameters_and_move_only_captures() {
 #[cfg(target_os = "linux")]
 #[test]
 fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
-    use std::{fs, path::Path, process::Command};
-
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("captures.rl");
-    let binary = dir.path().join("captures");
-    fs::write(
-        &input,
+    common::assert_allocations(
         r#"
-        extern fn counts(allocations: Int, releases: Int);
         fn take_snapshot(value: String) -> fn() -> String {
             ret fn() { ret value; };
         }
@@ -160,28 +143,8 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         observe_result();
         counts(7, 7);
     "#,
-    )
-    .unwrap();
-    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .arg(&input)
-        .arg("-o")
-        .arg(&binary)
-        .args(["--include=-Wl,--wrap=malloc,--wrap=free", "-I"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/allocations.c"))
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
+        b"captured\n",
     );
-    let output = Command::new(binary).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"captured\n");
 }
 
 #[cfg(target_os = "linux")]

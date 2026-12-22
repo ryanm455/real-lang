@@ -1,3 +1,5 @@
+mod common;
+use common::write_file as write;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -5,12 +7,6 @@ use std::{
 };
 
 use serde_json::json;
-
-fn write(root: &Path, file: &str, source: &str) {
-    let path = root.join(file);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, source).unwrap();
-}
 
 fn manifest(
     root: &Path,

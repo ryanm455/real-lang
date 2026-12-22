@@ -8,6 +8,7 @@ pub(crate) struct Layouts {
     active: HashSet<ty::TypeId>,
 }
 
+#[derive(Default)]
 pub(crate) struct Layout {
     pub size: u32,
     pub align: u8,
@@ -25,16 +26,24 @@ impl Layout {
         self.scalar.is_none() && self.size != 0
     }
 
+    pub fn field(
+        &self,
+        name: &Symbol,
+        span: SimpleSpan,
+    ) -> Result<(u32, &Rc<Layout>), Located<CodegenError>> {
+        self.fields
+            .iter()
+            .find(|(field, _, _)| field == name)
+            .map(|(_, offset, layout)| (*offset, layout))
+            .ok_or_else(|| crate::unsupported(span, format!("Unknown field: {name}")))
+    }
+
     pub(super) fn scalar(ty: Type) -> Self {
         Self {
             size: ty.bytes(),
             align: ty.bytes() as u8,
             scalar: Some(ty),
-            cases: vec![],
-            has_buffers: false,
-            array_storage: None,
-            callable: false,
-            fields: vec![],
+            ..Self::default()
         }
     }
 
@@ -52,15 +61,13 @@ impl Layout {
         Some(Self {
             size,
             align,
-            scalar: None,
             cases,
             has_buffers: members.iter().any(|(_, f)| f.has_buffers),
-            array_storage: None,
-            callable: false,
             fields: members
                 .into_iter()
                 .map(|(name, f)| (name, offset, f))
                 .collect(),
+            ..Self::default()
         })
     }
 
@@ -89,11 +96,9 @@ impl Layout {
             size,
             align,
             scalar,
-            cases: vec![],
             has_buffers,
-            array_storage: None,
-            callable: false,
             fields,
+            ..Self::default()
         })
     }
 }
@@ -106,7 +111,7 @@ impl Layouts {
     ) -> Result<Rc<Layout>, Located<CodegenError>> {
         let layout = self.get(ty, store)?;
         if layout.size == 0 {
-            return Err(unsupported(ty, "Nil has no value representation"));
+            return Err(crate::unsupported(ty.span, "Nil has no value representation"));
         }
         Ok(layout)
     }
@@ -121,8 +126,8 @@ impl Layouts {
             return Ok(layout.clone());
         }
         if !self.active.insert(id) {
-            return Err(unsupported(
-                ty,
+            return Err(crate::unsupported(
+                ty.span,
                 format!(
                     "Recursive value has infinite size: {}",
                     store.describe(ty.get_kind(store))
@@ -141,27 +146,20 @@ impl Layouts {
         ty: &ty::Type,
         store: &TypeStorage,
     ) -> Result<Layout, Located<CodegenError>> {
+        let ptr_int = || Type::int(usize::BITS as u16).unwrap();
         let mut members = Vec::new();
         let mut array = false;
         match ty.get_kind(store) {
             TypeKind::Nil | TypeKind::Builtin(BuiltinType::Void) => {
                 return Ok(Layout {
-                    size: 0,
                     align: 1,
-                    scalar: None,
-                    cases: vec![],
-                    has_buffers: false,
-                    array_storage: None,
-                    callable: false,
-                    fields: vec![],
+                    ..Layout::default()
                 });
             }
             TypeKind::Builtin(BuiltinType::Int(64)) => return Ok(Layout::scalar(types::I64)),
-            TypeKind::Builtin(BuiltinType::RawPointer) => {
-                return Ok(Layout::scalar(Type::int(usize::BITS as u16).unwrap()));
-            }
+            TypeKind::Builtin(BuiltinType::RawPointer) => return Ok(Layout::scalar(ptr_int())),
             TypeKind::Callable(..) => {
-                let pointer = Rc::new(Layout::scalar(Type::int(usize::BITS as u16).unwrap()));
+                let pointer = Rc::new(Layout::scalar(ptr_int()));
                 let mut layout = Layout::record(
                     ["code", "environment", "destroy"]
                         .into_iter()
@@ -178,13 +176,14 @@ impl Layouts {
             }
             TypeKind::Builtin(BuiltinType::Float(64)) => return Ok(Layout::scalar(types::F64)),
             TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
-                array = store.array_element(def.borrow().name).is_some();
-                for (name, field, _) in &def.borrow().fields {
+                let def = def.borrow();
+                array = store.array_element(def.name).is_some();
+                for (name, field, _) in &def.fields {
                     members.push((*name, self.value(field, store)?));
                 }
-                if !def.borrow().cases.is_empty() {
-                    return Layout::tagged(def.borrow().cases.clone(), members)
-                        .ok_or_else(|| unsupported(ty, "Enum payload too large"));
+                if !def.cases.is_empty() {
+                    return Layout::tagged(def.cases.clone(), members)
+                        .ok_or_else(|| crate::unsupported(ty.span, "Enum payload too large"));
                 }
             }
             TypeKind::Tuple(items) => {
@@ -195,30 +194,19 @@ impl Layouts {
                     ));
                 }
             }
-            other => return Err(unsupported(ty, format!("Unsupported type: {other}"))),
+            other => return Err(crate::unsupported(ty.span, format!("Unsupported type: {other}"))),
         }
         let mut layout = Layout::record(members)
-            .ok_or_else(|| unsupported(ty, "Value is too large for native field offsets"))?;
+            .ok_or_else(|| crate::unsupported(ty.span, "Value is too large for native field offsets"))?;
         if array {
-            let (_, offset, _) = layout
-                .fields
-                .iter()
-                .find(|(name, _, _)| name.as_str() == "storage")
-                .ok_or_else(|| unsupported(ty, "Missing array storage"))?;
+            let (offset, _) = layout
+                .field(&Symbol::intern("storage"), ty.span)
+                .map_err(|_| crate::unsupported(ty.span, "Missing array storage"))?;
             layout.has_buffers = true;
-            layout.array_storage = Some(*offset);
+            layout.array_storage = Some(offset);
         }
         Ok(layout)
     }
-}
-
-fn unsupported(ty: &ty::Type, message: impl Into<String>) -> Located<CodegenError> {
-    Located::new(
-        CodegenError::UnsupportedOperation {
-            message: message.into(),
-        },
-        ty.span,
-    )
 }
 
 #[cfg(test)]

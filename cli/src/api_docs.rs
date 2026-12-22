@@ -51,34 +51,36 @@ impl ApiDocs {
     }
 }
 
+fn joined<T: ToString>(items: impl IntoIterator<Item = T>, sep: &str) -> String {
+    items
+        .into_iter()
+        .map(|item| item.to_string())
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn type_list(types: &TypeStorage, ids: &[TypeId]) -> String {
+    joined(ids.iter().map(|id| type_text(types, *id)), ", ")
+}
+
 fn type_text(types: &TypeStorage, id: TypeId) -> String {
     match types.get(id) {
         TypeKind::Named(name) => name.to_string(),
         TypeKind::Nil => "Nil".into(),
         TypeKind::Access(parent, name) => format!("{}.{name}", type_text(types, *parent)),
-        TypeKind::Array(item) => format!("Array<{}>", type_text(types, *item)),
         TypeKind::GenericInstance(parent, args) => {
-            let parent = type_text(types, *parent);
-            let args = args
-                .iter()
-                .map(|arg| type_text(types, *arg))
-                .collect::<Vec<_>>();
-            format!("{parent}<{}>", args.join(", "))
+            format!("{}<{}>", type_text(types, *parent), type_list(types, args))
         }
         TypeKind::Callable(args, result) => {
-            let args = args
-                .iter()
-                .map(|arg| type_text(types, *arg))
-                .collect::<Vec<_>>();
-            format!("fn({}) -> {}", args.join(", "), type_text(types, *result))
+            format!(
+                "fn({}) -> {}",
+                type_list(types, args),
+                type_text(types, *result)
+            )
         }
         TypeKind::Tuple(items) => {
-            let items = items
-                .iter()
-                .map(|item| type_text(types, *item))
-                .collect::<Vec<_>>();
             let comma = if items.len() == 1 { "," } else { "" };
-            format!("({}{comma})", items.join(", "))
+            format!("({}{comma})", type_list(types, items))
         }
         // No resolved types, synthetic IDs or machine intrinsics belong in
         // public source docs. This capture occurs on parsed user source only.
@@ -87,65 +89,53 @@ fn type_text(types: &TypeStorage, id: TypeId) -> String {
 }
 
 fn bounds_text(bounds: &GenericBounds, types: &TypeStorage) -> String {
-    bounds
-        .protocols
-        .iter()
-        .map(|ty| type_text(types, ty.get_id()))
-        .collect::<Vec<_>>()
-        .join(" + ")
+    joined(
+        bounds.protocols.iter().map(|ty| type_text(types, ty.get_id())),
+        " + ",
+    )
 }
 
 fn generic_params(params: Option<&[GenericParameter]>, types: &TypeStorage) -> String {
-    if let Some(params) = params.filter(|params| !params.is_empty()) {
-        let parts = params
-            .iter()
-            .map(|(name, bounds)| {
-                let mut part = name.to_string();
-                if !bounds.protocols.is_empty() {
-                    let _ = write!(part, ": {}", bounds_text(bounds, types));
-                }
-                part.push_str(&generic_params(Some(&bounds.associated), types));
-                part
-            })
-            .collect::<Vec<_>>();
-        format!("<{}>", parts.join(", "))
-    } else {
-        String::new()
-    }
+    let Some(params) = params.filter(|params| !params.is_empty()) else {
+        return String::new();
+    };
+    let parts = params.iter().map(|(name, bounds)| {
+        let mut part = name.to_string();
+        if !bounds.protocols.is_empty() {
+            let _ = write!(part, ": {}", bounds_text(bounds, types));
+        }
+        part.push_str(&generic_params(Some(&bounds.associated), types));
+        part
+    });
+    format!("<{}>", joined(parts, ", "))
 }
 
 fn signature(proto: &Prototype, types: &TypeStorage) -> String {
     let mut text = String::new();
-    if proto.is_pub {
-        text.push_str("pub ");
+    for (flag, kw) in [
+        (proto.is_pub, "pub "),
+        (proto.is_extern, "extern "),
+        (proto.is_static, "static "),
+    ] {
+        if flag {
+            text.push_str(kw);
+        }
     }
-    if proto.is_extern {
-        text.push_str("extern ");
-    }
-    if proto.is_static {
-        text.push_str("static ");
-    }
+    let args = proto.args.iter().zip(&proto.modes).map(|((name, ty), mode)| {
+        let mode = match mode {
+            ParamMode::Borrow => "",
+            ParamMode::Mutate => "mut ",
+            ParamMode::Consume => "consuming ",
+        };
+        format!("{mode}{name}: {}", type_text(types, ty.get_id()))
+    });
     let _ = write!(
         text,
-        "fn {}{}(",
+        "fn {}{}({})",
         proto.name,
-        generic_params(proto.generic_params.as_deref(), types)
+        generic_params(proto.generic_params.as_deref(), types),
+        joined(args, ", ")
     );
-    let args = proto
-        .args
-        .iter()
-        .zip(&proto.modes)
-        .map(|((name, ty), mode)| {
-            let mode = match mode {
-                ParamMode::Borrow => "",
-                ParamMode::Mutate => "mut ",
-                ParamMode::Consume => "consuming ",
-            };
-            format!("{mode}{name}: {}", type_text(types, ty.get_id()))
-        })
-        .collect::<Vec<_>>();
-    text.push_str(&args.join(", "));
-    text.push(')');
     if !matches!(proto.ty.get_kind(types), TypeKind::Nil) {
         let _ = write!(text, " -> {}", type_text(types, proto.ty.get_id()));
     }
@@ -161,16 +151,19 @@ fn alias(
     let params = if params.is_empty() {
         String::new()
     } else {
-        format!(
-            "<{}>",
-            params
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        format!("<{}>", joined(params, ", "))
     };
     format!("pub type {name}{params} = {};", type_text(types, ty))
+}
+
+fn write_pub_methods(text: &mut String, methods: &[Stmt], indent: &str, types: &TypeStorage) {
+    for method in methods {
+        if let StmtKind::Fn(f) = &method.kind
+            && f.borrow().prototype.is_pub
+        {
+            let _ = writeln!(text, "{indent}{};", signature(&f.borrow().prototype, types));
+        }
+    }
 }
 
 fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
@@ -211,26 +204,13 @@ fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
             }
             let mut text = format!("pub struct {}{params}", composite.name);
             if !composite.conformances.is_empty() {
-                let _ = write!(
-                    text,
-                    ": {}",
-                    composite
-                        .conformances
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                let _ = write!(text, ": {}", joined(&composite.conformances, ", "));
             }
             text.push_str(" {\n");
             for member in &composite.body {
                 match &member.kind {
-                    StmtKind::Fn(function) if function.borrow().prototype.is_pub => {
-                        let _ = writeln!(
-                            text,
-                            "    {};",
-                            signature(&function.borrow().prototype, types)
-                        );
+                    StmtKind::Fn(_) => {
+                        write_pub_methods(&mut text, std::slice::from_ref(member), "    ", types);
                     }
                     StmtKind::Type(true, (name, ty), params) => {
                         let _ = writeln!(text, "    {}", alias(name, ty.get_id(), params, types));
@@ -254,14 +234,7 @@ fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
                     condition.parameter,
                     bounds_text(&condition.bounds, types)
                 );
-                for method in &condition.methods {
-                    if let StmtKind::Fn(f) = &method.kind
-                        && f.borrow().prototype.is_pub
-                    {
-                        let _ =
-                            writeln!(text, "        {};", signature(&f.borrow().prototype, types));
-                    }
-                }
+                write_pub_methods(&mut text, &condition.methods, "        ", types);
                 text.push_str("    }\n");
             }
             text.push('}');

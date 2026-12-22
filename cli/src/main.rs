@@ -1,14 +1,15 @@
 mod test_runner;
 
 use clap::Parser;
+use cli::FILE_OUT;
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
-use indicatif::HumanDuration;
 
 use std::{
+    env::consts::EXE_EXTENSION,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
     time::Instant,
 };
 
@@ -70,7 +71,6 @@ enum CommandMode {
 
 static PACKAGING: Emoji<'_, '_> = Emoji("🚚  ", "");
 static FINISHED: Emoji<'_, '_> = Emoji("✨ ", ":)");
-static FILE_OUT: Emoji<'_, '_> = Emoji("📄 ", "->");
 static LINKING: Emoji<'_, '_> = Emoji("🔗 ", "");
 
 fn package_file(
@@ -78,16 +78,14 @@ fn package_file(
     output_path: &Path,
     includes: &[PathBuf],
     verbose: bool,
-) -> std::io::Result<Output> {
+) -> Result<(), String> {
     if compiler.verbose {
         println!("\n{} {}Packaging", style("[1/2]").bold().dim(), PACKAGING);
     }
 
     let compiled_file = output_path.with_extension("o");
-    let object = compiler
-        .output()
-        .map_err(|error| std::io::Error::other(error.value))?;
-    fs::write(&compiled_file, object)?;
+    let object = compiler.output().map_err(|error| error.value.to_string())?;
+    fs::write(&compiled_file, object).map_err(|err| format!("Error during packaging: {err}"))?;
 
     if verbose {
         println!(
@@ -119,16 +117,21 @@ fn package_file(
         // Cranelift can lower rounding to libm calls on baseline CPUs.
         command.arg("-lm");
     }
-    let output = command.output()?;
+    let output = command
+        .output()
+        .map_err(|err| format!("Linker could not run: {err}"))?;
 
-    if output.status.success() {
-        fs::remove_file(compiled_file)?;
-        if verbose {
-            println!("\n{} Output Executable {}", FILE_OUT, output_path.display());
-        }
+    if !output.status.success() {
+        return Err(format!(
+            "Compilation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
-
-    Ok(output)
+    fs::remove_file(compiled_file).map_err(|err| format!("Error during packaging: {err}"))?;
+    if verbose {
+        println!("\n{} Output Executable {}", FILE_OUT, output_path.display());
+    }
+    Ok(())
 }
 
 fn main() {
@@ -191,13 +194,9 @@ fn main() {
         }
         return;
     }
-    let output_path = args.output.unwrap_or_else(|| {
-        input.with_extension(if cfg!(target_os = "windows") {
-            "exe"
-        } else {
-            ""
-        })
-    });
+    let output_path = args
+        .output
+        .unwrap_or_else(|| input.with_extension(EXE_EXTENSION));
 
     if args.verbose {
         println!("Input file: {}", input.display());
@@ -205,24 +204,14 @@ fn main() {
         println!("Optimization level: {}", args.opt_level);
     }
 
-    let result = if let Some(project) = &project {
-        cli::compile_project_file(
-            input,
-            project,
-            &args.opt_level,
-            args.verbose,
-            args.parse_only,
-            args.analyze_only,
-        )
-    } else {
-        cli::compile_file(
-            input,
-            &args.opt_level,
-            args.verbose,
-            args.parse_only,
-            args.analyze_only,
-        )
-    };
+    let result = cli::compile(
+        input,
+        project.as_ref(),
+        &args.opt_level,
+        args.verbose,
+        args.parse_only,
+        args.analyze_only,
+    );
     match result {
         Ok(Some(compiler)) => {
             if args.emit_ir {
@@ -235,26 +224,16 @@ fn main() {
                 }
             }
 
-            match package_file(compiler, &output_path, &args.include_paths, args.verbose) {
-                Ok(output) => {
-                    if !output.status.success() {
-                        eprintln!(
-                            "Compilation failed: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        );
-                        std::process::exit(1);
-                    }
-                    if let Some(project) = &project
-                        && let Err(err) = project.write_lock()
-                    {
-                        eprintln!("Package error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Error during packaging: {}", e);
-                    std::process::exit(1);
-                }
+            if let Err(err) = package_file(compiler, &output_path, &args.include_paths, args.verbose)
+            {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            if let Some(project) = &project
+                && let Err(err) = project.write_lock()
+            {
+                eprintln!("Package error: {err}");
+                std::process::exit(1);
             }
         }
         Err((errs, sources_map)) => {
@@ -264,9 +243,13 @@ fn main() {
         _ => {}
     };
 
-    println!(
-        "{} Done in {}",
-        FINISHED,
-        style(HumanDuration(started.elapsed())).bold()
-    );
+    let elapsed = started.elapsed();
+    let time = if elapsed.as_secs() >= 60 {
+        format!("{}m {}s", elapsed.as_secs() / 60, elapsed.as_secs() % 60)
+    } else if elapsed.as_secs() >= 1 {
+        format!("{:.2}s", elapsed.as_secs_f64())
+    } else {
+        format!("{}ms", elapsed.as_millis())
+    };
+    println!("{FINISHED} Done in {}", style(time).bold());
 }

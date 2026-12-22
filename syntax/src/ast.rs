@@ -1,13 +1,13 @@
-use ordered_float::OrderedFloat;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use errors::SimpleSpan;
+use ordered_float::OrderedFloat;
 use symbols::interner::Symbol;
 
-use crate::ty::{StandardLibraryType, Type, TypeKind};
+use crate::ty::{LiteralType, Type, TypeKind};
 use crate::type_provider::TypeStorage;
-use errors::{FileId, SimpleSpan};
 
 /// A single physical source file. Imports are resolved before semantic analysis.
 pub struct SourceUnit {
@@ -64,27 +64,27 @@ pub struct BinOpExpr {
 }
 
 impl fmt::Display for BinOp {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            BinOp::Add => write!(f, "+"),
-            BinOp::Sub => write!(f, "-"),
-            BinOp::Mul => write!(f, "*"),
-            BinOp::Div => write!(f, "/"),
-            BinOp::Mod => write!(f, "%"),
-            BinOp::Eq => write!(f, "=="),
-            BinOp::Ne => write!(f, "!="),
-            BinOp::Gt => write!(f, ">"),
-            BinOp::Lt => write!(f, "<"),
-            BinOp::Ge => write!(f, ">="),
-            BinOp::Le => write!(f, "<="),
-            BinOp::And => write!(f, "&&"),
-            BinOp::Or => write!(f, "||"),
-            BinOp::Assign => write!(f, "="),
-            BinOp::AddAssign => write!(f, "+="),
-            BinOp::SubAssign => write!(f, "-="),
-            BinOp::MulAssign => write!(f, "*="),
-            BinOp::DivAssign => write!(f, "/="),
-        }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Gt => ">",
+            BinOp::Lt => "<",
+            BinOp::Ge => ">=",
+            BinOp::Le => "<=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+            BinOp::Assign => "=",
+            BinOp::AddAssign => "+=",
+            BinOp::SubAssign => "-=",
+            BinOp::MulAssign => "*=",
+            BinOp::DivAssign => "/=",
+        })
     }
 }
 
@@ -100,11 +100,11 @@ pub enum Literal {
 impl fmt::Display for Literal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Literal::Str(i) => write!(f, "{}", i),
-            Literal::Int(i) => write!(f, "{}", i),
-            Literal::Float(i) => write!(f, "{}", i),
-            Literal::Bool(i) => write!(f, "{}", i),
-            Literal::Nil => write!(f, "Nil"),
+            Literal::Str(i) => write!(f, "{i}"),
+            Literal::Int(i) => write!(f, "{i}"),
+            Literal::Float(i) => write!(f, "{i}"),
+            Literal::Bool(i) => write!(f, "{i}"),
+            Literal::Nil => f.write_str("Nil"),
         }
     }
 }
@@ -112,10 +112,12 @@ impl fmt::Display for Literal {
 impl Literal {
     pub fn literal_type(&self, span: SimpleSpan, type_store: &mut TypeStorage) -> Type {
         let kind = match self {
+            Literal::Int(_) => TypeKind::UnresolvedLiteral(LiteralType::Int),
+            Literal::Float(_) => TypeKind::UnresolvedLiteral(LiteralType::Float),
+            Literal::Bool(_) => TypeKind::UnresolvedLiteral(LiteralType::Bool),
             Literal::Nil => TypeKind::Nil,
-            _ => TypeKind::UnresolvedLiteral(self.clone().into()),
+            Literal::Str(_) => unreachable!("string literals are resolved directly"),
         };
-
         Type::new(type_store.add(kind), span)
     }
 }
@@ -167,31 +169,6 @@ pub struct MatchExpr {
     pub subject: Box<Expr>,
     pub consuming: bool,
     pub arms: Vec<MatchArm>,
-}
-
-impl MatchExpr {
-    pub fn map_exprs<E>(
-        mut self,
-        mut transform: impl FnMut(Expr) -> Result<Expr, E>,
-    ) -> Result<Self, E> {
-        self.subject = Box::new(transform(*self.subject)?);
-        self.arms = self
-            .arms
-            .into_iter()
-            .map(|arm| {
-                Ok(MatchArm {
-                    value: transform(arm.value)?,
-                    cleanup: arm
-                        .cleanup
-                        .into_iter()
-                        .map(&mut transform)
-                        .collect::<Result<_, _>>()?,
-                    ..arm
-                })
-            })
-            .collect::<Result<_, E>>()?;
-        Ok(self)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -301,7 +278,7 @@ impl Stmt {
             StmtKind::If {
                 cond,
                 body: vec![init, loop_stmt],
-                r#else: None,
+                r#else: Vec::new(),
             },
             span,
         )
@@ -330,9 +307,8 @@ pub enum StmtKind {
     If {
         cond: Expr,
         body: Vec<Stmt>,
-        r#else: Option<Box<Stmt>>,
+        r#else: Vec<Stmt>,
     },
-    Else(Vec<Stmt>),
     Return(Option<Expr>),
     While(Expr, Vec<Stmt>),
     For {
@@ -350,9 +326,7 @@ pub enum StmtKind {
     Struct(UncompiledCompositeType),
     Protocol(UncompiledProtocol),
     Type(bool, TypedIdentifier, Vec<Symbol>),
-
     ExternBlock(Vec<Stmt>),
-
     GlobalDecl(GlobalDecl), // internal
 }
 
@@ -365,13 +339,6 @@ pub struct Stmt {
 impl Stmt {
     pub fn new(kind: StmtKind, span: SimpleSpan) -> Self {
         Self { kind, span }
-    }
-
-    pub fn new_dummy(kind: StmtKind, file_id: FileId) -> Self {
-        Self {
-            kind,
-            span: SimpleSpan::dummy(file_id),
-        }
     }
 }
 
@@ -396,6 +363,36 @@ pub struct UncompiledProtocol {
     pub methods: Vec<Rc<RefCell<Prototype>>>,
 }
 
+fn fmt_joined<T>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[T],
+    mut each: impl FnMut(&mut fmt::Formatter<'_>, &T) -> fmt::Result,
+) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        each(f, item)?;
+    }
+    Ok(())
+}
+
+fn fmt_generic_args(f: &mut fmt::Formatter<'_>, args: Option<&[Type]>) -> fmt::Result {
+    if let Some(args) = args {
+        f.write_str("<")?;
+        fmt_joined(f, args, |f, t| write!(f, "{t}"))?;
+        f.write_str(">")?;
+    }
+    Ok(())
+}
+
+fn fmt_indented(f: &mut fmt::Formatter<'_>, stmts: &[Stmt], prefix: &str) -> fmt::Result {
+    for stmt in stmts {
+        writeln!(f, "{prefix}{}", stmt.to_string().replace('\n', "\n\t"))?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.kind)
@@ -415,121 +412,78 @@ impl fmt::Display for ExprKind {
                     }
                     write!(f, " => {}, ", arm.value)?;
                 }
-                write!(f, "}}")
+                f.write_str("}")
             }
-            ExprKind::Literal(literal) => write!(f, "{}", literal),
+            ExprKind::Literal(literal) => write!(f, "{literal}"),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             ExprKind::Sequence(effects, value) => {
-                write!(f, "sequence(")?;
+                f.write_str("sequence(")?;
                 for effect in effects {
                     write!(f, "{effect}; ")?;
                 }
                 write!(f, "{value})")
             }
             ExprKind::Copy(value) => write!(f, "copy({value})"),
-            ExprKind::FunctionValue(name) => write!(f, "{name}"),
-            ExprKind::Closure(..) => write!(f, "closure"),
+            ExprKind::FunctionValue(name) | ExprKind::Variable(name) => write!(f, "{name}"),
+            ExprKind::Closure(..) => f.write_str("closure"),
             ExprKind::ClosureValue { function, .. } => write!(f, "{function} with captures"),
             ExprKind::DropClosure(value) => write!(f, "drop closure {value}"),
-            ExprKind::Variable(symbol) => write!(f, "{}", symbol),
-            ExprKind::Array(exprs) => write!(
-                f,
-                "[{}]",
-                exprs
-                    .iter()
-                    .map(|e| format!("{}", e))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            ExprKind::Tuple(exprs) => write!(
-                f,
-                "({})",
-                exprs
-                    .iter()
-                    .map(|e| format!("{}", e))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            ExprKind::UnaryOp(unary_op_expr) => write!(f, "{}", unary_op_expr),
-            ExprKind::BinOp(bin_op_expr) => write!(f, "{}", bin_op_expr),
-            ExprKind::Call(call_expr) => write!(f, "{}", call_expr),
-            ExprKind::Index(expr, expr1) => write!(f, "{}[{}]", expr, expr1),
-            ExprKind::Access(expr, symbol) => write!(f, "{}.{}", expr, symbol),
-            ExprKind::StructInstantiation(inst_expr) => write!(f, "{}", inst_expr),
-            ExprKind::Ternary { cond, then, r#else } => {
-                write!(f, "{} ? {} : {}", cond, then, r#else)
+            ExprKind::Array(exprs) => {
+                f.write_str("[")?;
+                fmt_joined(f, exprs, |f, e| write!(f, "{e}"))?;
+                f.write_str("]")
             }
-            ExprKind::Record(items) => write!(
-                f,
-                "{{ {} }}",
-                items
-                    .iter()
-                    .map(|e| format!("{}: {}", e.0, e.1))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            ExprKind::Coercion { expr, ty } => write!(f, "({} as {})", expr, ty),
+            ExprKind::Tuple(exprs) => {
+                f.write_str("(")?;
+                fmt_joined(f, exprs, |f, e| write!(f, "{e}"))?;
+                f.write_str(")")
+            }
+            ExprKind::UnaryOp(op) => write!(f, "{op}"),
+            ExprKind::BinOp(op) => write!(f, "{op}"),
+            ExprKind::Call(call) => write!(f, "{call}"),
+            ExprKind::Index(lhs, idx) => write!(f, "{lhs}[{idx}]"),
+            ExprKind::Access(obj, field) => write!(f, "{obj}.{field}"),
+            ExprKind::StructInstantiation(inst) => write!(f, "{inst}"),
+            ExprKind::Ternary { cond, then, r#else } => {
+                write!(f, "{cond} ? {then} : {}", r#else)
+            }
+            ExprKind::Record(items) => {
+                f.write_str("{ ")?;
+                fmt_joined(f, items, |f, (k, v)| write!(f, "{k}: {v}"))?;
+                f.write_str(" }")
+            }
+            ExprKind::Coercion { expr, ty } => write!(f, "({expr} as {ty})"),
         }
     }
 }
 
 impl fmt::Display for CallExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let generic_args = self
-            .generic_args
-            .as_ref()
-            .map(|g| {
-                format!(
-                    "<{}>",
-                    g.iter()
-                        .map(|t| format!("{}", t))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
-            .unwrap_or_default();
-        let args = self
-            .args
-            .iter()
-            .map(|e| format!("{}", e))
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, "{}{}({})", self.callee, generic_args, args)
+        write!(f, "{}", self.callee)?;
+        fmt_generic_args(f, self.generic_args.as_deref())?;
+        f.write_str("(")?;
+        fmt_joined(f, &self.args, |f, e| write!(f, "{e}"))?;
+        f.write_str(")")
     }
 }
 
 impl fmt::Display for StructInstantiationExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let generic_args = self
-            .generic_args
-            .as_ref()
-            .map(|g| {
-                format!(
-                    "<{}>",
-                    g.iter()
-                        .map(|t| format!("{}", t))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
-            .unwrap_or_default();
-        let fields = self
-            .fields
-            .iter()
-            .map(|e| format!("{}: {}", e.0, e.1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, "new {}{} {{ {} }}", self.name, generic_args, fields)
+        write!(f, "new {}", self.name)?;
+        fmt_generic_args(f, self.generic_args.as_deref())?;
+        f.write_str(" { ")?;
+        fmt_joined(f, &self.fields, |f, (k, v)| write!(f, "{k}: {v}"))?;
+        f.write_str(" }")
     }
 }
 
 impl fmt::Display for UnaryOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            UnaryOp::Neg => write!(f, "-"),
-            UnaryOp::Not => write!(f, "!"),
-            UnaryOp::Pos => write!(f, "+"),
-        }
+        f.write_str(match self {
+            UnaryOp::Neg => "-",
+            UnaryOp::Not => "!",
+            UnaryOp::Pos => "+",
+        })
     }
 }
 
@@ -554,37 +508,26 @@ impl fmt::Display for Stmt {
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} {{", self.prototype)?;
-        for stmt in &self.body {
-            writeln!(
-                f,
-                "\t{}",
-                format!("{}", stmt)
-                    .split("\n")
-                    .collect::<Vec<_>>()
-                    .join("\n\t")
-            )?;
-        }
-        write!(f, "}}")
+        fmt_indented(f, &self.body, "\t")?;
+        f.write_str("}")
     }
 }
 
 impl fmt::Display for Prototype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let args = self
-            .args
-            .iter()
-            .zip(&self.modes)
-            .map(|(a, mode)| {
-                let prefix = match mode {
-                    ParamMode::Borrow => "",
-                    ParamMode::Mutate => "mut ",
-                    ParamMode::Consume => "consuming ",
-                };
-                format!("{prefix}{}: {}", a.0, a.1)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, "fn {} ({}) -> {}", self.name, args, self.ty)
+        write!(f, "fn {} (", self.name)?;
+        for (i, ((name, ty), mode)) in self.args.iter().zip(&self.modes).enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            let prefix = match mode {
+                ParamMode::Borrow => "",
+                ParamMode::Mutate => "mut ",
+                ParamMode::Consume => "consuming ",
+            };
+            write!(f, "{prefix}{name}: {ty}")?;
+        }
+        write!(f, ") -> {}", self.ty)
     }
 }
 
@@ -592,49 +535,29 @@ impl fmt::Display for StmtKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StmtKind::If { cond, body, r#else } => {
-                writeln!(f, "if {} {{", cond)?;
-                for stmt in body {
-                    writeln!(
-                        f,
-                        "\t{}",
-                        format!("{}", stmt)
-                            .split("\n")
-                            .collect::<Vec<_>>()
-                            .join("\n\t")
-                    )?;
+                writeln!(f, "if {cond} {{")?;
+                fmt_indented(f, body, "\t")?;
+                f.write_str("}")?;
+                if !r#else.is_empty() {
+                    writeln!(f, " else {{")?;
+                    fmt_indented(f, r#else, "\t")?;
+                    f.write_str("}")?;
                 }
-
-                write!(
-                    f,
-                    "}}{}",
-                    r#else
-                        .as_ref()
-                        .map(|s| format!(" {}", s))
-                        .unwrap_or("".to_string())
-                )
+                Ok(())
             }
-            StmtKind::Else(..) => write!(f, "Else"),
-            StmtKind::Return(expr) => write!(
-                f,
-                "ret {}",
-                expr.as_ref()
-                    .map(|f| format!("{}", f))
-                    .unwrap_or("Nil".to_string())
-            ),
-            StmtKind::While(..) => write!(f, "While"),
-            StmtKind::For { .. } => write!(f, "For"),
-            StmtKind::Break => write!(f, "break"),
-            StmtKind::Continue => write!(f, "continue"),
-            StmtKind::VarDecl(name, _, ty, expr) => write!(
-                f,
-                "let {}: {} = {}",
-                name,
-                ty,
-                expr.as_ref()
-                    .map(|f| format!("{}", f))
-                    .unwrap_or("Nil".to_string())
-            ),
-            StmtKind::Expr(expr) => write!(f, "({})", expr),
+            StmtKind::Return(expr) => match expr {
+                Some(e) => write!(f, "ret {e}"),
+                None => f.write_str("ret Nil"),
+            },
+            StmtKind::While(..) => f.write_str("While"),
+            StmtKind::For { .. } => f.write_str("For"),
+            StmtKind::Break => f.write_str("break"),
+            StmtKind::Continue => f.write_str("continue"),
+            StmtKind::VarDecl(name, _, ty, expr) => match expr {
+                Some(e) => write!(f, "let {name}: {ty} = {e}"),
+                None => write!(f, "let {name}: {ty} = Nil"),
+            },
+            StmtKind::Expr(expr) => write!(f, "({expr})"),
             StmtKind::Fn(func) => write!(f, "{}", func.borrow()),
             StmtKind::Prototype(proto) => write!(f, "{}", proto.borrow()),
             StmtKind::Struct(struct_ty) => {
@@ -651,25 +574,16 @@ impl fmt::Display for StmtKind {
                         }
                         writeln!(f, ";")?;
                     }
-                    return write!(f, "}}");
+                    return f.write_str("}");
                 }
                 writeln!(f, "struct {} {{", struct_ty.name)?;
-                for stmt in struct_ty.body.iter() {
-                    writeln!(
-                        f,
-                        "{}",
-                        format!("{}", stmt)
-                            .split("\n")
-                            .collect::<Vec<_>>()
-                            .join("\n\t")
-                    )?;
-                }
-                write!(f, "\n}}")
+                fmt_indented(f, &struct_ty.body, "")?;
+                f.write_str("\n}")
             }
-            StmtKind::Type(..) => write!(f, "Type"),
-            StmtKind::ExternBlock(..) => write!(f, "Extern Block"),
-            StmtKind::GlobalDecl((name, ty)) => write!(f, "let {}: {}", name, ty),
-            StmtKind::Protocol(..) => write!(f, "Protocol"),
+            StmtKind::Type(..) => f.write_str("Type"),
+            StmtKind::ExternBlock(..) => f.write_str("Extern Block"),
+            StmtKind::GlobalDecl((name, ty)) => write!(f, "let {name}: {ty}"),
+            StmtKind::Protocol(..) => f.write_str("Protocol"),
         }
     }
 }
@@ -679,7 +593,7 @@ impl Expr {
         Self { kind, ty, span }
     }
 
-    fn untyped(kind: ExprKind, span: SimpleSpan, store: &mut TypeStorage) -> Self {
+    pub(crate) fn untyped(kind: ExprKind, span: SimpleSpan, store: &mut TypeStorage) -> Self {
         Self::new(kind, Type::new(store.add(TypeKind::Unknown), span), span)
     }
 
@@ -688,12 +602,7 @@ impl Expr {
     }
 
     pub(crate) fn string(text: String, span: SimpleSpan, store: &mut TypeStorage) -> Self {
-        let ty = store.add(TypeKind::StandardLibrary(StandardLibraryType::String));
-        Self::new(
-            ExprKind::Literal(Literal::Str(text)),
-            Type::new(ty, span),
-            span,
-        )
+        Self::untyped(ExprKind::Literal(Literal::Str(text)), span, store)
     }
 
     pub(crate) fn binary(lhs: Self, op: BinOp, rhs: Self, store: &mut TypeStorage) -> Self {
@@ -701,12 +610,15 @@ impl Expr {
             end: rhs.span.end,
             ..lhs.span
         };
-        let binary = BinOpExpr {
-            lhs: Box::new(lhs),
-            op,
-            rhs: Box::new(rhs),
-        };
-        Self::untyped(ExprKind::BinOp(binary), span, store)
+        Self::untyped(
+            ExprKind::BinOp(BinOpExpr {
+                lhs: Box::new(lhs),
+                op,
+                rhs: Box::new(rhs),
+            }),
+            span,
+            store,
+        )
     }
 
     pub(crate) fn call(
@@ -716,19 +628,14 @@ impl Expr {
         span: SimpleSpan,
         store: &mut TypeStorage,
     ) -> Self {
-        let call = CallExpr {
-            callee: Box::new(callee),
-            generic_args,
-            args,
-        };
-        Self::untyped(ExprKind::Call(call), span, store)
-    }
-
-    pub fn new_dummy(kind: ExprKind, ty: Type, file_id: FileId) -> Self {
-        Self {
-            kind,
-            ty,
-            span: SimpleSpan::dummy(file_id),
-        }
+        Self::untyped(
+            ExprKind::Call(CallExpr {
+                callee: Box::new(callee),
+                generic_args,
+                args,
+            }),
+            span,
+            store,
+        )
     }
 }

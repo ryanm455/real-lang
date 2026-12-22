@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet};
 use symbols::interner::Symbol;
 
 use crate::{
-    ast::{Expr, ExprKind, GenericBounds, GenericParameter, Prototype, Stmt, StmtKind},
+    ast::{Expr, ExprKind, Function, GenericBounds, GenericParameter, Prototype, Stmt, StmtKind},
     ty::{Type, TypeId, TypeKind},
     type_provider::TypeStorage,
+    visit::{AstMut, walk_expr_mut},
 };
 
 /// A top-level source declaration and whether another module may import it.
@@ -129,25 +130,7 @@ impl ModuleNames<'_> {
                     self.types.set(id, new);
                 }
             }
-            TypeKind::Array(element) | TypeKind::Access(element, _) => self.type_id(element),
-            TypeKind::Tuple(elements) => {
-                for element in elements {
-                    self.type_id(element);
-                }
-            }
-            TypeKind::Callable(params, result) => {
-                for parameter in params {
-                    self.type_id(parameter);
-                }
-                self.type_id(result);
-            }
-            TypeKind::GenericInstance(base, args) => {
-                self.type_id(base);
-                for arg in args {
-                    self.type_id(arg);
-                }
-            }
-            _ => {}
+            kind => kind.for_each_child(|child| self.type_id(child)),
         }
     }
 
@@ -159,6 +142,16 @@ impl ModuleNames<'_> {
         self.ty(prototype.ty);
     }
 
+    fn function(&mut self, function: &mut Function) {
+        self.push();
+        self.signature(&function.prototype);
+        for (arg, _) in &function.prototype.args {
+            self.bind(*arg);
+        }
+        self.block(&mut function.body);
+        self.pop();
+    }
+
     fn statement(&mut self, stmt: &mut Stmt, declarations: Option<&Names>) {
         let declared = |name: Symbol| {
             declarations
@@ -168,20 +161,19 @@ impl ModuleNames<'_> {
         };
         match &mut stmt.kind {
             StmtKind::If { cond, body, r#else } => {
-                self.expression(cond);
+                self.visit_expr(cond);
                 self.block(body);
-                if let Some(otherwise) = r#else {
-                    self.statement(otherwise, None);
+                if !r#else.is_empty() {
+                    self.block(r#else);
                 }
             }
-            StmtKind::Else(body) => self.block(body),
             StmtKind::Return(value) => {
                 if let Some(value) = value {
-                    self.expression(value);
+                    self.visit_expr(value);
                 }
             }
             StmtKind::While(cond, body) => {
-                self.expression(cond);
+                self.visit_expr(cond);
                 self.block(body);
             }
             StmtKind::For {
@@ -192,8 +184,8 @@ impl ModuleNames<'_> {
             } => {
                 self.push();
                 self.statement(init, None);
-                self.expression(cond);
-                self.expression(inc);
+                self.visit_expr(cond);
+                self.visit_expr(inc);
                 self.block(body);
                 self.pop();
             }
@@ -201,22 +193,16 @@ impl ModuleNames<'_> {
             StmtKind::VarDecl(name, _, ty, value) => {
                 self.ty(*ty);
                 if let Some(value) = value {
-                    self.expression(value);
+                    self.visit_expr(value);
                 }
                 *name = declared(*name);
                 self.bind(*name);
             }
-            StmtKind::Expr(expr) => self.expression(expr),
+            StmtKind::Expr(expr) => self.visit_expr(expr),
             StmtKind::Fn(f) => {
                 let mut f = f.borrow_mut();
                 f.prototype.name = declared(f.prototype.name);
-                self.push();
-                self.signature(&f.prototype);
-                for (arg, _) in &f.prototype.args {
-                    self.bind(*arg);
-                }
-                self.block(&mut f.body);
-                self.pop();
+                self.function(&mut f);
             }
             StmtKind::Prototype(p) => {
                 let mut p = p.borrow_mut();
@@ -246,7 +232,7 @@ impl ModuleNames<'_> {
                     if let StmtKind::VarDecl(_, _, ty, value) = &mut member.kind {
                         self.ty(*ty);
                         if let Some(value) = value {
-                            self.expression(value);
+                            self.visit_expr(value);
                         }
                     } else {
                         self.statement(member, None);
@@ -290,95 +276,50 @@ impl ModuleNames<'_> {
             StmtKind::GlobalDecl(..) => unreachable!("module resolution precedes lowering"),
         }
     }
+}
 
-    fn expression(&mut self, expr: &mut Expr) {
+impl AstMut for ModuleNames<'_> {
+    fn visit_stmt(&mut self, stmt: &mut Stmt) {
+        self.statement(stmt, None);
+    }
+
+    fn visit_expr(&mut self, expr: &mut Expr) {
         self.ty(expr.ty);
         match &mut expr.kind {
             ExprKind::Variable(name) | ExprKind::FunctionValue(name) => *name = self.rename(*name),
-            ExprKind::Closure(function) => {
-                let mut function = function.borrow_mut();
-                self.push();
-                self.signature(&function.prototype);
-                for (arg, _) in &function.prototype.args {
-                    self.bind(*arg);
-                }
-                self.block(&mut function.body);
-                self.pop();
-            }
+            ExprKind::Closure(function) => self.function(&mut function.borrow_mut()),
             ExprKind::ClosureValue { .. } | ExprKind::DropClosure(_) => {
                 unreachable!("module resolution precedes closure lowering")
             }
-            ExprKind::Literal(_) => {}
-            ExprKind::Copy(inner) | ExprKind::Access(inner, _) => self.expression(inner),
-            ExprKind::Temporary(inner, _, cleanup) => {
-                self.expression(inner);
-                for expr in cleanup {
-                    self.expression(expr);
-                }
-            }
-            ExprKind::Sequence(effects, value) => {
-                for effect in effects {
-                    self.expression(effect);
-                }
-                self.expression(value);
-            }
-            ExprKind::Array(exprs) | ExprKind::Tuple(exprs) => {
-                for expr in exprs {
-                    self.expression(expr);
-                }
-            }
-            ExprKind::UnaryOp(op) => self.expression(&mut op.rhs),
-            ExprKind::BinOp(op) => {
-                self.expression(&mut op.lhs);
-                self.expression(&mut op.rhs);
-            }
             ExprKind::Call(call) => {
-                self.expression(&mut call.callee);
                 for ty in call.generic_args.iter().flatten() {
                     self.ty(*ty);
                 }
-                for arg in &mut call.args {
-                    self.expression(arg);
-                }
-            }
-            ExprKind::Index(obj, index) => {
-                self.expression(obj);
-                self.expression(index);
+                walk_expr_mut(self, expr);
             }
             ExprKind::StructInstantiation(init) => {
                 init.name = self.rename(init.name);
                 for ty in init.generic_args.iter().flatten() {
                     self.ty(*ty);
                 }
-                for (_, field) in &mut init.fields {
-                    self.expression(field);
-                }
+                walk_expr_mut(self, expr);
             }
             ExprKind::Match(m) => {
-                self.expression(&mut m.subject);
+                self.visit_expr(&mut m.subject);
                 for arm in &mut m.arms {
                     self.push();
                     if let Some(binding) = arm.binding {
                         self.bind(binding);
                     }
-                    self.expression(&mut arm.value);
+                    self.visit_expr(&mut arm.value);
                     self.pop();
                 }
             }
-            ExprKind::Ternary { cond, then, r#else } => {
-                self.expression(cond);
-                self.expression(then);
-                self.expression(r#else);
-            }
-            ExprKind::Record(fields) => {
-                for (_, value) in fields {
-                    self.expression(value);
-                }
-            }
-            ExprKind::Coercion { expr, ty } => {
-                self.expression(expr);
+            ExprKind::Coercion { ty, .. } => {
                 self.ty(*ty);
+                walk_expr_mut(self, expr);
             }
+            _ => walk_expr_mut(self, expr),
         }
     }
 }

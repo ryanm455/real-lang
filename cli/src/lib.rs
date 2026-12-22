@@ -1,84 +1,36 @@
-use ariadne::{Report, Source};
+use ariadne::Report;
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
 use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
-use std::{collections::HashMap, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path};
 
 mod api_docs;
 mod modules;
 pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
+
 type ReportTy = Report<'static, errors::SimpleSpan>;
-
-struct SourceCache<'a> {
-    sources: &'a HashMap<String, Source<String>>,
-}
-
-impl<'a> ariadne::Cache<&'static str> for SourceCache<'a> {
-    type Storage = String;
-
-    fn fetch(&mut self, id: &&'static str) -> Result<&Source<Self::Storage>, impl std::fmt::Debug> {
-        let id_str: &'static str = id;
-        match self.sources.get(id_str) {
-            Some(source) => Ok(source),
-            None => Err(Box::new(format!(
-                "Failed to fetch source for file: {}",
-                id_str
-            ))),
-        }
-    }
-
-    fn display<'b>(&self, id: &'b &'static str) -> Option<impl std::fmt::Display + 'b> {
-        Some(Box::new(*id))
-    }
-}
+type SourceMap = HashMap<&'static str, Cow<'static, str>>;
+type Diagnostics = (Vec<ReportTy>, SourceMap);
 
 static LEXICAL: Emoji<'_, '_> = Emoji("🔍  ", "");
 static SEMANTIC: Emoji<'_, '_> = Emoji("🧠  ", "");
 static COMPILING: Emoji<'_, '_> = Emoji("📦  ", "");
-static FILE_OUT: Emoji<'_, '_> = Emoji("📄 ", "->");
+pub static FILE_OUT: Emoji<'_, '_> = Emoji("📄 ", "->");
 include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
 
-type SourceMap = HashMap<String, Source<String>>;
-type Diagnostics = (Vec<ReportTy>, SourceMap);
-
-pub fn compile_file(
-    file_name: &Path,
-    opt_level: &str,
-    verbose: bool,
-    parse_only: bool,
-    analyze_only: bool,
-) -> Result<Option<Compiler>, Diagnostics> {
-    compile(
-        file_name,
-        None,
-        opt_level,
-        verbose,
-        parse_only,
-        analyze_only,
+fn to_diagnostics<E: IntoDiagnosticReport>(
+    errs: impl IntoIterator<Item = E>,
+    sources: SourceMap,
+) -> Diagnostics {
+    (
+        errs.into_iter().map(|err| err.to_diagnostic_report()).collect(),
+        sources,
     )
 }
 
-pub fn compile_project_file(
-    file_name: &Path,
-    project: &packages::Project,
-    opt_level: &str,
-    verbose: bool,
-    parse_only: bool,
-    analyze_only: bool,
-) -> Result<Option<Compiler>, Diagnostics> {
-    compile(
-        file_name,
-        Some(project),
-        opt_level,
-        verbose,
-        parse_only,
-        analyze_only,
-    )
-}
-
-fn compile(
+pub fn compile(
     file_name: &Path,
     project: Option<&packages::Project>,
     opt_level: &str,
@@ -93,7 +45,7 @@ fn compile(
 
     if parse_only {
         for stmt in combined_ast {
-            println!("{}", stmt);
+            println!("{stmt}");
         }
         return Ok(None);
     }
@@ -106,14 +58,8 @@ fn compile(
         );
     }
 
-    type_store =
-        semantic_processing(&mut combined_ast, file, type_store, analyze_only).map_err(|errs| {
-            let reports = errs
-                .into_iter()
-                .map(|err| err.to_diagnostic_report())
-                .collect::<Vec<_>>();
-            (reports, sources_map.clone())
-        })?;
+    type_store = semantic_processing(&mut combined_ast, file, type_store, analyze_only)
+        .map_err(|errs| to_diagnostics(errs, sources_map.clone()))?;
 
     if analyze_only {
         return Ok(None);
@@ -126,7 +72,7 @@ fn compile(
     let mut compiler = Compiler::new(opt_level, verbose, file, type_store);
     compiler
         .compile(combined_ast)
-        .map_err(|err| (vec![err.to_diagnostic_report()], sources_map))?;
+        .map_err(|err| to_diagnostics([err], sources_map))?;
     Ok(Some(compiler))
 }
 
@@ -138,19 +84,16 @@ fn load_program(
 ) -> Result<(errors::FileId, modules::ParsedProgram), Diagnostics> {
     let mut type_store = TypeStorage::new();
     let mut combined_ast = Vec::new();
-    let mut sources_map = HashMap::new();
+    let mut sources_map: SourceMap = HashMap::new();
     // A lexical filename such as "<std/int.rl>" is valid on Unix. Give
     // user sources absolute IDs so they cannot share an embedded-source ID.
     let absolute = std::path::absolute(file_name).map_err(|err| {
-        let name = Box::leak(file_name.display().to_string().into_boxed_str());
+        let name: &'static str = Box::leak(file_name.display().to_string().into_boxed_str());
         let span = errors::SimpleSpan::dummy(errors::FileId::new(name));
         let report = error_report(span)
             .with_message(format!("Cannot resolve {name}: {err}"))
             .finish();
-        (
-            vec![report],
-            HashMap::from([(name.to_owned(), Source::from(String::new()))]),
-        )
+        (vec![report], HashMap::from([(name, Cow::Borrowed(""))]))
     })?;
     let err_fn: &'static str = Box::leak(absolute.display().to_string().into_boxed_str());
     if verbose {
@@ -160,19 +103,13 @@ fn load_program(
             FILE_OUT
         );
     }
-    let library = STDLIB
-        .iter()
-        .copied()
-        .map(|(file, text)| (file, text, SourceOrigin::StandardLibrary));
-    for (file, text, origin) in library {
+    for &(file, text) in STDLIB {
         if verbose {
-            println!("{} Parsing {file}", LEXICAL);
+            println!("{LEXICAL} Parsing {file}");
         }
-        sources_map.insert(file.to_owned(), Source::from(text.to_owned()));
-        let (ast, store) = match parse_source(file, text, type_store, origin) {
-            Ok(parsed) => parsed,
-            Err(err) => return Err((vec![err.to_diagnostic_report()], sources_map)),
-        };
+        sources_map.insert(file, Cow::Borrowed(text));
+        let (ast, store) = parse_source(file, text, type_store, SourceOrigin::StandardLibrary)
+            .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
         type_store = store;
         combined_ast.extend(ast);
     }
@@ -197,17 +134,8 @@ pub fn generate_api_docs(
 ) -> Result<String, Diagnostics> {
     let (file, mut program) = load_program(file_name, project, false, true)?;
     // Type-check the package but do not lower native code or print analysis logs.
-    semantic::analyzer::analysis(&mut program.statements, file, program.types).map_err(
-        |errors| {
-            (
-                errors
-                    .into_iter()
-                    .map(|error| error.to_diagnostic_report())
-                    .collect(),
-                program.sources,
-            )
-        },
-    )?;
+    semantic::analyzer::analysis(&mut program.statements, file, program.types)
+        .map_err(|errors| to_diagnostics(errors, program.sources))?;
     Ok(program
         .documentation
         .expect("documentation was requested")
@@ -215,7 +143,7 @@ pub fn generate_api_docs(
 }
 
 pub fn diagnostics((reports, sources): Diagnostics) -> String {
-    let mut cache = SourceCache { sources: &sources };
+    let mut cache = ariadne::sources(sources);
     let mut output = Vec::new();
     for report in reports {
         report

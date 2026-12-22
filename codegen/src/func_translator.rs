@@ -5,7 +5,7 @@ mod ffi;
 mod io;
 mod numeric;
 use cranelift::prelude::IntCC;
-use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
+use cranelift_codegen::ir::{StackSlotData, StackSlotKind, TrapCode};
 use cranelift_module::Module;
 use cranelift_module::{DataDescription, Linkage};
 use cranelift_object::ObjectModule;
@@ -13,7 +13,12 @@ use symbols::interner::Symbol;
 use syntax::ast;
 
 use crate::*;
-use errors::{CodegenError, FileId, Located, SimpleSpan};
+use errors::{CodegenError, Located, SimpleSpan};
+
+enum Binding {
+    Local(Variable),
+    Global(Value),
+}
 
 struct LoopTargets {
     exit: Block,
@@ -34,7 +39,6 @@ pub(crate) struct FunctionTranslator<'a> {
     writebacks: Vec<(Variable, Value)>,
     ptr_type: Type,
     variable_id: usize,
-    file_id: FileId,
 }
 
 impl<'a> FunctionTranslator<'a> {
@@ -45,7 +49,6 @@ impl<'a> FunctionTranslator<'a> {
         global_vars: &'a GlobalVars,
         store: &'a TypeStorage,
         layouts: &'a mut Layouts,
-        file_id: FileId,
     ) -> Self {
         let ptr_type = module.target_config().pointer_type();
         Self {
@@ -62,7 +65,6 @@ impl<'a> FunctionTranslator<'a> {
             foreign_result: None,
             writebacks: vec![],
             variable_id: 0,
-            file_id,
         }
     }
 
@@ -110,11 +112,9 @@ impl<'a> FunctionTranslator<'a> {
 
         if !self.terminated() {
             if indirect || !self.builder.func.signature.returns.is_empty() {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Missing return in {}", func.prototype.name),
-                    },
+                return Err(unsupported(
                     func.prototype.ty.span,
+                    format!("Missing return in {}", func.prototype.name),
                 ));
             }
             self.finish_return(&[]);
@@ -126,53 +126,32 @@ impl<'a> FunctionTranslator<'a> {
 
     fn translate_decl(&mut self, decl: &ast::Stmt) -> Result<(), Located<CodegenError>> {
         match &decl.kind {
-            ast::StmtKind::If { cond, body, r#else } => {
-                self.translate_if_else(cond, body, &r#else.as_ref().map(|b| *b.clone()))
-            }
+            ast::StmtKind::If { cond, body, r#else } => self.translate_if_else(cond, body, r#else),
             ast::StmtKind::Return(expr) => self.translate_return(expr),
-            ast::StmtKind::While(cond, body) => self.translate_while(cond, body),
+            ast::StmtKind::While(cond, body) => self.translate_loop(None, cond, None, body),
             ast::StmtKind::For {
                 init,
                 cond,
                 inc,
                 body,
-            } => self.translate_for(init, cond, inc, body),
+            } => self.translate_loop(Some(init), cond, Some(inc), body),
             ast::StmtKind::Break => self.translate_loop_jump(true, decl.span),
             ast::StmtKind::Continue => self.translate_loop_jump(false, decl.span),
             ast::StmtKind::VarDecl(var_name, _, _, value) => self.translate_let(
                 var_name,
                 value.as_ref().ok_or_else(|| {
-                    Located::new(
-                        CodegenError::UnsupportedOperation {
-                            message: "Variable declaration without value not supported".to_string(),
-                        },
-                        decl.span,
-                    )
+                    unsupported(decl.span, "Variable declaration without value not supported")
                 })?,
             ),
             ast::StmtKind::Expr(expr) => {
                 self.translate_expr(expr)?;
                 Ok(())
             }
-            i => Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: format!("Unsupported statement: {:?}", i),
-                },
-                decl.span,
-            )),
+            i => Err(unsupported(decl.span, format!("Unsupported statement: {i:?}"))),
         }
     }
 
     fn translate_expr(&mut self, expr: &ast::Expr) -> Result<Value, Located<CodegenError>> {
-        // if !expr.ty.is_complete() {
-        //     return Err(Located::new(
-        //         CodegenError::SemanticProcessingFailure {
-        //             message: format!("Expr, {:?}, should not reach codegen in this state!", expr),
-        //         },
-        //         expr.span,
-        //     ));
-        // }
-
         match &expr.kind {
             ast::ExprKind::Sequence(effects, value) => {
                 for effect in effects {
@@ -185,7 +164,7 @@ impl<'a> FunctionTranslator<'a> {
                 let layout = self.layouts.value(&value.ty, self.store)?;
                 Ok(self.copy_value(source, &layout))
             }
-            ast::ExprKind::BinOp(binop) => self.translate_binop(binop),
+            ast::ExprKind::BinOp(binop) => self.translate_binop(binop, expr.span),
             ast::ExprKind::UnaryOp(unaryop) => self.translate_unop(unaryop),
             ast::ExprKind::Literal(lit) => self.translate_literal(lit, expr),
             ast::ExprKind::Call(call) => {
@@ -213,102 +192,36 @@ impl<'a> FunctionTranslator<'a> {
                 destructor,
             } => self.make_closure_value(*function, captures, *environment, *destructor, expr),
             ast::ExprKind::DropClosure(value) => self.release_closure(value),
-            ast::ExprKind::Variable(var) => {
-                if self.value_env.lookup(var).is_none() && self.global_vars.contains_key(var) {
-                    let value = self.get_global_value_ptr(var)?;
+            ast::ExprKind::Variable(var) => match self.resolve_var(var, expr.span)? {
+                Binding::Local(local) => Ok(self.builder.use_var(local)),
+                Binding::Global(ptr) => {
                     let layout = self.layouts.value(&expr.ty, self.store)?;
-                    Ok(self.read_at(value, &layout))
-                } else {
-                    let var = self.value_env.lookup(var).ok_or_else(|| {
-                        Located::new(
-                            CodegenError::UndefinedVariable {
-                                name: var.to_string(),
-                            },
-                            expr.span,
-                        )
-                    })?;
-                    Ok(self.builder.use_var(*var))
+                    Ok(self.read_at(ptr, &layout))
                 }
-            }
+            },
             ast::ExprKind::Access(lvalue, field) => self.translate_field_access(lvalue, field),
-            ast::ExprKind::Index(lvalue, index) => self.translate_index(lvalue, index),
             ast::ExprKind::Array(items) => self.array_literal(expr, items),
             ast::ExprKind::Ternary { cond, then, r#else } => {
                 self.translate_conditional(expr, cond, then, r#else)
             }
-            i => Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: format!("Unsupported expression: {:?}", i),
-                },
-                expr.span,
-            )),
+            i => Err(unsupported(expr.span, format!("Unsupported expression: {i:?}"))),
         }
     }
 
-    fn translate_binop(&mut self, binop: &ast::BinOpExpr) -> Result<Value, Located<CodegenError>> {
-        match binop.op {
-            ast::BinOp::Add
-            | ast::BinOp::Sub
-            | ast::BinOp::Mul
-            | ast::BinOp::Div
-            | ast::BinOp::Mod => {
-                let (lhs_value, rhs_value) = (
-                    self.translate_expr(&binop.lhs)?,
-                    self.translate_expr(&binop.rhs)?,
-                );
-                match binop.op {
-                    ast::BinOp::Add => Ok(self.builder.ins().iadd(lhs_value, rhs_value)),
-                    ast::BinOp::Sub => Ok(self.builder.ins().isub(lhs_value, rhs_value)),
-                    ast::BinOp::Mul => Ok(self.builder.ins().imul(lhs_value, rhs_value)),
-                    ast::BinOp::Div => Ok(self.builder.ins().sdiv(lhs_value, rhs_value)),
-                    ast::BinOp::Mod => Ok(self.builder.ins().srem(lhs_value, rhs_value)),
-                    _ => Err(Located::new(
-                        CodegenError::UnsupportedOperation {
-                            message: "Unsupported binary operation".to_string(),
-                        },
-                        SimpleSpan::new(0, 0, self.file_id),
-                    )),
-                }
-            }
-
-            ast::BinOp::Eq
-            | ast::BinOp::Ne
-            | ast::BinOp::Lt
-            | ast::BinOp::Le
-            | ast::BinOp::Gt
-            | ast::BinOp::Ge => {
-                let (lhs_value, rhs_value) = (
-                    self.translate_expr(&binop.lhs)?,
-                    self.translate_expr(&binop.rhs)?,
-                );
-                let cmp_flag = match binop.op {
-                    ast::BinOp::Eq => IntCC::Equal,
-                    ast::BinOp::Ne => IntCC::NotEqual,
-                    ast::BinOp::Lt => IntCC::SignedLessThan,
-                    ast::BinOp::Le => IntCC::SignedLessThanOrEqual,
-                    ast::BinOp::Gt => IntCC::SignedGreaterThan,
-                    ast::BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
-                    _ => {
-                        return Err(Located::new(
-                            CodegenError::UnsupportedOperation {
-                                message: "Unsupported comparison operation".to_string(),
-                            },
-                            SimpleSpan::new(0, 0, self.file_id),
-                        ));
-                    }
-                };
-
-                Ok(self.builder.ins().icmp(cmp_flag, lhs_value, rhs_value))
-            }
-
+    fn translate_binop(
+        &mut self,
+        binop: &ast::BinOpExpr,
+        span: SimpleSpan,
+    ) -> Result<Value, Located<CodegenError>> {
+        match &binop.op {
             ast::BinOp::And => self.translate_logical_expr(&binop.lhs, &binop.rhs, true),
             ast::BinOp::Or => self.translate_logical_expr(&binop.lhs, &binop.rhs, false),
-
-            ast::BinOp::Assign
-            | ast::BinOp::AddAssign
-            | ast::BinOp::SubAssign
-            | ast::BinOp::MulAssign
-            | ast::BinOp::DivAssign => self.translate_assign(&binop.lhs, &binop.op, &binop.rhs),
+            ast::BinOp::Assign => {
+                let rhs = self.translate_expr(&binop.rhs)?;
+                self.assign_value(&binop.lhs, rhs)?;
+                Ok(rhs)
+            }
+            op => Err(unsupported(span, format!("Unsupported binary operation: {op:?}"))),
         }
     }
 
@@ -337,9 +250,18 @@ impl<'a> FunctionTranslator<'a> {
             ast::Literal::Float(i) => self.builder.ins().f64const(i.into_inner()),
             ast::Literal::Nil => self.null(),
             ast::Literal::Str(s) => return self.string_bytes(expr, s.as_bytes()),
-            ast::Literal::Bool(b) => self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
-            // ast::Literal::Char(c) => self.builder.ins().iconst(types::I8, *c as i64),
+            ast::Literal::Bool(b) => self.builder.ins().iconst(types::I8, i64::from(*b)),
         })
+    }
+
+    fn eval_arg(&mut self, expr: &ast::Expr) -> Result<Value, Located<CodegenError>> {
+        if let ast::ExprKind::Temporary(inner, name, _) = &expr.kind {
+            let value = self.translate_expr(inner)?;
+            self.define_local(*name, value);
+            Ok(value)
+        } else {
+            self.translate_expr(expr)
+        }
     }
 
     fn translate_call(
@@ -354,11 +276,9 @@ impl<'a> FunctionTranslator<'a> {
         } else if let ast::ExprKind::Variable(name) = &callee.kind {
             Some(name)
         } else {
-            return Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: format!("Unsupported callee: {:?}", callee.kind),
-                },
+            return Err(unsupported(
                 callee.span,
+                format!("Unsupported callee: {:?}", callee.kind),
             ));
         };
         let foreign = func_name.and_then(|name| self.fn_env.foreign.get(name).cloned());
@@ -366,19 +286,9 @@ impl<'a> FunctionTranslator<'a> {
         let result = self.layouts.get(result_ty, self.store)?;
         let destination =
             (result.indirect() && foreign_result.is_none()).then(|| self.allocate(&result));
-        let indirect_target = if is_indirect {
-            let value = if let ast::ExprKind::Temporary(inner, name, _) = &callee.kind {
-                let value = self.translate_expr(inner)?;
-                let local = self.new_variable(*name, self.builder.func.dfg.value_type(value));
-                self.builder.def_var(local, value);
-                value
-            } else {
-                self.translate_expr(callee)?
-            };
-            Some(value)
-        } else {
-            None
-        };
+        let indirect_target = is_indirect
+            .then(|| self.eval_arg(callee))
+            .transpose()?;
         let mut arg_values = Vec::new();
         arg_values.extend(destination);
         let signature = callee
@@ -390,14 +300,7 @@ impl<'a> FunctionTranslator<'a> {
         // Lambda lifting prepends borrowed captures to the original arguments.
         let captures = args.len().saturating_sub(signature.params.len());
         for (index, arg) in args.iter().enumerate() {
-            let value = if let ast::ExprKind::Temporary(inner, name, _) = &arg.kind {
-                let value = self.translate_expr(inner)?;
-                let local = self.new_variable(*name, self.builder.func.dfg.value_type(value));
-                self.builder.def_var(local, value);
-                value
-            } else {
-                self.translate_expr(arg)?
-            };
+            let value = self.eval_arg(arg)?;
             let layout = self.layouts.value(&arg.ty, self.store)?;
             if let Some(aggregate) = foreign.as_ref().and_then(|abi| abi.params[index].as_ref()) {
                 arg_values.extend(self.pack_foreign(value, &layout, aggregate));
@@ -431,55 +334,16 @@ impl<'a> FunctionTranslator<'a> {
             }
             if let ("Builtin_write_byte", [byte]) = (func_name.as_str(), arg_values.as_slice()) {
                 // C putchar accepts an unsigned byte promoted to int, including NUL.
-                let mut sig = self.module.make_signature();
-                sig.params.push(AbiParam::new(types::I32));
-                sig.returns.push(AbiParam::new(types::I32));
-                let id = self
-                    .module
-                    .declare_function("putchar", Linkage::Import, &sig)
-                    .map_err(|e| {
-                        Located::new(
-                            CodegenError::UnsupportedOperation {
-                                message: e.to_string(),
-                            },
-                            callee.span,
-                        )
-                    })?;
-                let output = self.module.declare_func_in_func(id, self.builder.func);
                 let arg = self.builder.ins().uextend(types::I32, *byte);
-                self.builder.ins().call(output, &[arg]);
+                self.call_imported("putchar", &[arg], Some(types::I32), callee.span)?;
                 return Ok(self.null());
             }
             if let ("Builtin_test_fail", []) = (func_name.as_str(), arg_values.as_slice()) {
-                let mut sig = self.module.make_signature();
-                sig.params.push(AbiParam::new(types::I32));
-                let id = self
-                    .module
-                    .declare_function("exit", Linkage::Import, &sig)
-                    .map_err(|error| {
-                        Located::new(
-                            CodegenError::UnsupportedOperation {
-                                message: error.to_string(),
-                            },
-                            callee.span,
-                        )
-                    })?;
-                let exit = self.module.declare_func_in_func(id, self.builder.func);
                 let code = self.builder.ins().iconst(types::I32, 1);
-                self.builder.ins().call(exit, &[code]);
+                self.call_imported("exit", &[code], None, callee.span)?;
                 return Ok(self.null());
             }
-            let func_id = self.fn_env.ids.get(func_name).ok_or_else(|| {
-                Located::new(
-                    CodegenError::UndefinedFunction {
-                        name: func_name.to_string(),
-                    },
-                    SimpleSpan::new(0, 0, self.file_id),
-                )
-            })?;
-            let func_ref = self
-                .module
-                .declare_func_in_func(*func_id, self.builder.func);
+            let func_ref = self.lookup_func(*func_name, callee.span)?;
             let inst = self.builder.ins().call(func_ref, &arg_values);
             if let Some(aggregate) = foreign_result {
                 let lanes = self.builder.inst_results(inst).to_vec();
@@ -492,16 +356,11 @@ impl<'a> FunctionTranslator<'a> {
             let value = self.read_at(addr, &layout);
             self.assign_value(arg, value)?;
         }
-        for arg in args.iter().rev() {
-            if let ast::ExprKind::Temporary(_, _, cleanup) = &arg.kind {
+        for expr in args.iter().rev().chain([callee]) {
+            if let ast::ExprKind::Temporary(_, _, cleanup) = &expr.kind {
                 for destructor in cleanup {
                     self.translate_expr(destructor)?;
                 }
-            }
-        }
-        if let ast::ExprKind::Temporary(_, _, cleanup) = &callee.kind {
-            for destructor in cleanup {
-                self.translate_expr(destructor)?;
             }
         }
         Ok(destination.or(returned).unwrap_or_else(|| self.null()))
@@ -556,11 +415,9 @@ impl<'a> FunctionTranslator<'a> {
     ) -> Result<Value, Located<CodegenError>> {
         let layout = self.layouts.value(ty, self.store)?;
         if layout.fields.len() != values.len() {
-            return Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: "Record initializer does not match layout".into(),
-                },
+            return Err(unsupported(
                 ty.span,
+                "Record initializer does not match layout",
             ));
         }
         if layout.scalar.is_some() {
@@ -587,7 +444,7 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         cond: &ast::Expr,
         then: &[ast::Stmt],
-        else_: &Option<ast::Stmt>,
+        else_: &[ast::Stmt],
     ) -> Result<(), Located<CodegenError>> {
         let then_bb = self.builder.create_block();
         let else_bb = self.builder.create_block();
@@ -597,32 +454,16 @@ impl<'a> FunctionTranslator<'a> {
         self.builder.seal_block(then_bb);
 
         self.builder.switch_to_block(then_bb);
-        self.value_env.enter_scope();
-        for decl in then {
-            self.translate_decl(decl)?;
-        }
-        self.value_env.exit_scope();
+        self.translate_block_decls(then)?;
         // If the then arm returns, the else arm can fall through directly.
-        let merge = if self.terminated() {
-            None
-        } else {
+        let merge = (!self.terminated()).then(|| {
             let block = self.builder.create_block();
             self.builder.ins().jump(block, &[]);
-            Some(block)
-        };
+            block
+        });
 
         self.builder.switch_to_block(else_bb);
-        self.value_env.enter_scope();
-        if let Some(other) = else_ {
-            if let ast::StmtKind::Else(body) = &other.kind {
-                for decl in body {
-                    self.translate_decl(decl)?;
-                }
-            } else {
-                self.translate_decl(other)?;
-            }
-        }
-        self.value_env.exit_scope();
+        self.translate_block_decls(else_)?;
         if let Some(block) = merge {
             if !self.terminated() {
                 self.builder.ins().jump(block, &[]);
@@ -633,96 +474,67 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_while(
+    fn translate_block_decls(&mut self, decls: &[ast::Stmt]) -> Result<(), Located<CodegenError>> {
+        self.value_env.enter_scope();
+        for decl in decls {
+            self.translate_decl(decl)?;
+        }
+        self.value_env.exit_scope();
+        Ok(())
+    }
+
+    fn translate_loop(
         &mut self,
+        init: Option<&ast::Stmt>,
         cond: &ast::Expr,
+        inc: Option<&ast::Expr>,
         body: &[ast::Stmt],
     ) -> Result<(), Located<CodegenError>> {
+        if let Some(init) = init {
+            self.value_env.enter_scope();
+            self.translate_decl(init)?;
+        }
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
         let end_bb = self.builder.create_block();
+        let next_bb = if inc.is_some() {
+            self.builder.create_block()
+        } else {
+            header_bb
+        };
 
         self.builder.ins().jump(header_bb, &[]);
         self.builder.switch_to_block(header_bb);
-
         let cond = self.translate_expr(cond)?;
         self.builder.ins().brif(cond, body_bb, &[], end_bb, &[]);
 
         self.loop_env.push(LoopTargets {
             exit: end_bb,
-            next: header_bb,
+            next: next_bb,
         });
         self.builder.seal_block(body_bb);
         self.builder.switch_to_block(body_bb);
-        self.value_env.enter_scope();
-        for decl in body {
-            self.translate_decl(decl)?;
-        }
-        self.value_env.exit_scope();
-
+        self.translate_block_decls(body)?;
         if !self.terminated() {
-            self.builder.ins().jump(header_bb, &[]);
+            self.builder.ins().jump(next_bb, &[]);
         }
         self.loop_env.pop();
 
-        self.builder.seal_block(header_bb);
-        self.builder.seal_block(end_bb);
-        self.builder.switch_to_block(end_bb);
-
-        Ok(())
-    }
-
-    fn translate_for(
-        &mut self,
-        init: &ast::Stmt,
-        cond: &ast::Expr,
-        inc: &ast::Expr,
-        body: &[ast::Stmt],
-    ) -> Result<(), Located<CodegenError>> {
-        self.value_env.enter_scope();
-        let header_bb = self.builder.create_block();
-        let body_bb = self.builder.create_block();
-        let increment_bb = self.builder.create_block();
-        let end_bb = self.builder.create_block();
-
-        self.translate_decl(init)?;
-
-        self.builder.ins().jump(header_bb, &[]);
-
-        self.builder.switch_to_block(header_bb);
-
-        let cond_ = self.translate_expr(cond)?;
-
-        self.builder.ins().brif(cond_, body_bb, &[], end_bb, &[]);
-
-        self.loop_env.push(LoopTargets {
-            exit: end_bb,
-            next: increment_bb,
-        });
-        self.builder.seal_block(body_bb);
-        self.builder.switch_to_block(body_bb);
-        self.value_env.enter_scope();
-        for decl in body {
-            self.translate_decl(decl)?;
-        }
-        self.value_env.exit_scope();
-
-        if !self.terminated() {
-            self.builder.ins().jump(increment_bb, &[]);
-        }
-        self.loop_env.pop();
-        self.builder.seal_block(increment_bb);
-        self.builder.switch_to_block(increment_bb);
-        if !self.builder.is_unreachable() {
-            self.translate_expr(inc)?;
-            self.builder.ins().jump(header_bb, &[]);
+        if let Some(inc) = inc {
+            self.builder.seal_block(next_bb);
+            self.builder.switch_to_block(next_bb);
+            if !self.builder.is_unreachable() {
+                self.translate_expr(inc)?;
+                self.builder.ins().jump(header_bb, &[]);
+            }
         }
 
         self.builder.seal_block(header_bb);
         self.builder.seal_block(end_bb);
         self.builder.switch_to_block(end_bb);
-        self.value_env.exit_scope();
-
+        if init.is_some() {
+            self.value_env.exit_scope();
+        }
         Ok(())
     }
 
@@ -737,9 +549,7 @@ impl<'a> FunctionTranslator<'a> {
             let layout = self.layouts.value(&value.ty, self.store)?;
             val = self.snapshot(val, &layout);
         }
-        let var = self.new_variable(*var_name, self.builder.func.dfg.value_type(val));
-        self.builder.def_var(var, val);
-
+        self.define_local(*var_name, val);
         Ok(())
     }
 
@@ -748,14 +558,10 @@ impl<'a> FunctionTranslator<'a> {
         exit: bool,
         span: SimpleSpan,
     ) -> Result<(), Located<CodegenError>> {
-        let targets = self.loop_env.last().ok_or_else(|| {
-            Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: "Loop jump outside a loop".to_string(),
-                },
-                span,
-            )
-        })?;
+        let targets = self
+            .loop_env
+            .last()
+            .ok_or_else(|| unsupported(span, "Loop jump outside a loop"))?;
         self.builder
             .ins()
             .jump(if exit { targets.exit } else { targets.next }, &[]);
@@ -840,118 +646,40 @@ impl<'a> FunctionTranslator<'a> {
         field: &Symbol,
     ) -> Result<Value, Located<CodegenError>> {
         let layout = self.layouts.value(&lvalue.ty, self.store)?;
-        let (_, offset, child) = layout
-            .fields
-            .iter()
-            .find(|(name, _, _)| name == field)
-            .ok_or_else(|| {
-                Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Unknown field: {field}"),
-                    },
-                    lvalue.span,
-                )
-            })?;
+        let (offset, child) = layout.field(field, lvalue.span)?;
         let value = self.translate_expr(lvalue)?;
         if layout.scalar.is_some() {
             return Ok(value);
         }
-        let addr = self.builder.ins().iadd_imm(value, i64::from(*offset));
+        let addr = self.builder.ins().iadd_imm(value, i64::from(offset));
         Ok(self.read_at(addr, child))
-    }
-
-    fn translate_index(
-        &mut self,
-        lvalue: &ast::Expr,
-        index: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
-        let p = self.pointer_of_indexed_array(lvalue, index)?;
-        Ok(self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), p, 0))
-    }
-
-    fn translate_assign(
-        &mut self,
-        lhs: &ast::Expr,
-        op: &ast::BinOp,
-        rhs: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
-        let rhs = self.translate_expr(rhs)?;
-
-        match &op {
-            ast::BinOp::Assign => {}
-            _ => {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Unsupported assignment operation: {:?}", op),
-                    },
-                    SimpleSpan::new(0, 0, self.file_id),
-                ));
-            }
-        };
-
-        self.assign_value(lhs, rhs)?;
-        Ok(rhs)
     }
 
     fn assign_value(&mut self, lhs: &ast::Expr, rhs: Value) -> Result<(), Located<CodegenError>> {
         let layout = self.layouts.value(&lhs.ty, self.store)?;
         match &lhs.kind {
-            ast::ExprKind::Variable(name) => {
-                if self.value_env.lookup(name).is_none() && self.global_vars.contains_key(name) {
-                    let value = self.get_global_value_ptr(name)?;
-                    self.write_at(value, rhs, &layout);
-                } else {
-                    let var = self.value_env.lookup(name).ok_or_else(|| {
-                        Located::new(
-                            CodegenError::UndefinedVariable {
-                                name: name.to_string(),
-                            },
-                            SimpleSpan::new(0, 0, self.file_id),
-                        )
-                    })?;
-                    if layout.indirect() {
-                        let addr = self.builder.use_var(*var);
-                        self.write_at(addr, rhs, &layout);
-                    } else {
-                        self.builder.def_var(*var, rhs);
-                    }
+            ast::ExprKind::Variable(name) => match self.resolve_var(name, lhs.span)? {
+                Binding::Global(addr) => self.write_at(addr, rhs, &layout),
+                Binding::Local(var) if layout.indirect() => {
+                    let addr = self.builder.use_var(var);
+                    self.write_at(addr, rhs, &layout);
                 }
-            }
+                Binding::Local(var) => self.builder.def_var(var, rhs),
+            },
             ast::ExprKind::Access(base, field) => {
                 let parent = self.layouts.value(&base.ty, self.store)?;
                 if parent.scalar.is_some() {
                     return self.assign_value(base, rhs);
                 }
-                let (_, offset, _) = parent
-                    .fields
-                    .iter()
-                    .find(|(name, _, _)| name == field)
-                    .ok_or_else(|| {
-                        Located::new(
-                            CodegenError::UnsupportedOperation {
-                                message: format!("Unknown field: {field}"),
-                            },
-                            lhs.span,
-                        )
-                    })?;
+                let (offset, _) = parent.field(field, lhs.span)?;
                 let base = self.translate_expr(base)?;
-                let addr = self.builder.ins().iadd_imm(base, i64::from(*offset));
+                let addr = self.builder.ins().iadd_imm(base, i64::from(offset));
                 self.write_at(addr, rhs, &layout);
             }
-            ast::ExprKind::Index(lvalue, index) => {
-                let p = self.pointer_of_indexed_array(lvalue, index)?;
-                self.builder.ins().store(MemFlags::new(), rhs, p, 0);
-            }
-
             i => {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Unsupported assignment target: {:?}", i),
-                    },
-                    SimpleSpan::new(0, 0, self.file_id),
+                return Err(unsupported(
+                    lhs.span,
+                    format!("Unsupported assignment target: {i:?}"),
                 ));
             }
         }
@@ -988,34 +716,90 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn get_global_value_ptr(&mut self, symbol: &Symbol) -> Result<Value, Located<CodegenError>> {
-        let var_memory = self.global_vars.get(symbol).ok_or_else(|| {
+    fn resolve_var(&mut self, name: &Symbol, span: SimpleSpan) -> Result<Binding, Located<CodegenError>> {
+        if let Some(&var) = self.value_env.lookup(name) {
+            return Ok(Binding::Local(var));
+        }
+        let data_id = self.global_vars.get(name).ok_or_else(|| {
             Located::new(
                 CodegenError::UndefinedVariable {
-                    name: symbol.to_string(),
+                    name: name.to_string(),
                 },
-                SimpleSpan::new(0, 0, self.file_id),
+                span,
             )
         })?;
-
         let global_ptr = self
             .module
-            .declare_data_in_func(*var_memory, self.builder.func);
-        Ok(self.builder.ins().global_value(self.ptr_type, global_ptr))
+            .declare_data_in_func(*data_id, self.builder.func);
+        Ok(Binding::Global(
+            self.builder.ins().global_value(self.ptr_type, global_ptr),
+        ))
     }
 
-    fn pointer_of_indexed_array(
+    fn lookup_func(
         &mut self,
-        arr: &ast::Expr,
-        index: &ast::Expr,
-    ) -> Result<Value, Located<CodegenError>> {
-        let lvalue = self.translate_expr(arr)?;
-        let index = self.translate_expr(index)?;
-        let offset = self
-            .builder
-            .ins()
-            .imul_imm(index, self.ptr_type.bytes() as i64);
-        Ok(self.builder.ins().iadd(lvalue, offset))
+        name: Symbol,
+        span: SimpleSpan,
+    ) -> Result<cranelift_codegen::ir::FuncRef, Located<CodegenError>> {
+        let id = self.fn_env.ids.get(&name).ok_or_else(|| {
+            Located::new(
+                CodegenError::UndefinedFunction {
+                    name: name.to_string(),
+                },
+                span,
+            )
+        })?;
+        Ok(self.module.declare_func_in_func(*id, self.builder.func))
+    }
+
+    fn make_signature(&self, args: &[Value], result: Option<Type>) -> Signature {
+        let mut sig = self.module.make_signature();
+        sig.params.extend(
+            args.iter()
+                .map(|arg| AbiParam::new(self.builder.func.dfg.value_type(*arg))),
+        );
+        sig.returns.extend(result.map(AbiParam::new));
+        sig
+    }
+
+    fn call_imported(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        result: Option<Type>,
+        span: SimpleSpan,
+    ) -> Result<Option<Value>, Located<CodegenError>> {
+        let sig = self.make_signature(args, result);
+        let id = self
+            .module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(module_error(span))?;
+        let func_ref = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(func_ref, args);
+        Ok(self.builder.inst_results(call).first().copied())
+    }
+
+    fn emit_if(&mut self, cond: Value, body: impl FnOnce(&mut Self)) {
+        let then_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+        self.builder.ins().brif(cond, then_bb, &[], done_bb, &[]);
+        self.builder.seal_block(then_bb);
+        self.builder.switch_to_block(then_bb);
+        body(self);
+        self.builder.ins().jump(done_bb, &[]);
+        self.builder.seal_block(done_bb);
+        self.builder.switch_to_block(done_bb);
+    }
+
+    fn trap_if_imm(&mut self, value: Value, cc: IntCC, imm: i64, code: TrapCode) {
+        let bad = self.builder.ins().icmp_imm(cc, value, imm);
+        self.builder.ins().trapnz(bad, code);
+    }
+
+    fn define_local(&mut self, name: Symbol, value: Value) -> Variable {
+        let var = self.new_variable(name, self.builder.func.dfg.value_type(value));
+        self.builder.def_var(var, value);
+        var
     }
 
     fn new_variable(&mut self, name: Symbol, ty: Type) -> Variable {

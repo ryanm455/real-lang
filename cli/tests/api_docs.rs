@@ -1,31 +1,6 @@
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
-
-fn write(dir: &Path, name: &str, source: &str) {
-    let path = dir.join(name);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, source).unwrap();
-}
-
-fn run(dir: &Path, argv: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir)
-        .args(argv)
-        .output()
-        .unwrap()
-}
-
-fn success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty(), "{output:?}");
-}
+mod common;
+use common::{assert_success as success, run_cli as run, write_file as write};
+use std::{fs, path::Path};
 
 #[test]
 fn multi_module_docs_are_sorted_public_and_reproducible() {

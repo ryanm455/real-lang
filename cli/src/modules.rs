@@ -1,10 +1,11 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, hash_map::Entry},
     fs,
     path::{Path, PathBuf},
 };
 
-use ariadne::{Label, Source};
+use ariadne::Label;
 use errors::{FileId, IntoDiagnosticReport, SimpleSpan, error_report};
 use symbols::interner::Symbol;
 use syntax::{
@@ -111,16 +112,13 @@ impl Loader<'_> {
         origin: SimpleSpan,
     ) -> Result<SourceUnit, ImportError> {
         let source = fs::read_to_string(path).map_err(|err| {
-            self.sources
-                .entry(display.into())
-                .or_insert_with(|| Source::from(String::new()));
+            self.sources.entry(display).or_insert(Cow::Borrowed(""));
             report(origin, format!("Cannot read {display}: {err}"))
         })?;
         if self.verbose {
             println!("{} Parsing {display}", LEXICAL);
         }
-        self.sources
-            .insert(display.to_owned(), Source::from(source.clone()));
+        self.sources.insert(display, Cow::Owned(source.clone()));
         let types = std::mem::take(&mut self.types);
         let (unit, types) = parse_unit(display, &source, types, SourceOrigin::User)
             .map_err(|err| Box::new(err.to_diagnostic_report()))?;

@@ -7,7 +7,6 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "3.0.0-rc.9", features = ["derive"] }
-indicatif = "0.18.0"
 console = "0.16.0"
 syntax = { path = "../syntax" }
 symbols = { path = "../symbols" }

@@ -3,6 +3,7 @@ use syntax::type_provider::TypeStorage;
 
 use crate::func_transform::func_transform;
 use crate::global_builder::{GlobalBuilder, IrGlobalVarWrapper, IrPrototype, IrType};
+use crate::invalid_ir;
 use crate::ir::Ir;
 use errors::{FileId, IRError, Located, SimpleSpan};
 
@@ -11,9 +12,7 @@ pub fn transform(
     file_id: FileId,
     type_storage: &TypeStorage,
 ) -> Result<GlobalBuilder<Ir>, Located<IRError>> {
-    let transformer = Transformer::new(file_id, type_storage);
-    let global_builder = transformer.transform(ast)?;
-    Ok(global_builder)
+    Transformer::new(file_id, type_storage).transform(ast)
 }
 
 pub struct Transformer<'a> {
@@ -24,7 +23,7 @@ pub struct Transformer<'a> {
 
 impl<'a> Transformer<'a> {
     pub fn new(file_id: FileId, type_store: &'a TypeStorage) -> Self {
-        Transformer {
+        Self {
             global_builder: GlobalBuilder::new(file_id),
             file_id,
             type_store,
@@ -35,7 +34,6 @@ impl<'a> Transformer<'a> {
         for stmt in ast.iter().cloned() {
             self.transform_stmt(stmt)?;
         }
-
         Ok(self.global_builder)
     }
 
@@ -45,20 +43,14 @@ impl<'a> Transformer<'a> {
                 let f = f.borrow();
                 let fn_name = self
                     .global_builder
-                    .create_function(self.transform_prototype(f.prototype.clone())?);
-
+                    .create_function(self.transform_prototype(&f.prototype));
                 self.global_builder.switch_to_function(fn_name);
-
                 let builder = self.global_builder.get_current_builder()?;
-
-                func_transform(builder, &f.body, self.type_store)?;
-                self.global_builder.seal_function(fn_name)?;
-
-                Ok(())
+                func_transform(builder, &f.body, self.type_store)
             }
             StmtKind::Prototype(prototype) => {
                 self.global_builder
-                    .create_function(self.transform_prototype(prototype.borrow().clone())?);
+                    .create_function(self.transform_prototype(&prototype.borrow()));
                 Ok(())
             }
             StmtKind::ExternBlock(block) => {
@@ -67,17 +59,8 @@ impl<'a> Transformer<'a> {
                 }
                 Ok(())
             }
-            StmtKind::Struct(_) | StmtKind::Type(..) => {
-                // These are type declarations and do not generate IR directly.
-                // They are handled by the semantic analyzer.
-                Ok(())
-            }
-            StmtKind::Else(body) => {
-                for stmt in body {
-                    self.transform_stmt(stmt)?;
-                }
-                Ok(())
-            }
+            // Type declarations do not generate IR directly.
+            StmtKind::Struct(_) | StmtKind::Type(..) => Ok(()),
             StmtKind::GlobalDecl(global_decl) => {
                 self.global_builder
                     .declare_global_var(IrGlobalVarWrapper::from_global(
@@ -86,20 +69,15 @@ impl<'a> Transformer<'a> {
                     ));
                 Ok(())
             }
-            i => Err(Located::new(
-                IRError::InvalidIR {
-                    message: format!("this code should've been removed in semantics: {}", i),
-                },
+            i => Err(invalid_ir(
                 SimpleSpan::new(0, 0, self.file_id),
+                format!("this code should've been removed in semantics: {i}"),
             )),
         }
     }
 
-    fn transform_prototype(
-        &self,
-        prototype: ast::Prototype,
-    ) -> Result<IrPrototype, Located<IRError>> {
-        Ok(IrPrototype {
+    fn transform_prototype(&self, prototype: &ast::Prototype) -> IrPrototype {
+        IrPrototype {
             name: prototype.name,
             args: prototype
                 .args
@@ -114,6 +92,6 @@ impl<'a> Transformer<'a> {
             ty: IrType::from_type(prototype.ty.get_kind(self.type_store), self.type_store),
             is_pub: prototype.is_pub,
             is_extern: prototype.is_extern,
-        })
+        }
     }
 }

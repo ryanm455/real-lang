@@ -1,4 +1,4 @@
-use crate::global_builder::IrType;
+use crate::global_builder::{IrType, fmt_named};
 use std::fmt;
 
 use symbols::interner::Symbol;
@@ -33,6 +33,16 @@ pub enum Ir {
     VarDecl(Symbol, bool, IrType, Option<IrExpr>),
 }
 
+fn fmt_exprs(f: &mut fmt::Formatter<'_>, exprs: &[IrExpr]) -> fmt::Result {
+    for (i, expr) in exprs.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{expr}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for IrExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.kind)
@@ -45,45 +55,32 @@ impl fmt::Display for IrExprKind {
             IrExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             IrExprKind::Copy(value) => write!(f, "copy({value})"),
             IrExprKind::Sequence(effects, value) => {
-                write!(f, "sequence(")?;
+                f.write_str("sequence(")?;
                 for effect in effects {
                     write!(f, "{effect}; ")?;
                 }
                 write!(f, "{value})")
             }
-            IrExprKind::Literal(literal) => write!(f, "{}", literal),
-            IrExprKind::Variable(symbol) => write!(f, "{}", symbol),
-            IrExprKind::BinOpAssign(ir_expr, ir_expr1) => write!(f, "{} = {}", ir_expr, ir_expr1),
-            IrExprKind::Call(ir_expr, ir_exprs) => {
-                let args = ir_exprs
-                    .iter()
-                    .map(|s| format!("{}", s))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "{}({})", ir_expr, args)
+            IrExprKind::Literal(literal) => write!(f, "{literal}"),
+            IrExprKind::Variable(symbol) => write!(f, "{symbol}"),
+            IrExprKind::BinOpAssign(lhs, rhs) => write!(f, "{lhs} = {rhs}"),
+            IrExprKind::Call(callee, args) => {
+                write!(f, "{callee}(")?;
+                fmt_exprs(f, args)?;
+                f.write_str(")")
             }
-            IrExprKind::Index(ir_expr, ir_expr1) => write!(f, "{}[{}]", ir_expr, ir_expr1),
-            IrExprKind::Access(ir_expr, symbol) => {
-                write!(f, "{}.{}", ir_expr, symbol)
+            IrExprKind::Index(lhs, rhs) => write!(f, "{lhs}[{rhs}]"),
+            IrExprKind::Access(lhs, symbol) => write!(f, "{lhs}.{symbol}"),
+            IrExprKind::Record(items) => {
+                f.write_str("{ ")?;
+                fmt_named(f, items)?;
+                f.write_str(" }")
             }
-            IrExprKind::Record(items) => write!(
-                f,
-                "{{ {} }}",
-                items
-                    .iter()
-                    .map(|s| format!("{}: {}", s.0, s.1))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            IrExprKind::Array(items) => write!(
-                f,
-                "[{}]",
-                items
-                    .iter()
-                    .map(|e| format!("{}", e))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            IrExprKind::Array(items) => {
+                f.write_str("[")?;
+                fmt_exprs(f, items)?;
+                f.write_str("]")
+            }
         }
     }
 }
@@ -91,27 +88,13 @@ impl fmt::Display for IrExprKind {
 impl fmt::Display for Ir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Ir::Expr(ir_expr) => write!(f, "{}", ir_expr),
-            Ir::Return(ir_expr) => write!(
-                f,
-                "ret {}",
-                ir_expr
-                    .as_ref()
-                    .map_or("Nil".to_string(), |e| format!("{}", e))
-            ),
-            Ir::Brif(ir_expr, symbol, symbol1) => {
-                write!(f, "brif {} {} {}", ir_expr, symbol, symbol1)
-            }
-            Ir::Jump(symbol) => write!(f, "jump {}", symbol),
-            Ir::VarDecl(symbol, _, ir_type, ir_expr) => write!(
-                f,
-                "let {}: {} = {};",
-                symbol,
-                ir_type,
-                ir_expr
-                    .as_ref()
-                    .map_or("Nil".to_string(), |e| format!("{}", e))
-            ),
+            Ir::Expr(expr) => write!(f, "{expr}"),
+            Ir::Return(Some(expr)) => write!(f, "ret {expr}"),
+            Ir::Return(None) => f.write_str("ret Nil"),
+            Ir::Brif(cond, then_bb, else_bb) => write!(f, "brif {cond} {then_bb} {else_bb}"),
+            Ir::Jump(target) => write!(f, "jump {target}"),
+            Ir::VarDecl(symbol, _, ty, Some(expr)) => write!(f, "let {symbol}: {ty} = {expr};"),
+            Ir::VarDecl(symbol, _, ty, None) => write!(f, "let {symbol}: {ty} = Nil;"),
         }
     }
 }

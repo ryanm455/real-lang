@@ -73,7 +73,6 @@ print(isExact((9007199254740992).toFloatExact()) && !isExact((9007199254740993).
 #[test]
 #[cfg(target_os = "linux")]
 fn invalid_integer_division_and_shift_trap_at_runtime() {
-    use std::{fs, process::Command};
     for expression in [
         "10 / 0",
         "10 % 0",
@@ -81,28 +80,7 @@ fn invalid_integer_division_and_shift_trap_at_runtime() {
         "(1).shiftLeft(64)",
         "(1).shiftRight(-1)",
     ] {
-        let directory = tempfile::tempdir().unwrap();
-        fs::write(
-            directory.path().join("main.rl"),
-            format!("print({expression});"),
-        )
-        .unwrap();
-        let build = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .current_dir(directory.path())
-            .args(["main.rl", "-o", "run"])
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{expression}: {}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let run = Command::new(directory.path().join("run"))
-            .current_dir(directory.path())
-            .output()
-            .unwrap();
-        assert!(!run.status.success(), "{expression} should trap");
-        assert!(run.stdout.is_empty(), "{expression} unexpectedly printed");
+        assert_trap(&format!("print({expression});"));
     }
 }
 

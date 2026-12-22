@@ -131,11 +131,9 @@ impl Analyzer {
         // The target sees declaration-site names; the already resolved
         // arguments retain the caller's types. Make redirects on a fresh copy.
         let scope = alias.scope.map(|scope| (*scope).clone());
-        let caller = scope.map(|scope| std::mem::replace(&mut self.symbol_table, scope));
-        self.resolve_type(&target, &alias.owner, resolving);
-        if let Some(caller) = caller {
-            self.symbol_table = caller;
-        }
+        self.with_scope(scope, |this| {
+            this.resolve_type(&target, &alias.owner, resolving);
+        });
         self.active_aliases.remove(&alias.declaration);
         if args.is_empty()
             && !matches!(
@@ -176,32 +174,27 @@ impl Analyzer {
                 }
             }
             TypeKind::Access(obj, member) => {
-                if let Some(binding) = self.member_binding(obj, member, span, owner, resolving) {
-                    if self.aliases.contains_key(&binding.get_id()) {
-                        self.resolve_alias(binding, args, span, resolving)
-                    } else {
-                        self.errors.push(Located::new(
-                            SemanticError::NotAGenericType {
-                                name: member.to_string(),
-                            },
-                            span,
-                        ));
-                        self.invalid_type(span)
-                    }
+                let Some(binding) = self.member_binding(obj, member, span, owner, resolving) else {
+                    return self.invalid_type(span);
+                };
+                if self.aliases.contains_key(&binding.get_id()) {
+                    self.resolve_alias(binding, args, span, resolving)
                 } else {
-                    self.invalid_type(span)
+                    self.fail_type(
+                        SemanticError::NotAGenericType {
+                            name: member.to_string(),
+                        },
+                        span,
+                    )
                 }
             }
             TypeKind::Invalid => self.invalid_type(span),
-            other => {
-                self.errors.push(Located::new(
-                    SemanticError::NotAGenericType {
-                        name: self.type_store.describe(&other),
-                    },
-                    span,
-                ));
-                self.invalid_type(span)
-            }
+            other => self.fail_type(
+                SemanticError::NotAGenericType {
+                    name: self.type_store.describe(&other),
+                },
+                span,
+            ),
         }
     }
 
@@ -216,7 +209,7 @@ impl Analyzer {
         let obj = Type::new(obj, span);
         self.resolve_type(&obj, owner, resolving);
         let error = match obj.get_kind(&self.type_store) {
-            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
+            kind if let Some(def) = kind.composite() => {
                 let def = def.borrow();
                 if !self.type_store.is_stdlib_file(span.file_id)
                     && def.name.as_str() == "String"

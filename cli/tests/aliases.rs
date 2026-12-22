@@ -61,7 +61,6 @@ fn nested_generic_aliases_honor_shadowing_and_owner_parameters() {
 
 #[test]
 fn alias_cycles_and_invalid_arity_point_to_the_source() {
-    use std::{fs, process::Command};
     common::assert_error(
         "type First = Second;\ntype Second = First;\nlet x: First = 1;",
         "Cyclic type definition",
@@ -74,22 +73,9 @@ fn alias_cycles_and_invalid_arity_point_to_the_source() {
         "struct C<T> { type Loop<U> = C<Array<T>>.Loop<U>; let x: T; }\nlet y: C<Int>.Loop<Bool> = 0;",
         "Cyclic type definition",
     );
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("main.rl"),
+    let errors = common::assert_error(
         "type Id<T> = T;\nlet x: Id<Int, Bool> = 1;",
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .args(["--analyze-only", "main.rl"])
-        .output()
-        .unwrap();
-    let errors = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(1), "{errors}");
-    assert!(
-        errors.contains("Type alias Id expects 1 type arguments, found 2"),
-        "{errors}"
+        "Type alias Id expects 1 type arguments, found 2",
     );
     assert!(errors.contains("main.rl:2:8"), "{errors}");
     common::assert_error(

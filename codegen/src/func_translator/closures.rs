@@ -8,15 +8,7 @@ impl FunctionTranslator<'_> {
         name: Symbol,
         span: SimpleSpan,
     ) -> Result<Value, Located<CodegenError>> {
-        let id = self.fn_env.ids.get(&name).ok_or_else(|| {
-            Located::new(
-                CodegenError::UndefinedFunction {
-                    name: name.to_string(),
-                },
-                span,
-            )
-        })?;
-        let reference = self.module.declare_func_in_func(*id, self.builder.func);
+        let reference = self.lookup_func(name, span)?;
         Ok(self.builder.ins().func_addr(self.ptr_type, reference))
     }
 
@@ -29,11 +21,10 @@ impl FunctionTranslator<'_> {
     ) -> Result<Value, Located<CodegenError>> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let addr = self.allocate(&layout);
-        let width = self.ptr_type.bytes() as i32;
-        for (offset, value) in [(0, code), (width, environment), (2 * width, destructor)] {
+        for ((_, offset, _), value) in layout.fields.iter().zip([code, environment, destructor]) {
             self.builder
                 .ins()
-                .store(MemFlags::new(), value, addr, offset);
+                .store(MemFlags::new(), value, addr, *offset as i32);
         }
         Ok(addr)
     }
@@ -44,11 +35,9 @@ impl FunctionTranslator<'_> {
         expr: &ast::Expr,
     ) -> Result<Value, Located<CodegenError>> {
         if self.fn_env.foreign.contains_key(&name) {
-            return Err(Located::new(
-                CodegenError::UnsupportedOperation {
-                    message: "C aggregate functions must be called by name or through an ordinary Real wrapper".into(),
-                },
+            return Err(unsupported(
                 expr.span,
+                "C aggregate functions must be called by name or through an ordinary Real wrapper",
             ));
         }
         let code = self.function_address(name, expr.span)?;
@@ -88,29 +77,23 @@ impl FunctionTranslator<'_> {
             .builder
             .ins()
             .load(self.ptr_type, MemFlags::new(), addr, width);
-        let drop = self.builder.create_block();
-        let destroy = self.builder.create_block();
-        let done = self.builder.create_block();
-        self.builder.ins().brif(environment, drop, &[], done, &[]);
-        self.builder.seal_block(drop);
-        self.builder.switch_to_block(drop);
-        let last = self.buffer_ownership(BufferOp::Release, environment);
-        self.builder.ins().brif(last, destroy, &[], done, &[]);
-        self.builder.seal_block(destroy);
-        self.builder.switch_to_block(destroy);
-        let destructor = self
-            .builder
-            .ins()
-            .load(self.ptr_type, MemFlags::new(), addr, 2 * width);
-        self.call_callable_address(destructor, &[environment], None);
-        let base = self
-            .builder
-            .ins()
-            .iadd_imm(environment, -i64::from(super::buffers::HEADER));
-        self.allocator("free", base, value.span)?;
-        self.builder.ins().jump(done, &[]);
-        self.builder.seal_block(done);
-        self.builder.switch_to_block(done);
+        let mut error = None;
+        self.emit_if(environment, |this| {
+            let last = this.buffer_ownership(BufferOp::Release, environment);
+            this.emit_if(last, |this| {
+                let destructor =
+                    this.builder
+                        .ins()
+                        .load(this.ptr_type, MemFlags::new(), addr, 2 * width);
+                this.call_callable_address(destructor, &[environment], None);
+                if let Err(err) = this.free_buffer(environment, value.span) {
+                    error = Some(err);
+                }
+            });
+        });
+        if let Some(err) = error {
+            return Err(err);
+        }
         Ok(self.null())
     }
 
@@ -120,12 +103,7 @@ impl FunctionTranslator<'_> {
         args: &[Value],
         result: Option<Type>,
     ) -> Option<Value> {
-        let mut sig = self.module.make_signature();
-        sig.params.extend(
-            args.iter()
-                .map(|arg| AbiParam::new(self.builder.func.dfg.value_type(*arg))),
-        );
-        sig.returns.extend(result.map(AbiParam::new));
+        let sig = self.make_signature(args, result);
         let signature = self.builder.import_signature(sig);
         let call = self.builder.ins().call_indirect(signature, code, args);
         self.builder.inst_results(call).first().copied()

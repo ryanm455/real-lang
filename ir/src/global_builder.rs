@@ -1,68 +1,45 @@
-use std::fmt::Display;
-use std::hash::{Hash, Hasher};
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::fmt::{self, Display};
+use std::{collections::HashMap, rc::Rc};
 
 use symbols::interner::Symbol;
+use syntax::ty::{BuiltinType, FunctionType as SyntaxFunctionType, TypeKind};
 use syntax::type_provider::TypeStorage;
 
 use crate::builder::IrBuilder;
+use crate::invalid_ir;
 use errors::{FileId, IRError, Located, SimpleSpan};
-use syntax::ty::{BuiltinType, FunctionType as SyntaxFunctionType, StandardLibraryType};
 
 pub type IrFunctionRef = Symbol;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IrType {
-    // Compiler primitive types
     Builtin(BuiltinType),
-    // Standard Library types (e.g., Int, Float, String)
-    StandardLibrary(StandardLibraryType),
-
-    // Existing types
-    Array(Rc<Self>),
     Nil,
-
-    // Complex types
     Record(Vec<(Symbol, Self)>),
-
-    // Function type
     Function(Rc<IrFunctionType>),
+}
+
+pub(crate) fn fmt_named<T: Display>(f: &mut fmt::Formatter<'_>, items: &[(Symbol, T)]) -> fmt::Result {
+    for (i, (name, ty)) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{name}: {ty}")?;
+    }
+    Ok(())
 }
 
 impl Display for IrType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IrType::Builtin(builtin_type) => write!(f, "Builtin.{}", builtin_type),
-            IrType::StandardLibrary(standard_library_type) => {
-                write!(f, "StandardLibrary.{}", standard_library_type)
+            IrType::Builtin(b) => write!(f, "Builtin.{b}"),
+            IrType::Nil => f.write_str("Nil"),
+            IrType::Record(items) => {
+                f.write_str("{ ")?;
+                fmt_named(f, items)?;
+                f.write_str(" }")
             }
-            IrType::Array(ir_type) => write!(f, "{}[]", ir_type),
-            IrType::Nil => write!(f, "Nil"),
-            IrType::Record(items) => write!(
-                f,
-                "{{ {} }}",
-                items
-                    .iter()
-                    .map(|s| format!("{}: {}", s.0, s.1))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            IrType::Function(ir_function_type) => write!(f, "{}", ir_function_type.as_ref()),
-        }
-    }
-}
-
-impl Eq for IrType {}
-
-impl Hash for IrType {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            IrType::Builtin(b) => b.hash(state),
-            IrType::StandardLibrary(s) => s.hash(state),
-            IrType::Array(v) => v.hash(state),
-            IrType::Nil => "Nil".hash(state),
-            IrType::Record(c) => c.hash(state),
-            IrType::Function(f) => f.hash(state),
+            IrType::Function(ft) => write!(f, "{ft}"),
         }
     }
 }
@@ -87,48 +64,33 @@ impl IrFunctionType {
 }
 
 impl IrType {
-    pub fn from_type(item: &syntax::ty::TypeKind, type_store: &TypeStorage) -> Self {
+    pub fn from_type(item: &TypeKind, type_store: &TypeStorage) -> Self {
         match item {
-            syntax::ty::TypeKind::Builtin(b) => Self::Builtin(b.clone()),
-            syntax::ty::TypeKind::StandardLibrary(s) => Self::StandardLibrary(s.clone()),
-            syntax::ty::TypeKind::Array(v) => {
-                Self::Array(Rc::new(IrType::from_type(type_store.get(*v), type_store)))
-            }
-            syntax::ty::TypeKind::Nil => Self::Nil,
-            syntax::ty::TypeKind::CompositeDefinition(composite_type) => Self::Record(
-                composite_type
-                    .borrow()
+            TypeKind::Builtin(b) => Self::Builtin(b.clone()),
+            TypeKind::Nil => Self::Nil,
+            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => Self::Record(
+                def.borrow()
                     .fields
                     .iter()
-                    .map(|f| (f.0, IrType::from_type(f.1.get_kind(type_store), type_store)))
-                    .collect::<Vec<(Symbol, IrType)>>(),
+                    .map(|(name, ty, _)| {
+                        (*name, IrType::from_type(ty.get_kind(type_store), type_store))
+                    })
+                    .collect(),
             ),
-            syntax::ty::TypeKind::CompositeInstance(composite_type) => Self::Record(
-                composite_type
-                    .borrow()
-                    .fields
-                    .iter()
-                    .map(|f| (f.0, IrType::from_type(f.1.get_kind(type_store), type_store)))
-                    .collect::<Vec<(Symbol, IrType)>>(),
-            ),
-            syntax::ty::TypeKind::Function(function_type) => Self::Function(Rc::new(
-                IrFunctionType::from_fn(function_type.as_ref(), type_store),
-            )),
-            syntax::ty::TypeKind::Tuple(tuple) => Self::Record(
+            TypeKind::Function(ft) => Self::Function(Rc::new(IrFunctionType::from_fn(ft, type_store))),
+            TypeKind::Tuple(tuple) => Self::Record(
                 tuple
                     .iter()
                     .enumerate()
                     .map(|(i, ty)| {
                         (
-                            Symbol::intern(format!("{}", i).as_str()),
+                            Symbol::intern(&i.to_string()),
                             IrType::from_type(type_store.get(*ty), type_store),
                         )
                     })
-                    .collect::<Vec<_>>(),
+                    .collect(),
             ),
-            i => {
-                unreachable!("{} should be resolved before IR generation", i)
-            }
+            i => unreachable!("{i} should be resolved before IR generation"),
         }
     }
 }
@@ -142,21 +104,17 @@ pub struct IrPrototype {
     pub is_extern: bool,
 }
 
-impl fmt::Display for IrPrototype {
+impl Display for IrPrototype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let args = self
-            .args
-            .iter()
-            .map(|(s, t)| format!("{}: {}", s, t))
-            .collect::<Vec<_>>()
-            .join(", ");
         if self.is_pub {
-            write!(f, "pub ")?;
+            f.write_str("pub ")?;
         }
         if self.is_extern {
-            write!(f, "extern ")?;
+            f.write_str("extern ")?;
         }
-        write!(f, "fn {}({}) -> {}", self.name, args, self.ty)
+        write!(f, "fn {}(", self.name)?;
+        fmt_named(f, &self.args)?;
+        write!(f, ") -> {}", self.ty)
     }
 }
 
@@ -165,14 +123,14 @@ pub struct IrGlobalVarWrapper(pub Symbol, pub IrType);
 
 impl IrGlobalVarWrapper {
     pub fn from_global(item: syntax::ast::GlobalDecl, type_store: &TypeStorage) -> Self {
-        IrGlobalVarWrapper(
+        Self(
             item.0,
             IrType::from_type(item.1.get_kind(type_store), type_store),
         )
     }
 }
 
-impl fmt::Display for IrGlobalVarWrapper {
+impl Display for IrGlobalVarWrapper {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "let {}: {}", self.0.as_str(), self.1)
     }
@@ -182,53 +140,32 @@ pub struct IrFunction<Ir> {
     builder: IrBuilder<Ir>,
     prototype: IrPrototype,
     name: Symbol,
-    sealed: bool,
 }
 
-impl<Ir: fmt::Display> fmt::Display for IrFunction<Ir> {
+impl<Ir: Display> Display for IrFunction<Ir> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.builder.get_num_blocks() == 0 {
             write!(f, "{}", self.prototype)
         } else {
-            write!(
-                f,
-                "{} {{
-{}\n}}",
-                self.prototype, self.builder
-            )
+            write!(f, "{} {{\n{}\n}}", self.prototype, self.builder)
         }
     }
 }
 
-impl fmt::Display for IrFunctionType {
+impl Display for IrFunctionType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let params = self
-            .params
-            .iter()
-            .map(|p| format!("{}: {}", p.0, p.1))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        write!(f, "{} -> {}", params, self.return_type)
+        fmt_named(f, &self.params)?;
+        write!(f, " -> {}", self.return_type)
     }
 }
 
-impl<Ir: fmt::Display> IrFunction<Ir> {
+impl<Ir: Display> IrFunction<Ir> {
     pub fn new(prototype: IrPrototype, file_id: FileId) -> Self {
         Self {
             builder: IrBuilder::<Ir>::new(file_id),
             name: Symbol::intern("function").fresh(),
-            sealed: false,
             prototype,
         }
-    }
-
-    pub fn seal_function(&mut self) {
-        self.sealed = true;
-    }
-
-    pub fn is_function_sealed(&self) -> bool {
-        self.sealed
     }
 
     pub fn get_builder(&mut self) -> &mut IrBuilder<Ir> {
@@ -243,27 +180,23 @@ pub struct GlobalBuilder<Ir> {
     file_id: FileId,
 }
 
-impl<Ir: fmt::Display> fmt::Display for GlobalBuilder<Ir> {
+impl<Ir: Display> Display for GlobalBuilder<Ir> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "GLOBAL VARS")?;
-
         for var in &self.global_vars {
-            writeln!(f, "{}", var)?;
+            writeln!(f, "{var}")?;
         }
-
         writeln!(f, "FUNCTIONS")?;
-
         let mut functions: Vec<_> = self.functions.values().collect();
-        functions.sort_by_key(|f| f.name.as_str());
+        functions.sort_by_key(|func| func.name.as_str());
         for func in functions {
-            writeln!(f, "{}", func)?;
+            writeln!(f, "{func}")?;
         }
-
         Ok(())
     }
 }
 
-impl<Ir: fmt::Display> GlobalBuilder<Ir> {
+impl<Ir: Display> GlobalBuilder<Ir> {
     pub fn new(file_id: FileId) -> Self {
         Self {
             pos: None,
@@ -273,81 +206,31 @@ impl<Ir: fmt::Display> GlobalBuilder<Ir> {
         }
     }
 
-    pub fn get_function(
-        &self,
-        function: IrFunctionRef,
-    ) -> Result<&IrFunction<Ir>, Located<IRError>> {
-        if let Some(function) = self.functions.get(&function) {
-            Ok(function)
-        } else {
-            Err(Located::new(
-                IRError::InvalidIR {
-                    message: "Function does not exist!".to_string(),
-                },
-                SimpleSpan::new(0, 0, self.file_id),
-            ))
-        }
-    }
-
-    fn get_function_mut(
-        &mut self,
-        function: IrFunctionRef,
-    ) -> Result<&mut IrFunction<Ir>, Located<IRError>> {
-        if let Some(function) = self.functions.get_mut(&function) {
-            Ok(function)
-        } else {
-            Err(Located::new(
-                IRError::InvalidIR {
-                    message: "Function does not exist!".to_string(),
-                },
-                SimpleSpan::new(0, 0, self.file_id),
-            ))
-        }
-    }
-
     pub fn get_current_builder(&mut self) -> Result<&mut IrBuilder<Ir>, Located<IRError>> {
         Ok(self
             .pos
             .and_then(|p| self.functions.get_mut(&p))
             .ok_or_else(|| {
-                Located::new(
-                    IRError::InvalidIR {
-                        message: "No current function to get builder".to_string(),
-                    },
+                invalid_ir(
                     SimpleSpan::new(0, 0, self.file_id),
+                    "No current function to get builder",
                 )
             })?
             .get_builder())
     }
 
-    pub fn current_function(&self) -> Option<IrFunctionRef> {
-        self.pos
-    }
-
     pub fn create_function(&mut self, prototype: IrPrototype) -> IrFunctionRef {
         let function = IrFunction::<Ir>::new(prototype, self.file_id);
-
-        let function_name = function.name;
-
-        self.functions.insert(function.name, function);
-
-        function_name
+        let name = function.name;
+        self.functions.insert(name, function);
+        name
     }
 
     pub fn switch_to_function(&mut self, function: IrFunctionRef) {
         self.pos = Some(function);
     }
 
-    pub fn seal_function(&mut self, function: IrFunctionRef) -> Result<(), Located<IRError>> {
-        self.get_function_mut(function)?.seal_function();
-        Ok(())
-    }
-
     pub fn declare_global_var(&mut self, global_var: IrGlobalVarWrapper) {
         self.global_vars.push(global_var);
-    }
-
-    pub fn export(&mut self) -> Vec<IrFunction<Ir>> {
-        self.functions.drain().map(|f| f.1).collect()
     }
 }

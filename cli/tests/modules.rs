@@ -1,19 +1,9 @@
+mod common;
+use common::project;
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
 };
-
-fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, contents) in files {
-        let path = dir.path().join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-    let main = dir.path().join("main.rl");
-    (dir, main)
-}
 
 fn analyze(main: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cli"))

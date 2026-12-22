@@ -9,4 +9,3 @@ edition = "2024"
 syntax = { path = "../syntax" }
 symbols = { path = "../symbols" }
 errors = { path = "../errors" }
-ariadne = "0.5.1"

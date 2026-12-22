@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(target_os = "linux")]
 use std::{
     fs,
@@ -90,8 +92,6 @@ fn file_errors_and_early_return_cleanup_are_observable_without_a_c_fixture() {
 
 #[test]
 fn file_storage_cannot_be_forged_or_extracted() {
-    use std::{fs, process::Command};
-
     for (source, diagnostic) in [
         (
             r#"let x = new File {};"#,
@@ -110,23 +110,12 @@ fn file_storage_cannot_be_forged_or_extracted() {
             "File storage is private",
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.rl"), source).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .current_dir(dir.path())
-            .args(["--analyze-only", "main.rl"])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(1), "{source}: {stderr}");
-        assert!(stderr.contains(diagnostic), "{source}: {stderr}");
+        common::assert_error(source, diagnostic);
     }
 }
 
 #[test]
 fn imported_modules_cannot_see_file_internals_or_raw_stdio() {
-    use std::{fs, process::Command};
-
     for (source, diagnostic) in [
         (
             "pub fn bad(file: File) { let x = file.handle; }",
@@ -145,14 +134,8 @@ fn imported_modules_cannot_see_file_internals_or_raw_stdio() {
             "Builtin is private",
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.rl"), "import {bad} from lib;").unwrap();
-        fs::write(dir.path().join("lib.rl"), source).unwrap();
-        let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-            .current_dir(dir.path())
-            .args(["--analyze-only", "main.rl"])
-            .output()
-            .unwrap();
+        let (dir, _) = common::project(&[("main.rl", "import {bad} from lib;"), ("lib.rl", source)]);
+        let result = common::run_cli(dir.path(), &["--analyze-only", "main.rl"]);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(1), "{source}: {stderr}");
         assert!(stderr.contains(diagnostic), "{source}: {stderr}");
@@ -162,21 +145,9 @@ fn imported_modules_cannot_see_file_internals_or_raw_stdio() {
 
 #[test]
 fn a_user_io_filename_cannot_impersonate_the_bundled_library() {
-    use std::{fs, process::Command};
-
-    let dir = tempfile::tempdir().unwrap();
     let source = "<std/io.rl>";
-    fs::create_dir(dir.path().join("<std")).unwrap();
-    fs::write(
-        dir.path().join(source),
-        "fn bad(file: File) { let x = file.handle; }",
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .args(["--analyze-only", source])
-        .output()
-        .unwrap();
+    let (dir, _) = common::project(&[(source, "fn bad(file: File) { let x = file.handle; }")]);
+    let result = common::run_cli(dir.path(), &["--analyze-only", source]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("File storage is private"), "{stderr}");

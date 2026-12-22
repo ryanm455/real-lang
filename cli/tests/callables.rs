@@ -56,21 +56,8 @@ fn function_values_reject_wrong_shapes_consumption_and_captures() {
         "fn f(consuming x: Int) -> Int { ret x; } let g = f;",
         "Function values require borrowed parameters and an owned result",
     );
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("main.rl"),
+    common::assert_compile_error(
         "fn outer() { let x = 5; fn inner() -> Int { ret x; } let f = inner; }",
-    )
-    .unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .args(["main.rl", "-o", "program"])
-        .output()
-        .unwrap();
-    let errors = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(result.status.code(), Some(1), "{errors}");
-    assert!(
-        errors.contains("Capturing functions cannot be used as function values yet"),
-        "{errors}"
+        "Capturing functions cannot be used as function values yet",
     );
 }

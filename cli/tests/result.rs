@@ -65,11 +65,7 @@ fn unique_result_payload_cannot_escape_a_borrow() {
 #[test]
 #[cfg(target_os = "linux")]
 fn runtime_traps_do_not_become_result_errors() {
-    use std::{fs, os::unix::process::ExitStatusExt, process::Command};
-
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("main.rl"),
+    assert_trap(
         r#"
 fn unsafeFirst(items: Array<Int>) -> Result<Int, String> {
     ret Result.ok(items[0]);
@@ -77,24 +73,5 @@ fn unsafeFirst(items: Array<Int>) -> Result<Int, String> {
 let empty: Array<Int> = [];
 print(match unsafeFirst(empty) {ok(n) => "value", err(e) => "recovered"});
 "#,
-    )
-    .unwrap();
-
-    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .args(["main.rl", "-o", "program"])
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
     );
-
-    let run = Command::new(dir.path().join("program"))
-        .current_dir(dir.path())
-        .output()
-        .unwrap();
-    assert!(matches!(run.status.signal(), Some(4 | 5)), "{run:?}");
-    assert!(run.stdout.is_empty(), "{run:?}");
 }

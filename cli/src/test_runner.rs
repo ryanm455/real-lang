@@ -75,24 +75,10 @@ fn discover(root: &Path, filter: Option<&str>) -> io::Result<Vec<Case>> {
 }
 
 fn build(source: &Path, executable: &Path, project: Option<&Project>) -> Result<(), String> {
-    let result = match project {
-        Some(project) => cli::compile_project_file(source, project, "none", false, false, false),
-        None => cli::compile_file(source, "none", false, false, false),
-    };
-    let compiler = result
+    let compiler = cli::compile(source, project, "none", false, false, false)
         .map_err(cli::diagnostics)?
         .ok_or_else(|| "Compiler did not produce a native program".to_string())?;
-    let output = package_file(compiler, executable, &[], false)
-        .map_err(|error| format!("Linker could not run: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Linker exited with {}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        ))
-    }
+    package_file(compiler, executable, &[], false)
 }
 
 enum Outcome {
@@ -113,7 +99,7 @@ fn run_case(
     };
     let executable = scratch
         .path()
-        .join(if cfg!(windows) { "test.exe" } else { "test" });
+        .join(format!("test{}", std::env::consts::EXE_SUFFIX));
     if let Err(error) = build_case(&case.source, &executable) {
         return Outcome::BuildFailed(error);
     }
@@ -133,20 +119,14 @@ fn package_context(options: &Options) -> Result<(PathBuf, Option<Project>), Stri
         return Err("Specify either --root or --manifest-path, not both".to_string());
     }
     if let Some(manifest) = &options.manifest_path {
-        let manifest = manifest
-            .canonicalize()
-            .map_err(|error| format!("{}: {error}", manifest.display()))?;
-        let root = manifest
-            .parent()
-            .ok_or_else(|| "Package manifest has no parent directory".to_string())?;
-        let project = cli::packages::open(&manifest, options.locked)?;
-        return Ok((root.to_path_buf(), Some(project)));
+        let project = cli::packages::open(manifest, options.locked)?;
+        return Ok((project.root_dir().to_path_buf(), Some(project)));
     }
     let root = options.root.as_deref().unwrap_or(Path::new("."));
     let root = root
         .canonicalize()
         .map_err(|error| format!("{}: {error}", root.display()))?;
-    let manifest = root.join("real.json");
+    let manifest = root.join(cli::packages::MANIFEST);
     let project = match fs::metadata(&manifest) {
         Ok(_) => Some(cli::packages::open(&manifest, options.locked)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

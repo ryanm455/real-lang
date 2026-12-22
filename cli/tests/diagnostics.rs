@@ -1,16 +1,10 @@
-use std::{
-    fs,
-    path::Path,
-    process::{Command, Output},
-};
+mod common;
+use common::run_cli;
+use std::{fs, path::Path, process::Output};
 
 fn analyse(dir: &Path, source: &str) -> Output {
     fs::write(dir.join("main.rl"), source).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir)
-        .args(["--analyze-only", "main.rl"])
-        .output()
-        .unwrap()
+    run_cli(dir, &["--analyze-only", "main.rl"])
 }
 
 #[test]
@@ -92,11 +86,7 @@ fn unusable_ir_output_path_reports_a_write_error() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("main.rl"), "let n = 1;").unwrap();
     fs::create_dir(dir.path().join("output.ll")).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_cli"))
-        .current_dir(dir.path())
-        .args(["main.rl", "--emit-ir", "-o", "output"])
-        .output()
-        .unwrap();
+    let result = run_cli(dir.path(), &["main.rl", "--emit-ir", "-o", "output"]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("Cannot write IR to output.ll"), "{stderr}");
@@ -105,7 +95,7 @@ fn unusable_ir_output_path_reports_a_write_error() {
 #[test]
 #[cfg(target_os = "linux")]
 fn native_linker_accepts_non_utf8_output_paths() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
 
     let dir = tempfile::tempdir().unwrap();
     let out = OsStr::from_bytes(b"program-\xff");

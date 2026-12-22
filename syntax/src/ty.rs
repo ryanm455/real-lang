@@ -1,9 +1,19 @@
-// Invalid, Struct, ALias,  and in the future, Class will not make it to codegen stage
+// Invalid, Struct, Alias, and in the future, Class will not make it to codegen stage
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
+use std::rc::Rc;
 
 use errors::{FileId, SimpleSpan};
 use symbols::interner::Symbol;
 
-use crate::ast::{Function, Literal, Prototype, UncompiledProtocol};
+use crate::ast::{Prototype, UncompiledCompositeType, UncompiledProtocol};
+use crate::type_provider::TypeStorage;
+
+pub type TypeId = usize;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ProtocolType {
@@ -13,78 +23,43 @@ pub struct ProtocolType {
 }
 
 impl From<UncompiledProtocol> for ProtocolType {
-    fn from(uncompiled_protocol: UncompiledProtocol) -> Self {
-        let methods = uncompiled_protocol
+    fn from(protocol: UncompiledProtocol) -> Self {
+        let methods = protocol
             .methods
             .iter()
             .map(|p| Rc::new(p.borrow().function_type(None)))
             .collect();
 
         Self {
-            name: uncompiled_protocol.name,
-            associated_types: uncompiled_protocol.associated_types,
+            name: protocol.name,
+            associated_types: protocol.associated_types,
             methods,
         }
     }
 }
-use crate::ty;
-use crate::type_provider::TypeStorage;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::rc::Rc;
-
-pub type TypeId = usize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-/// Represents the compiler's fundamental primitive types, directly mapping to LLVM types.
-/// These are not directly exposed to the Real-Lang user.
+/// Compiler primitive types, not directly exposed to the Real-Lang user.
 pub enum BuiltinType {
-    Int(u32),   // e.g., Builtin.Int32, Builtin.Int64
-    Float(u32), // e.g., Builtin.Float32, Builtin.Float64
-    Bool,       // Builtin.Bool
-    RawPointer, // Builtin.RawPointer (e.g., for String data, Array buffers)
-    Void,       // For functions that return nothing
-}
-
-/// Represents types from the Real-Lang standard library (e.g., Int, Float, String, Array).
-/// These are Real-Lang structs that wrap Builtin types or manage complex data structures.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum StandardLibraryType {
-    Int(BuiltinType),   // Real-Lang's Int, wrapping a Builtin.Int
-    Float(BuiltinType), // Real-Lang's Float, wrapping a Builtin.Float
+    Int(u32),
+    Float(u32),
     Bool,
-    String, // Real-Lang's String type
-            // Add other standard library types here as needed (e.g., Array, Dictionary)
+    RawPointer,
+    Void,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeKind {
-    // Compiler primitive types
     Builtin(BuiltinType),
-    // Standard Library types (e.g., Int, Float, String)
-    StandardLibrary(StandardLibraryType),
-
-    // Existing types
-    Array(TypeId), // Array now holds TypeId directly
     Tuple(Vec<TypeId>),
-    Nil, // Represents the absence of a value, similar to Void for expressions
-
-    // Represents a literal whose concrete type has not yet been determined.
+    Nil,
     UnresolvedLiteral(LiteralType),
-
-    // Complex types
     CompositeDefinition(Rc<RefCell<CompositeType>>),
     CompositeInstance(Rc<RefCell<CompositeType>>),
     GenericInstance(TypeId, Vec<TypeId>),
     Protocol(Rc<RefCell<ProtocolType>>),
-
-    // Function type
     Function(Rc<FunctionType>),
     Callable(Vec<TypeId>, TypeId),
-
-    // Alias or invalid types
     Named(Symbol),
     Access(TypeId, Symbol),
     Unknown,
@@ -93,35 +68,18 @@ pub enum TypeKind {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum LiteralType {
-    Str,
     Int,
     Float,
     Bool,
-    Nil,
-}
-
-impl From<ty::Literal> for LiteralType {
-    fn from(value: ty::Literal) -> Self {
-        match value {
-            Literal::Str(_) => Self::Str,
-            Literal::Int(_) => Self::Int,
-            Literal::Float(_) => Self::Float,
-            Literal::Bool(_) => Self::Bool,
-            Literal::Nil => Self::Nil,
-        }
-    }
 }
 
 impl Hash for TypeKind {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(self).hash(state);
         match self {
             Self::Builtin(b) => b.hash(state),
-            Self::StandardLibrary(s) => s.hash(state),
-            Self::Array(inner) => inner.hash(state),
             Self::Tuple(inner) => inner.hash(state),
-            Self::Nil => "Nil".hash(state),
-            Self::CompositeDefinition(c) => c.borrow().hash(state),
-            Self::CompositeInstance(c) => c.borrow().hash(state),
+            Self::CompositeDefinition(c) | Self::CompositeInstance(c) => c.borrow().hash(state),
             Self::GenericInstance(base, args) => {
                 base.hash(state);
                 args.hash(state);
@@ -136,15 +94,60 @@ impl Hash for TypeKind {
                 obj.hash(state);
                 field.hash(state);
             }
-            Self::Unknown => "Unknown".hash(state),
-            Self::Invalid => "Invalid".hash(state),
             Self::UnresolvedLiteral(lit) => lit.hash(state),
             Self::Protocol(p) => p.borrow().hash(state),
+            Self::Nil | Self::Unknown | Self::Invalid => {}
         }
     }
 }
 
 impl TypeKind {
+    pub fn composite(&self) -> Option<&Rc<RefCell<CompositeType>>> {
+        match self {
+            Self::CompositeDefinition(def) | Self::CompositeInstance(def) => Some(def),
+            _ => None,
+        }
+    }
+
+    pub fn for_each_child(&self, mut f: impl FnMut(TypeId)) {
+        match self {
+            Self::Access(id, _) => f(*id),
+            Self::Tuple(ids) => ids.iter().copied().for_each(f),
+            Self::GenericInstance(base, args) => {
+                f(*base);
+                args.iter().copied().for_each(f);
+            }
+            Self::Callable(params, ret) => {
+                params.iter().copied().for_each(&mut f);
+                f(*ret);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn try_map_children<E>(
+        &self,
+        mut f: impl FnMut(TypeId) -> Result<TypeId, E>,
+    ) -> Result<Option<Self>, E> {
+        Ok(Some(match self {
+            Self::Access(id, field) => Self::Access(f(*id)?, *field),
+            Self::Tuple(ids) => Self::Tuple(ids.iter().copied().map(f).collect::<Result<_, _>>()?),
+            Self::GenericInstance(base, args) => Self::GenericInstance(
+                f(*base)?,
+                args.iter().copied().map(f).collect::<Result<_, _>>()?,
+            ),
+            Self::Callable(params, ret) => Self::Callable(
+                params
+                    .iter()
+                    .copied()
+                    .map(&mut f)
+                    .collect::<Result<_, _>>()?,
+                f(*ret)?,
+            ),
+            _ => return Ok(None),
+        }))
+    }
+
     pub fn signature(&self, span: SimpleSpan) -> Option<Rc<FunctionType>> {
         match self {
             Self::Function(def) => Some(def.clone()),
@@ -166,21 +169,9 @@ impl TypeKind {
             _ => None,
         }
     }
-
-    pub fn is_composite_instance(&self) -> bool {
-        matches!(self, TypeKind::CompositeInstance(_))
-    }
-
-    pub fn or<'a>(&'a self, other: &'a Self) -> &'a Self {
-        if *self == Self::Invalid || *self == Self::Unknown {
-            other
-        } else {
-            self
-        }
-    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Type {
     id: TypeId,
     pub span: SimpleSpan,
@@ -207,8 +198,8 @@ impl Type {
     }
 }
 
-impl From<crate::ast::UncompiledCompositeType> for CompositeType {
-    fn from(ast_composite_type: crate::ast::UncompiledCompositeType) -> Self {
+impl From<UncompiledCompositeType> for CompositeType {
+    fn from(ast_composite_type: UncompiledCompositeType) -> Self {
         CompositeType {
             cases: ast_composite_type.cases.clone(),
             name: ast_composite_type.name,
@@ -218,7 +209,6 @@ impl From<crate::ast::UncompiledCompositeType> for CompositeType {
                 .then_some(ast_composite_type),
             fields: Vec::new(),
             methods: Vec::new(),
-            parent: None,
             types: HashMap::new(),
             conformances: Vec::new(),
         }
@@ -233,9 +223,8 @@ pub struct CompositeType {
     pub fields: Vec<(Symbol, Type, bool)>,
     pub methods: Vec<(Symbol, Rc<FunctionType>)>,
     pub types: HashMap<Symbol, Type>,
-    pub parent: Option<Rc<Self>>,
     pub conformances: Vec<Rc<RefCell<ProtocolType>>>,
-    pub template: Option<crate::ast::UncompiledCompositeType>,
+    pub template: Option<UncompiledCompositeType>,
 }
 
 impl CompositeType {
@@ -300,12 +289,8 @@ impl Hash for FunctionType {
     }
 }
 
-pub trait ConvertFunctionType {
-    fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType;
-}
-
-impl ConvertFunctionType for Prototype {
-    fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
+impl Prototype {
+    pub fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
         FunctionType {
             modes: self.modes.clone(),
             borrows_result: false,
@@ -320,133 +305,72 @@ impl ConvertFunctionType for Prototype {
     }
 }
 
-impl ConvertFunctionType for Function {
-    fn function_type(&self, parent: Option<Rc<RefCell<CompositeType>>>) -> FunctionType {
-        self.prototype.function_type(parent)
-    }
-}
-
-impl std::fmt::Display for BuiltinType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BuiltinType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BuiltinType::Int(size) => write!(f, "Int{}", size),
-            BuiltinType::Float(size) => write!(f, "Float{}", size),
-            BuiltinType::Bool => write!(f, "Bool"),
-            BuiltinType::RawPointer => write!(f, "RawPointer"),
-            BuiltinType::Void => write!(f, "Void"),
+            BuiltinType::Int(size) => write!(f, "Int{size}"),
+            BuiltinType::Float(size) => write!(f, "Float{size}"),
+            BuiltinType::Bool => f.write_str("Bool"),
+            BuiltinType::RawPointer => f.write_str("RawPointer"),
+            BuiltinType::Void => f.write_str("Void"),
         }
     }
 }
 
-impl std::fmt::Display for StandardLibraryType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StandardLibraryType::Int(b) => write!(f, "Int.{}", b),
-            StandardLibraryType::Float(b) => write!(f, "Float.{}", b),
-            StandardLibraryType::String => write!(f, "String"),
-            StandardLibraryType::Bool => write!(f, "Bool"),
-        }
-    }
-}
-
-impl std::fmt::Display for Type {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // This will only print the TypeId, not the resolved TypeKind
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Type(id: {})", self.id)
     }
 }
 
-impl fmt::Debug for Type {
+impl fmt::Display for FunctionType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Type")
-            .field("id", &self.id)
-            .field("span", &self.span)
-            .finish()
+        f.write_str("fn(")?;
+        for (i, (s, t)) in self.params.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{s}: {t}")?;
+        }
+        write!(f, ") -> {}", self.return_type)
     }
 }
 
-impl std::fmt::Display for FunctionType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let params: Vec<String> = self
-            .params
-            .iter()
-            .map(|(s, t)| format!("{}: {}", s, t))
-            .collect();
-        write!(f, "fn({}) -> {}", params.join(", "), self.return_type)
+fn fmt_type_ids(f: &mut fmt::Formatter<'_>, ids: &[TypeId]) -> fmt::Result {
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "TypeId({id})")?;
     }
+    Ok(())
 }
 
-// For TypeKind, it's more complex. We can't resolve TypeIds here.
-// So, for Array(TypeId) or Access(TypeId, Symbol), we'll just print the TypeId.
-impl std::fmt::Display for TypeKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TypeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Builtin(b) => write!(f, "Builtin.{}", b),
-            Self::StandardLibrary(s) => write!(f, "StandardLibrary.{}", s),
-            Self::Array(inner_id) => write!(f, "Array<TypeId({})>", inner_id),
-            Self::Tuple(inner_ids) => write!(
-                f,
-                "({})",
-                inner_ids
-                    .iter()
-                    .map(|id| format!("TypeId({})", id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Nil => write!(f, "Nil"),
+            Self::Builtin(b) => write!(f, "Builtin.{b}"),
+            Self::Tuple(ids) => {
+                f.write_str("(")?;
+                fmt_type_ids(f, ids)?;
+                f.write_str(")")
+            }
+            Self::Nil => f.write_str("Nil"),
             Self::CompositeDefinition(c) => write!(f, "Struct {}", c.borrow().name),
             Self::CompositeInstance(c) => write!(f, "StructInstance {}", c.borrow().name),
-            Self::GenericInstance(base, args) => write!(
-                f,
-                "TypeId({})<{}>",
-                base,
-                args.iter()
-                    .map(|id| format!("TypeId({})", id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::Function(func) => {
-                write!(f, "{}", func)
+            Self::GenericInstance(base, args) => {
+                write!(f, "TypeId({base})<")?;
+                fmt_type_ids(f, args)?;
+                f.write_str(">")
             }
-            Self::Callable(..) => write!(f, "function value"),
-            Self::Named(s) => write!(f, "{}", s),
-            Self::Access(obj_id, field) => write!(f, "TypeId({}).{}", obj_id, field),
-            Self::Unknown => write!(f, "Unknown"),
-            Self::Invalid => write!(f, "Invalid"),
-            Self::UnresolvedLiteral(lit) => write!(f, "UnresolvedLiteral({:?})", lit),
+            Self::Function(func) => write!(f, "{func}"),
+            Self::Callable(..) => f.write_str("function value"),
+            Self::Named(s) => write!(f, "{s}"),
+            Self::Access(obj_id, field) => write!(f, "TypeId({obj_id}).{field}"),
+            Self::Unknown => f.write_str("Unknown"),
+            Self::Invalid => f.write_str("Invalid"),
+            Self::UnresolvedLiteral(lit) => write!(f, "UnresolvedLiteral({lit:?})"),
             Self::Protocol(p) => write!(f, "Protocol {}", p.borrow().name),
-        }
-    }
-}
-
-impl fmt::Debug for TypeKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Similar to Display, but using debug formatting for internal types
-        match self {
-            Self::Builtin(b) => f.debug_tuple("Builtin").field(b).finish(),
-            Self::StandardLibrary(s) => f.debug_tuple("StandardLibrary").field(s).finish(),
-            Self::Array(inner_id) => f.debug_tuple("Array").field(inner_id).finish(),
-            Self::Tuple(inner_ids) => f.debug_tuple("Tuple").field(inner_ids).finish(),
-            Self::Nil => write!(f, "Nil"),
-            Self::CompositeDefinition(c) => f.debug_tuple("CompositeDefinition").field(c).finish(),
-            Self::CompositeInstance(c) => f.debug_tuple("CompositeInstance").field(c).finish(),
-            Self::GenericInstance(base, args) => f
-                .debug_tuple("GenericInstance")
-                .field(base)
-                .field(args)
-                .finish(),
-            Self::Function(func) => f.debug_tuple("Function").field(func).finish(),
-            Self::Callable(params, ret) => {
-                f.debug_tuple("Callable").field(params).field(ret).finish()
-            }
-            Self::Named(s) => f.debug_tuple("Named").field(s).finish(),
-            Self::Access(obj_id, field) => {
-                f.debug_tuple("Access").field(obj_id).field(field).finish()
-            }
-            Self::Unknown => write!(f, "Unknown"),
-            Self::Invalid => write!(f, "Invalid"),
-            Self::UnresolvedLiteral(lit) => write!(f, "UnresolvedLiteral({:?})", lit),
-            Self::Protocol(p) => f.debug_tuple("Protocol").field(p).finish(),
         }
     }
 }

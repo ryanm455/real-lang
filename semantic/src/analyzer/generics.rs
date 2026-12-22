@@ -4,12 +4,11 @@ use syntax::type_provider::ValueSemantics;
 fn definitely_returns(stmt: &Stmt) -> bool {
     match &stmt.kind {
         StmtKind::Return(_) => true,
-        StmtKind::If {
-            body,
-            r#else: Some(other),
-            ..
-        } => body.iter().any(definitely_returns) && definitely_returns(other),
-        StmtKind::Else(body) => body.iter().any(definitely_returns),
+        StmtKind::If { body, r#else, .. } => {
+            !r#else.is_empty()
+                && body.iter().any(definitely_returns)
+                && r#else.iter().any(definitely_returns)
+        }
         _ => false,
     }
 }
@@ -142,7 +141,6 @@ impl Analyzer {
             fields: Vec::new(),
             methods: Vec::new(),
             types: HashMap::new(),
-            parent: None,
             conformances: Vec::new(),
             template: None,
         }));
@@ -244,6 +242,23 @@ impl Analyzer {
         Symbol::intern(&format!("{name}<{arguments}>"))
     }
 
+    fn protocol_constraint_error(
+        &self,
+        parameter: Symbol,
+        arg: Type,
+        protocol: &str,
+        span: SimpleSpan,
+    ) -> Located<SemanticError> {
+        Located::new(
+            SemanticError::ProtocolConstraint {
+                actual: self.type_store.describe(arg.get_kind(&self.type_store)),
+                protocol: protocol.into(),
+                parameter: parameter.to_string(),
+            },
+            span,
+        )
+    }
+
     pub(super) fn check_copy_bound(
         &self,
         parameter: Symbol,
@@ -251,16 +266,10 @@ impl Analyzer {
         span: SimpleSpan,
     ) -> Result<(), Located<SemanticError>> {
         if self.type_store.is_copyable(arg) {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(self.protocol_constraint_error(parameter, arg, "Copyable", span))
         }
-        Err(Located::new(
-            SemanticError::ProtocolConstraint {
-                actual: self.type_store.describe(arg.get_kind(&self.type_store)),
-                protocol: "Copyable".into(),
-                parameter: parameter.to_string(),
-            },
-            span,
-        ))
     }
 
     pub(super) fn resolve_arguments(
@@ -316,14 +325,7 @@ impl Analyzer {
                 continue;
             }
             if !self.satisfies(arg, bound) {
-                return Err(Located::new(
-                    SemanticError::ProtocolConstraint {
-                        actual: self.type_store.describe(arg.get_kind(&self.type_store)),
-                        protocol: name.to_string(),
-                        parameter: parameter.to_string(),
-                    },
-                    span,
-                ));
+                return Err(self.protocol_constraint_error(parameter, arg, name.as_str(), span));
             }
         }
         for (member, constraints) in &bounds.associated {
@@ -463,25 +465,13 @@ impl Analyzer {
         let mut requirements = HashSet::new();
         for bound in &bounds.protocols {
             if let TypeKind::Named(name) = bound.get_kind(&self.type_store) {
-                let Some(ty) = self.symbol_table.lookup(name) else {
-                    self.errors.push(Located::new(
-                        SemanticError::ProtocolNotFound {
-                            name: name.to_string(),
-                        },
-                        bound.span,
-                    ));
-                    continue;
-                };
-                if !matches!(ty.get_kind(&self.type_store), TypeKind::Protocol(_)) {
-                    self.errors.push(Located::new(
-                        SemanticError::NotAProtocol {
-                            name: name.to_string(),
-                        },
-                        bound.span,
-                    ));
-                    continue;
+                match self.resolve_protocol(*name, bound.span) {
+                    Ok(ty) => self.type_store.set(bound.get_id(), ty.get_id()),
+                    Err(error) => {
+                        self.errors.push(error);
+                        continue;
+                    }
                 }
-                self.type_store.set(bound.get_id(), ty.get_id());
             }
             let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
                 self.errors.push(Located::new(
@@ -528,7 +518,12 @@ impl Analyzer {
         }
     }
 
-    fn infer_from(&mut self, pattern: Type, actual: Type, inferred: &mut HashMap<Symbol, Type>) {
+    pub(super) fn infer_from(
+        &mut self,
+        pattern: Type,
+        actual: Type,
+        inferred: &mut HashMap<Symbol, Type>,
+    ) {
         self.infer_pattern(pattern, actual, inferred, &mut HashSet::new());
     }
 
@@ -553,13 +548,9 @@ impl Analyzer {
                     .collect();
                 if let Some((id, target, scope)) = self.alias_pattern(name, &patterns) {
                     if aliases.insert(id) {
-                        let caller = scope.map(|scope| {
-                            std::mem::replace(&mut self.symbol_table, (*scope).clone())
+                        self.with_scope(scope.map(|s| (*s).clone()), |this| {
+                            this.infer_pattern(target, actual, inferred, aliases);
                         });
-                        self.infer_pattern(target, actual, inferred, aliases);
-                        if let Some(caller) = caller {
-                            self.symbol_table = caller;
-                        }
                         aliases.remove(&id);
                     }
                     return;
@@ -745,40 +736,26 @@ impl Analyzer {
         Some((id, self.function_templates.get(&id)?.clone()))
     }
 
-    pub(super) fn provide_call_context(&mut self, call: &mut CallExpr, target: Type) {
-        if call.generic_args.is_some() {
-            return;
+    pub(super) fn mentions_parameter(&self, id: TypeId, params: &[GenericParameter]) -> bool {
+        if let TypeKind::Named(name) = self.type_store.get(id) {
+            return params.iter().any(|(p, _)| p == name);
         }
-        let Some((_, template)) = self.call_template(call) else {
-            return;
-        };
-        let StmtKind::Fn(f) = template.kind else {
-            unreachable!()
-        };
-        let proto = &f.borrow().prototype;
-        let mut inferred = HashMap::new();
-        self.infer_from(proto.ty, target, &mut inferred);
-        call.generic_args = proto
-            .generic_params
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|(name, _)| inferred.get(name).map(|ty| self.argument_type(*ty)))
-            .collect();
+        let mut found = false;
+        self.type_store.get(id).for_each_child(|child| {
+            found |= self.mentions_parameter(child, params);
+        });
+        found
     }
 
-    fn mentions_parameter(&self, id: TypeId, params: &[GenericParameter]) -> bool {
-        match self.type_store.get(id) {
-            TypeKind::Named(name) => params.iter().any(|(p, _)| p == name),
-            TypeKind::GenericInstance(_, items) | TypeKind::Tuple(items) => {
-                items.iter().any(|id| self.mentions_parameter(*id, params))
-            }
-            TypeKind::Callable(items, ret) => {
-                self.mentions_parameter(*ret, params)
-                    || items.iter().any(|id| self.mentions_parameter(*id, params))
-            }
-            _ => false,
+    fn unresolved_parameter(&self, id: TypeId, params: &[GenericParameter], inferred: &HashMap<Symbol, Type>) -> bool {
+        if let TypeKind::Named(name) = self.type_store.get(id) {
+            return params.iter().any(|(p, _)| p == name) && !inferred.contains_key(name);
         }
+        let mut found = false;
+        self.type_store.get(id).for_each_child(|child| {
+            found |= self.unresolved_parameter(child, params, inferred);
+        });
+        found
     }
 
     // Return the arguments already analyzed for inference. The caller checks
@@ -848,7 +825,7 @@ impl Analyzer {
                 self.infer_from(proto.ty, expected, &mut inferred);
             }
             for (index, ((_, pattern), arg)) in proto.args.iter().zip(&mut call.args).enumerate() {
-                if !self.mentions_parameter(pattern.get_id(), params)
+                if !self.unresolved_parameter(pattern.get_id(), params, &inferred)
                     || matches!(arg.kind, ExprKind::Closure(_))
                 {
                     continue;
@@ -890,21 +867,15 @@ impl Analyzer {
                 if let TypeKind::Callable(inputs, output) =
                     concrete.get_kind(&self.type_store).clone()
                 {
-                    let mut closure = closure.borrow_mut();
                     let span = concrete.span;
-                    let mut supply = |slot: &mut Type, id| {
-                        if matches!(slot.get_kind(&self.type_store), TypeKind::Unknown)
-                            && !self.mentions_parameter(id, params)
-                        {
-                            let target = Type::new(id, span);
-                            self.resolve_type(&target, &None, resolving);
-                            *slot = self.argument_type(target);
+                    self.fill_closure_types(closure, &inputs, output, |this, id| {
+                        if this.mentions_parameter(id, params) {
+                            return None;
                         }
-                    };
-                    for ((_, ty), id) in closure.prototype.args.iter_mut().zip(inputs) {
-                        supply(ty, id);
-                    }
-                    supply(&mut closure.prototype.ty, output);
+                        let target = Type::new(id, span);
+                        this.resolve_type(&target, &None, resolving);
+                        Some(this.argument_type(target))
+                    });
                 }
                 self.analyze_expr(arg, resolving);
                 analyzed.insert(index);
@@ -943,7 +914,7 @@ impl Analyzer {
                 let mut f = f.borrow_mut();
                 f.prototype.name = name;
                 f.prototype.generic_params = None;
-                self.resolve_signature(&f.prototype, resolving);
+                self.resolve_signature(&f.prototype, &None, resolving);
                 let kind = TypeKind::Function(Rc::new(f.prototype.function_type(None)));
                 Type::new(self.type_store.add(kind), span)
             };

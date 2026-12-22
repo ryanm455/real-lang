@@ -3,11 +3,12 @@
 use errors::{Located, SemanticError, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{
-    BinOp, BinOpExpr, CallExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt,
-    StmtKind,
+    BinOp, BinOpExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt, StmtKind,
 };
 use syntax::ty::{BuiltinType, Type, TypeId, TypeKind};
 use syntax::type_provider::{TypeStorage, ValueSemantics};
+
+use crate::invalid;
 
 type Result<T> = std::result::Result<T, Located<SemanticError>>;
 
@@ -70,50 +71,20 @@ struct Ownership<'a> {
 }
 
 pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
-    let mut pass = Ownership {
-        store,
-        bindings: vec![],
-        captures: 0,
-        closure_captures: false,
-        loops: vec![],
-        flags: vec![],
-        loans: vec![],
-    };
+    let mut pass = Ownership::new(store);
     pass.block(ast)?;
     ast.splice(..0, pass.flags);
     Ok(())
 }
 
-fn invalid(span: SimpleSpan, message: impl Into<String>) -> Located<SemanticError> {
-    Located::new(
-        SemanticError::InvalidOperation {
-            message: message.into(),
-        },
-        span,
-    )
-}
-
 pub(super) fn closure_cleanup(value: Expr, store: &mut TypeStorage) -> Result<Vec<Stmt>> {
     let mut cleanup = Vec::new();
-    Ownership {
-        store,
-        bindings: Vec::new(),
-        captures: 0,
-        closure_captures: false,
-        loops: Vec::new(),
-        flags: Vec::new(),
-        loans: Vec::new(),
-    }
-    .drop_value(value, &mut cleanup)?;
+    Ownership::new(store).drop_value(value, &mut cleanup)?;
     Ok(cleanup)
 }
 
 fn variable(name: Symbol, ty: Type, span: SimpleSpan) -> Expr {
-    Expr {
-        kind: ExprKind::Variable(name),
-        ty,
-        span,
-    }
+    Expr::new(ExprKind::Variable(name), ty, span)
 }
 
 // Save a result before cleanup can invalidate its operands.
@@ -128,7 +99,19 @@ fn save(expr: &mut Expr, out: &mut Vec<Stmt>) {
     ));
 }
 
-impl Ownership<'_> {
+impl<'a> Ownership<'a> {
+    fn new(store: &'a mut TypeStorage) -> Self {
+        Self {
+            store,
+            bindings: Vec::new(),
+            captures: 0,
+            closure_captures: false,
+            loops: Vec::new(),
+            flags: Vec::new(),
+            loans: Vec::new(),
+        }
+    }
+
     fn owned(&self, ty: Type) -> bool {
         self.store.requires_drop(ty)
     }
@@ -195,7 +178,7 @@ impl Ownership<'_> {
             StmtKind::If {
                 cond,
                 body,
-                r#else: None,
+                r#else: Vec::new(),
             },
             span,
         ));
@@ -221,6 +204,12 @@ impl Ownership<'_> {
         )
     }
 
+    fn drop_fields_vec(&mut self, value: Expr, path: &mut Vec<TypeId>) -> Result<Vec<Expr>> {
+        let mut out = Vec::new();
+        self.drop_fields(value, &mut |e| out.push(e), path)?;
+        Ok(out)
+    }
+
     fn drop_fields(
         &mut self,
         value: Expr,
@@ -233,112 +222,95 @@ impl Ownership<'_> {
         if path.contains(&id) {
             return Err(invalid(span, "Recursive value has infinite size"));
         }
-        if matches!(value.ty.get_kind(self.store), TypeKind::Callable(..)) {
-            let nil = Type::new(self.store.add(TypeKind::Nil), span);
-            emit(Expr::new(ExprKind::DropClosure(Box::new(value)), nil, span));
-            return Ok(());
-        }
-        path.push(id);
-        // The payload slots overlap. Dispatch by tag before projecting any field.
-        if let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
-            value.ty.get_kind(self.store).clone()
-            && !def.borrow().cases.is_empty()
-        {
-            let nil = Type::new(self.store.add(TypeKind::Nil), span);
-            let mut arms = vec![];
-            let def = def.borrow();
-            for &case in &def.cases {
-                let mut cleanup = vec![];
-                let mut binding = None;
-                if let Some((_, ty, _)) = def.fields.iter().find(|(n, _, _)| *n == case)
-                    && self.owned(*ty)
-                {
-                    let local = case.fresh();
-                    binding = Some(local);
-                    self.drop_fields(variable(local, *ty, span), &mut |e| cleanup.push(e), path)?;
-                }
-                arms.push(MatchArm {
-                    case,
-                    binding,
-                    value: Expr::new(ExprKind::Literal(Literal::Nil), nil, span),
-                    cleanup,
-                });
+        match value.ty.get_kind(self.store).clone() {
+            TypeKind::Callable(..) => {
+                let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                emit(Expr::new(ExprKind::DropClosure(Box::new(value)), nil, span));
+                return Ok(());
             }
-            emit(Expr::new(
-                ExprKind::Match(MatchExpr {
-                    subject: Box::new(value),
-                    consuming: true,
-                    arms,
-                }),
-                nil,
-                span,
-            ));
-            path.pop();
-            return Ok(());
-        }
-        if matches!(value.ty.get_kind(self.store),
-            TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) if def.borrow().has_destructor())
-        {
-            let call = self.destructor(value.clone())?;
-            emit(call);
-        }
-        let children: Vec<_> = match value.ty.get_kind(self.store) {
-            TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d
-                .borrow()
-                .fields
-                .iter()
-                .map(|(name, ty, _)| (*name, *ty))
-                .collect(),
-            TypeKind::Tuple(items) => items
-                .iter()
-                .enumerate()
-                .map(|(index, id)| (Symbol::intern(&index.to_string()), Type::new(*id, span)))
-                .collect(),
-            _ => vec![],
-        };
-        for (name, ty) in children.into_iter().rev() {
-            if self.owned(ty) {
-                self.drop_fields(
-                    Expr {
-                        kind: ExprKind::Access(Box::new(value.clone()), name),
-                        ty,
+            TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
+                path.push(id);
+                let (cases, fields, has_destructor) = {
+                    let d = def.borrow();
+                    (
+                        d.cases.clone(),
+                        d.fields.iter().map(|(n, ty, _)| (*n, *ty)).collect::<Vec<_>>(),
+                        d.has_destructor(),
+                    )
+                };
+                if !cases.is_empty() {
+                    // The payload slots overlap. Dispatch by tag before projecting any field.
+                    let nil = Type::new(self.store.add(TypeKind::Nil), span);
+                    let mut arms = Vec::with_capacity(cases.len());
+                    for case in cases {
+                        let mut cleanup = vec![];
+                        let mut binding = None;
+                        if let Some(&(_, ty)) = fields.iter().find(|(n, _)| *n == case)
+                            && self.owned(ty)
+                        {
+                            let local = case.fresh();
+                            binding = Some(local);
+                            cleanup = self.drop_fields_vec(variable(local, ty, span), path)?;
+                        }
+                        arms.push(MatchArm {
+                            case,
+                            binding,
+                            value: Expr::new(ExprKind::Literal(Literal::Nil), nil, span),
+                            cleanup,
+                        });
+                    }
+                    emit(Expr::new(
+                        ExprKind::Match(MatchExpr {
+                            subject: Box::new(value),
+                            consuming: true,
+                            arms,
+                        }),
+                        nil,
                         span,
-                    },
-                    emit,
-                    path,
-                )?;
+                    ));
+                    path.pop();
+                    return Ok(());
+                }
+                if has_destructor {
+                    let call = crate::call_unary_method(
+                        self.store,
+                        value.ty,
+                        value.clone(),
+                        "drop",
+                        None,
+                        |_, span| invalid(span, "Missing destructor"),
+                    )?;
+                    emit(call);
+                }
+                for (name, ty) in fields.into_iter().rev() {
+                    if self.owned(ty) {
+                        self.drop_fields(
+                            Expr::new(ExprKind::Access(Box::new(value.clone()), name), ty, span),
+                            emit,
+                            path,
+                        )?;
+                    }
+                }
+                path.pop();
             }
+            TypeKind::Tuple(items) => {
+                path.push(id);
+                for (index, item_id) in items.into_iter().enumerate().rev() {
+                    let ty = Type::new(item_id, span);
+                    if self.owned(ty) {
+                        let field = Symbol::intern(&index.to_string());
+                        self.drop_fields(
+                            Expr::new(ExprKind::Access(Box::new(value.clone()), field), ty, span),
+                            emit,
+                            path,
+                        )?;
+                    }
+                }
+                path.pop();
+            }
+            _ => {}
         }
-        path.pop();
         Ok(())
-    }
-
-    fn destructor(&mut self, value: Expr) -> Result<Expr> {
-        let span = value.span;
-        let def = match value.ty.get_kind(self.store) {
-            TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) => d.borrow(),
-            _ => unreachable!(),
-        };
-        let name = Symbol::intern(&format!("{}_drop", def.name));
-        let method = def
-            .methods
-            .iter()
-            .find(|(n, f)| n.as_str() == "drop" && f.params.len() == 1)
-            .map(|(_, f)| f.clone())
-            .ok_or_else(|| invalid(span, "Missing destructor"))?;
-        drop(def);
-        let result = method.return_type;
-        let callee_ty = Type::new(self.store.add(TypeKind::Function(method)), span);
-        let call = CallExpr {
-            callee: Box::new(variable(name, callee_ty, span)),
-            generic_args: None,
-            args: vec![value],
-        };
-        Ok(Expr {
-            kind: ExprKind::Call(call),
-            ty: result,
-            span,
-        })
     }
 
     fn cleanup(&mut self, base: usize, out: &mut Vec<Stmt>) -> Result<()> {
@@ -352,8 +324,7 @@ impl Ownership<'_> {
     fn check_write(&self, target: &Expr) -> Result<()> {
         let mut current = target;
         while let ExprKind::Access(base, field) = &current.kind {
-            if let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
-                base.ty.get_kind(self.store)
+            if let Some(def) = base.ty.get_kind(self.store).composite()
                 && !def
                     .borrow()
                     .fields
@@ -449,12 +420,7 @@ impl Ownership<'_> {
         {
             self.expr(arg, true)?;
             let local = Symbol::intern("temporary").fresh();
-            let mut cleanup = vec![];
-            self.drop_fields(
-                variable(local, arg.ty, arg.span),
-                &mut |call| cleanup.push(call),
-                &mut vec![],
-            )?;
+            let cleanup = self.drop_fields_vec(variable(local, arg.ty, arg.span), &mut vec![])?;
             let value = std::mem::replace(arg, variable(local, arg.ty, arg.span));
             arg.kind = ExprKind::Temporary(Box::new(value), local, cleanup);
         } else {
@@ -502,13 +468,8 @@ impl Ownership<'_> {
             && semantics == ValueSemantics::Shared
         {
             self.expr(expr, false)?;
-            let source =
-                std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil));
-            expr.kind = ExprKind::Copy(Box::new(Expr {
-                kind: source,
-                ty: expr.ty,
-                span,
-            }));
+            let source = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil));
+            expr.kind = ExprKind::Copy(Box::new(Expr::new(source, expr.ty, span)));
             return Ok(());
         }
         if borrowed && owner && consume {
@@ -631,13 +592,13 @@ impl Ownership<'_> {
                 }
             }
             ExprKind::BinOp(op) => {
-                if matches!(op.op, BinOp::Assign) && self.owned(op.lhs.ty) {
-                    return Err(invalid(
-                        span,
-                        "Resource assignment must be a separate statement",
-                    ));
-                }
                 if matches!(op.op, BinOp::Assign) {
+                    if self.owned(op.lhs.ty) {
+                        return Err(invalid(
+                            span,
+                            "Resource assignment must be a separate statement",
+                        ));
+                    }
                     self.check_write(&op.lhs)?;
                     if let Some(place) = self.place(&op.lhs)
                         && self.loans.iter().any(|(loan, _)| place.overlaps(loan))
@@ -653,10 +614,6 @@ impl Ownership<'_> {
                 } else {
                     self.expr(&mut op.rhs, false)?;
                 }
-            }
-            ExprKind::Index(a, b) => {
-                self.expr(a, false)?;
-                self.expr(b, false)?;
             }
             ExprKind::UnaryOp(op) => self.expr(&mut op.rhs, false)?,
             ExprKind::Tuple(items) | ExprKind::Array(items) => {
@@ -722,12 +679,8 @@ impl Ownership<'_> {
             if arm.binding.is_some() {
                 let b = self.bindings.pop().unwrap();
                 if consume && self.owned(b.ty) && !matches!(b.state, OwnerState::Moved(_)) {
-                    let mut effects = vec![];
-                    self.drop_fields(
-                        variable(b.local, b.ty, span),
-                        &mut |e| effects.push(e),
-                        &mut vec![],
-                    )?;
+                    let effects =
+                        self.drop_fields_vec(variable(b.local, b.ty, span), &mut vec![])?;
                     if b.state.is_live() {
                         arm.cleanup.extend(effects);
                     } else {
@@ -808,18 +761,16 @@ impl Ownership<'_> {
 
     fn branch(&mut self, stmt: &mut Stmt) -> Result<bool> {
         let StmtKind::If { cond, body, r#else } = &mut stmt.kind else {
-            if let StmtKind::Else(body) = &mut stmt.kind {
-                return self.block(body);
-            }
-            return Err(invalid(stmt.span, "Invalid else branch"));
+            return Err(invalid(stmt.span, "Invalid branch"));
         };
         self.expr(cond, false)?;
         let before = self.bindings.clone();
         let then_returns = self.block(body)?;
         let then_state = std::mem::replace(&mut self.bindings, before);
-        let else_returns = match r#else {
-            Some(other) => self.branch(other)?,
-            None => false,
+        let else_returns = if r#else.is_empty() {
+            false
+        } else {
+            self.block(r#else)?
         };
         if else_returns {
             self.bindings = then_state;
@@ -929,15 +880,10 @@ impl Ownership<'_> {
             },
         ));
         let return_type = f.prototype.ty;
-        let mut function = Ownership {
-            store: self.store,
-            bindings,
-            captures: self.bindings.len(),
-            closure_captures,
-            loops: vec![],
-            flags: vec![],
-            loans: vec![],
-        };
+        let mut function = Ownership::new(self.store);
+        function.bindings = bindings;
+        function.captures = self.bindings.len();
+        function.closure_captures = closure_captures;
         for i in function.captures..function.bindings.len() {
             if !function.bindings[i].borrowed {
                 function.bindings[i].drop_flag = function.new_flag(function.bindings[i].ty, true);
@@ -1022,17 +968,14 @@ impl Ownership<'_> {
                     }
                 }
                 StmtKind::Break | StmtKind::Continue => {
-                    let keyword = if matches!(stmt.kind, StmtKind::Break) {
-                        "break"
-                    } else {
-                        "continue"
-                    };
+                    let is_break = matches!(stmt.kind, StmtKind::Break);
+                    let keyword = if is_break { "break" } else { "continue" };
                     let current = self
                         .loops
                         .last()
                         .ok_or_else(|| invalid(stmt.span, format!("{keyword} outside a loop")))?;
                     let depth = current.header.len();
-                    if matches!(stmt.kind, StmtKind::Continue) {
+                    if !is_break {
                         self.loop_back_edge(&current.header, stmt.span)?;
                     } else {
                         self.loops

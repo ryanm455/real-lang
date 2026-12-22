@@ -6,7 +6,6 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-ariadne = "0.5.1"
 symbols = { path = "../symbols" }
 lalrpop-util = { version = "0.21.0", default-features = false }
 logos = "0.14.0"

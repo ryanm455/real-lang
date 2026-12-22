@@ -52,15 +52,10 @@ impl FunctionTranslator<'_> {
             self.builder.switch_to_block(block);
             self.value_env.enter_scope();
             if let Some(local) = arm.binding {
-                let (_, offset, field) = layout
-                    .fields
-                    .iter()
-                    .find(|(n, _, _)| *n == arm.case)
-                    .unwrap();
-                let addr = self.builder.ins().iadd_imm(subject, i64::from(*offset));
+                let (offset, field) = layout.field(&arm.case, arm.value.span)?;
+                let addr = self.builder.ins().iadd_imm(subject, i64::from(offset));
                 let payload = self.read_at(addr, field);
-                let var = self.new_variable(local, self.builder.func.dfg.value_type(payload));
-                self.builder.def_var(var, payload);
+                self.define_local(local, payload);
             }
             let value = self.translate_expr(&arm.value)?;
             if let Some(slot) = slot {
