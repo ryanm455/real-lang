@@ -11,20 +11,6 @@ use syntax::{
 
 use crate::mir::*;
 
-pub fn is_builtin_name(name: &str) -> bool {
-    name.starts_with("Builtin_io_")
-        || name.starts_with("Builtin_int64_")
-        || name.starts_with("Builtin_bool_")
-        || name.starts_with("Builtin_float64_")
-        || matches!(
-            name,
-            "Builtin_int_to_byte"
-                | "Builtin_byte_to_int"
-                | "Builtin_write_byte"
-                | "Builtin_test_fail"
-        )
-}
-
 fn unsupported(span: SimpleSpan, msg: impl Into<String>) -> Diagnostic {
     Diagnostic::error(span, format!("Unsupported operation: {}", msg.into()))
 }
@@ -1001,17 +987,17 @@ impl Lowerer<'_> {
             None
         };
 
-        // Direct compiler builtins (numeric, stdio, write_byte, test_fail).
+        // Direct compiler intrinsics (numeric, stdio, write_byte, test_fail).
         if let Some(name) = func_name
-            && is_builtin_name(name.as_str())
+            && let Some(op) = Intrinsic::from_name(name.as_str())
         {
             let mut args = Vec::with_capacity(call.args.len());
             for arg in &call.args {
                 args.push(self.eval_call_operand(arg, &mut cleanups)?);
             }
-            self.emit(Inst::Builtin {
+            self.emit(Inst::Intrinsic {
                 dst: result,
-                name,
+                op,
                 args,
                 ret_ty,
                 span: call.callee.span,

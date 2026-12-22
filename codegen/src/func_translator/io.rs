@@ -130,41 +130,38 @@ impl FunctionTranslator<'_> {
         Ok(self.builder.block_params(done)[0])
     }
 
-    pub(super) fn io_builtin(
+    pub(super) fn io_intrinsic(
         &mut self,
-        name: &str,
+        op: ir::Intrinsic,
         arguments: &[Value],
         span: SimpleSpan,
     ) -> Result<Value, Diagnostic> {
-        match (name, arguments) {
-            ("Builtin_io_null", []) => Ok(self.null()),
-            ("Builtin_io_is_null", [stream]) => {
-                Ok(self.builder.ins().icmp_imm(IntCC::Equal, *stream, 0))
-            }
-            ("Builtin_io_open", [path, mode]) => {
+        use ir::Intrinsic::*;
+        match (op, arguments) {
+            (IoNull, []) => Ok(self.null()),
+            (IoIsNull, [stream]) => Ok(self.builder.ins().icmp_imm(IntCC::Equal, *stream, 0)),
+            (IoOpen, [path, mode]) => {
                 self.call_imported_val("fopen", &[*path, *mode], self.ptr_type, span)
             }
-            ("Builtin_io_stdin_byte", []) => {
+            (IoStdinByte, []) => {
                 let stream = self.std_stream(0, "stdin", "__stdinp", span)?;
                 self.read_stdio_byte(stream, span)
             }
-            ("Builtin_io_write_bytes", [stream, data, len]) => {
-                self.write_bytes(*stream, *data, *len, span)
-            }
-            ("Builtin_io_write_stdout", [data, len]) => {
+            (IoWriteBytes, [stream, data, len]) => self.write_bytes(*stream, *data, *len, span),
+            (IoWriteStdout, [data, len]) => {
                 let stream = self.std_stream(1, "stdout", "__stdoutp", span)?;
                 self.write_bytes(stream, *data, *len, span)
             }
-            ("Builtin_io_read_at", [stream, buf, offset, cap]) => {
+            (IoReadAt, [stream, buf, offset, cap]) => {
                 self.read_stdio_at(*stream, *buf, *offset, *cap, span)
             }
-            ("Builtin_io_close", [stream]) => {
+            (IoClose, [stream]) => {
                 let status = self.call_imported_val("fclose", &[*stream], types::I32, span)?;
                 Ok(self.builder.ins().icmp_imm(IntCC::Equal, status, 0))
             }
             _ => Err(unsupported(
                 span,
-                format!("Unsupported stdio operation {name}"),
+                format!("Unsupported stdio operation {op:?}"),
             )),
         }
     }

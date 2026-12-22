@@ -584,20 +584,20 @@ fn remap_inst(
                 span: *span,
             }
         }
-        Inst::Builtin {
+        Inst::Intrinsic {
             dst,
-            name,
+            op,
             args,
             ret_ty,
             span,
         } => {
             let args = args
                 .iter()
-                .map(|op| remap_op(op, local_map, mut_map, caller_locals, out))
+                .map(|a| remap_op(a, local_map, mut_map, caller_locals, out))
                 .collect();
-            Inst::Builtin {
+            Inst::Intrinsic {
                 dst: dst.map(map_dst),
-                name: *name,
+                op: *op,
                 args,
                 ret_ty: *ret_ty,
                 span: *span,

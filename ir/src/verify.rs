@@ -1,5 +1,5 @@
 //! Structural MIR verifier to catch lowering or optimization invariants early.
-use errors::{Diagnostic, SimpleSpan};
+use errors::Diagnostic;
 
 use crate::mir::*;
 
@@ -37,14 +37,6 @@ pub fn verify_function(func: &Function) -> Result<(), Diagnostic> {
             Ok(())
         }
     };
-    let check_op = |op: &Operand| match op {
-        Operand::Local(id) => check_local(*id),
-        _ => Ok(()),
-    };
-    let check_place = |place: &Place| match place.root {
-        PlaceRoot::Local(id) => check_local(id),
-        PlaceRoot::Global(..) => Ok(()),
-    };
 
     for &p in &func.params {
         check_local(p)?;
@@ -54,91 +46,32 @@ pub fn verify_function(func: &Function) -> Result<(), Diagnostic> {
             if let Some(dst) = inst.dst() {
                 check_local(dst)?;
             }
-            match inst {
-                Inst::Assign { src, .. }
-                | Inst::CopyValue { src, .. }
-                | Inst::UnaryOp { operand: src, .. }
-                | Inst::DropClosure { value: src, .. } => check_op(src)?,
-                Inst::ReadPlace { src, .. } => check_place(src)?,
-                Inst::WritePlace { dst, src } => {
-                    check_place(dst)?;
-                    check_op(src)?;
+            let mut bad = None;
+            inst.for_each_local_use(|id| {
+                if bad.is_none()
+                    && let Err(e) = check_local(id)
+                {
+                    bad = Some(e);
                 }
-                Inst::Record { fields, .. } => {
-                    for (_, op) in fields {
-                        check_op(op)?;
-                    }
-                }
-                Inst::EnumCase { payload, .. } => {
-                    if let Some(op) = payload {
-                        check_op(op)?;
-                    }
-                }
-                Inst::EnumPayload { subject, .. } => check_op(subject)?,
-                Inst::ArrayLit { items, .. }
-                | Inst::Builtin { args: items, .. }
-                | Inst::BufferOp { args: items, .. } => {
-                    for op in items {
-                        check_op(op)?;
-                    }
-                }
-                Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
-                Inst::MakeClosure {
-                    captures,
-                    stack_env,
-                    ..
-                } => {
-                    for op in captures {
-                        check_op(op)?;
-                    }
-                    if let Some(env) = stack_env {
-                        check_local(*env)?;
-                    }
-                }
-                Inst::Call { args, .. } => {
-                    for arg in args {
-                        match arg {
-                            CallArg::Val { op, .. } => check_op(op)?,
-                            CallArg::Mut(place) => check_place(place)?,
-                        }
-                    }
-                }
-                Inst::CallIndirect { callee, args, .. } => {
-                    check_op(callee)?;
-                    for arg in args {
-                        match arg {
-                            CallArg::Val { op, .. } => check_op(op)?,
-                            CallArg::Mut(place) => check_place(place)?,
-                        }
-                    }
-                }
+            });
+            if let Some(e) = bad {
+                return Err(e);
             }
         }
-        match &block.term {
-            Terminator::Jump(bb) => check_block(*bb)?,
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => {
-                check_op(cond)?;
-                check_block(*then_bb)?;
-                check_block(*else_bb)?;
+        let mut bad = None;
+        block.term.for_each_local_use(|id| {
+            if bad.is_none()
+                && let Err(e) = check_local(id)
+            {
+                bad = Some(e);
             }
-            Terminator::Switch { subject, arms, .. } => {
-                check_op(subject)?;
-                for &(_, bb) in arms {
-                    check_block(bb)?;
-                }
-            }
-            Terminator::Return(val) => {
-                if let Some(op) = val {
-                    check_op(op)?;
-                }
-            }
-            Terminator::Unreachable => {}
+        });
+        if let Some(e) = bad {
+            return Err(e);
+        }
+        for succ in block.term.successors() {
+            check_block(succ)?;
         }
     }
-    let _ = SimpleSpan::dummy(errors::FileId::new(""));
     Ok(())
 }

@@ -38,6 +38,10 @@ struct Args {
     #[clap(short, long)]
     emit_ir: bool,
 
+    /// Emit mid-end CFG MIR alongside compilation.
+    #[clap(long)]
+    emit_mir: bool,
+
     // Output file name (default: input file name without extension)
     #[clap(short, long, value_parser)]
     output: Option<PathBuf>,
@@ -209,6 +213,7 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         &args.opt_level,
         args.verbose,
         args.emit_ir,
+        args.emit_mir,
         args.parse_only,
         args.analyze_only,
     )
@@ -221,6 +226,15 @@ fn run(args: Args) -> Result<(), (i32, String)> {
                 (
                     1,
                     format!("Cannot write IR to {}: {err}", output_file.display()),
+                )
+            })?;
+        }
+        if let Some(mir) = compiler.emit_mir() {
+            let output_file = output_path.with_extension("mir");
+            fs::write(&output_file, mir).map_err(|err| {
+                (
+                    1,
+                    format!("Cannot write MIR to {}: {err}", output_file.display()),
                 )
             })?;
         }

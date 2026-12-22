@@ -22,12 +22,14 @@ fn to_diagnostics(errs: impl IntoIterator<Item = Diagnostic>, sources: SourceMap
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile(
     file_name: &Path,
     project: Option<&packages::Project>,
     opt_level: &str,
     verbose: bool,
     emit_ir: bool,
+    emit_mir: bool,
     parse_only: bool,
     analyze_only: bool,
 ) -> Result<Option<Compiler>, Diagnostics> {
@@ -60,9 +62,9 @@ pub fn compile(
 
     let program = ir::build(combined_ast, file, type_store, opt_level)
         .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
-    let mut compiler = Compiler::new(opt_level, verbose, emit_ir, file, program.store.clone());
+    let mut compiler = Compiler::new(opt_level, verbose, emit_ir, file);
     compiler
-        .compile_ir(&program)
+        .compile_ir(&program, emit_mir)
         .map_err(|err| to_diagnostics([err], sources_map))?;
     Ok(Some(compiler))
 }

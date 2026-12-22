@@ -7,7 +7,7 @@ use syntax::{
     type_provider::TypeStorage,
 };
 
-use crate::mir::*;
+use crate::{cfg, mir::*};
 
 pub fn run(program: &mut Program) {
     for func in &mut program.functions {
@@ -23,16 +23,6 @@ pub fn run(program: &mut Program) {
     }
 }
 
-fn is_scalar_wrapper(ty: Type, store: &TypeStorage) -> bool {
-    match ty.get_kind(store) {
-        TypeKind::Composite(def) => {
-            let d = def.borrow();
-            d.cases.is_empty() && d.fields.len() == 1 && is_primitive_scalar(d.fields[0].1, store)
-        }
-        _ => false,
-    }
-}
-
 fn is_primitive_scalar(ty: Type, store: &TypeStorage) -> bool {
     matches!(
         ty.get_kind(store),
@@ -43,6 +33,17 @@ fn is_primitive_scalar(ty: Type, store: &TypeStorage) -> bool {
                 | BuiltinType::Float(64)
                 | BuiltinType::RawPointer
         )
+    )
+}
+
+fn is_scalar_wrapper(ty: Type, store: &TypeStorage) -> bool {
+    matches!(
+        ty.get_kind(store),
+        TypeKind::Composite(def)
+            if {
+                let d = def.borrow();
+                d.cases.is_empty() && d.fields.len() == 1 && is_primitive_scalar(d.fields[0].1, store)
+            }
     )
 }
 
@@ -61,118 +62,60 @@ fn eval_unary(op: &UnaryOp, lit: &Literal) -> Option<Literal> {
     }
 }
 
-fn eval_builtin(name: &str, args: &[Option<&Literal>]) -> Option<Literal> {
-    match (name, args) {
-        ("Builtin_int64_add", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
+fn eval_intrinsic(op: Intrinsic, args: &[Option<&Literal>]) -> Option<Literal> {
+    use Intrinsic::*;
+    match (op, args) {
+        (IntAdd, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
             Some(Literal::Int(a.wrapping_add(*b)))
         }
-        ("Builtin_int64_sub", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
+        (IntSub, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
             Some(Literal::Int(a.wrapping_sub(*b)))
         }
-        ("Builtin_int64_mul", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
+        (IntMul, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
             Some(Literal::Int(a.wrapping_mul(*b)))
         }
-        ("Builtin_int64_div", [Some(Literal::Int(a)), Some(Literal::Int(b))])
+        (IntDiv, [Some(Literal::Int(a)), Some(Literal::Int(b))])
             if *b != 0 && !(*a == i64::MIN && *b == -1) =>
         {
             Some(Literal::Int(a / b))
         }
-        ("Builtin_int64_rem", [Some(Literal::Int(a)), Some(Literal::Int(b))])
+        (IntRem, [Some(Literal::Int(a)), Some(Literal::Int(b))])
             if *b != 0 && !(*a == i64::MIN && *b == -1) =>
         {
             Some(Literal::Int(a % b))
         }
-        ("Builtin_int64_and", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Int(a & b))
-        }
-        ("Builtin_int64_or", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Int(a | b))
-        }
-        ("Builtin_int64_xor", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Int(a ^ b))
-        }
-        ("Builtin_int64_shl", [Some(Literal::Int(a)), Some(Literal::Int(b))])
-            if (0..64).contains(b) =>
-        {
+        (IntAnd, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Int(a & b)),
+        (IntOr, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Int(a | b)),
+        (IntXor, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Int(a ^ b)),
+        (IntShl, [Some(Literal::Int(a)), Some(Literal::Int(b))]) if (0..64).contains(b) => {
             Some(Literal::Int(a.wrapping_shl(*b as u32)))
         }
-        ("Builtin_int64_shr", [Some(Literal::Int(a)), Some(Literal::Int(b))])
-            if (0..64).contains(b) =>
-        {
+        (IntShr, [Some(Literal::Int(a)), Some(Literal::Int(b))]) if (0..64).contains(b) => {
             Some(Literal::Int(a.wrapping_shr(*b as u32)))
         }
-        ("Builtin_int64_not", [Some(Literal::Int(a))]) => Some(Literal::Int(!a)),
-        ("Builtin_int64_eq", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Bool(a == b))
-        }
-        (
-            "Builtin_int64_ne" | "Builtin_int64_neq",
-            [Some(Literal::Int(a)), Some(Literal::Int(b))],
-        ) => Some(Literal::Bool(a != b)),
-        ("Builtin_int64_lt", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Bool(a < b))
-        }
-        ("Builtin_int64_gt", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Bool(a > b))
-        }
-        ("Builtin_int64_le", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Bool(a <= b))
-        }
-        ("Builtin_int64_ge", [Some(Literal::Int(a)), Some(Literal::Int(b))]) => {
-            Some(Literal::Bool(a >= b))
-        }
-        ("Builtin_bool_eq", [Some(Literal::Bool(a)), Some(Literal::Bool(b))]) => {
-            Some(Literal::Bool(a == b))
-        }
-        (
-            "Builtin_bool_ne" | "Builtin_bool_neq",
-            [Some(Literal::Bool(a)), Some(Literal::Bool(b))],
-        ) => Some(Literal::Bool(a != b)),
+        (IntNot, [Some(Literal::Int(a))]) => Some(Literal::Int(!a)),
+        (IntEq, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a == b)),
+        (IntNe, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a != b)),
+        (IntLt, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a < b)),
+        (IntGt, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a > b)),
+        (IntLe, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a <= b)),
+        (IntGe, [Some(Literal::Int(a)), Some(Literal::Int(b))]) => Some(Literal::Bool(a >= b)),
+        (BoolEq, [Some(Literal::Bool(a)), Some(Literal::Bool(b))]) => Some(Literal::Bool(a == b)),
+        (BoolNe, [Some(Literal::Bool(a)), Some(Literal::Bool(b))]) => Some(Literal::Bool(a != b)),
         _ => None,
     }
 }
 
 fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
     let mut changed = false;
+    let writes = cfg::write_counts(func);
 
-    // Count writes to each local across the entire function to identify single-def SSA locals.
-    let mut writes = vec![0u32; func.locals.len()];
-    for &p in &func.params {
-        writes[p.index()] += 1;
-    }
-    for block in &func.blocks {
-        for inst in &block.insts {
-            if let Some(dst) = inst.dst() {
-                writes[dst.index()] += 1;
-            }
-            match inst {
-                Inst::WritePlace { dst, .. } => {
-                    if let PlaceRoot::Local(id) = dst.root {
-                        writes[id.index()] += 2;
-                    }
-                }
-                Inst::Call { args, .. } | Inst::CallIndirect { args, .. } => {
-                    for arg in args {
-                        if let CallArg::Mut(place) = arg
-                            && let PlaceRoot::Local(id) = place.root
-                        {
-                            writes[id.index()] += 2;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Collect single-def constants, scalar copies, and single-def enum tags.
     let mut consts: HashMap<LocalId, (Literal, Type)> = HashMap::new();
     let mut aliases: HashMap<LocalId, LocalId> = HashMap::new();
     let mut enum_cases: HashMap<LocalId, symbols::interner::Symbol> = HashMap::new();
 
     for block in &mut func.blocks {
         for inst in &mut block.insts {
-            // Fold BufferOp::NeedsDrop unconditionally!
             if let Inst::BufferOp {
                 dst: Some(dst),
                 op: BufferOp::NeedsDrop,
@@ -241,25 +184,19 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
         }
     }
 
-    // Resolve alias chains transitively.
     let resolve_local = |mut id: LocalId| -> Result<LocalId, (Literal, Type)> {
         for _ in 0..16 {
             if let Some(c) = consts.get(&id) {
                 return Err(c.clone());
             }
-            if let Some(&next) = aliases.get(&id) {
-                if next == id {
-                    break;
-                }
-                id = next;
-            } else {
-                break;
+            match aliases.get(&id) {
+                Some(&next) if next != id => id = next,
+                _ => break,
             }
         }
-        if let Some(c) = consts.get(&id) {
-            Err(c.clone())
-        } else {
-            Ok(id)
+        match consts.get(&id) {
+            Some(c) => Err(c.clone()),
+            None => Ok(id),
         }
     };
 
@@ -267,8 +204,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
         if let Operand::Local(id) = *op {
             match resolve_local(id) {
                 Err((lit, _)) => {
-                    let ty = locals[id.index()].ty;
-                    *op = Operand::Const(lit, ty);
+                    *op = Operand::Const(lit, locals[id.index()].ty);
                     return true;
                 }
                 Ok(target) if target != id => {
@@ -284,88 +220,28 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
     let locals = &func.locals;
     for block in &mut func.blocks {
         for inst in &mut block.insts {
-            match inst {
-                Inst::Assign { src, .. }
-                | Inst::CopyValue { src, .. }
-                | Inst::UnaryOp { operand: src, .. }
-                | Inst::DropClosure { value: src, .. }
-                | Inst::EnumPayload { subject: src, .. } => {
-                    changed |= rewrite_op(src, locals);
-                }
-                Inst::WritePlace { src, .. } => {
-                    changed |= rewrite_op(src, locals);
-                }
-                Inst::ReadPlace { dst, src, .. }
-                    if src.fields.len() == 1 && is_scalar_wrapper(src.root_ty(locals), store) =>
-                {
-                    if let PlaceRoot::Local(base) = src.root {
-                        match resolve_local(base) {
-                            Err((lit, _)) => {
-                                let dst = *dst;
-                                let ty = locals[dst.index()].ty;
-                                *inst = Inst::Assign {
-                                    dst,
-                                    src: Operand::Const(lit, ty),
-                                    snapshot: false,
-                                };
-                                changed = true;
-                                continue;
-                            }
-                            Ok(target) => {
-                                let dst = *dst;
-                                *inst = Inst::Assign {
-                                    dst,
-                                    src: Operand::Local(target),
-                                    snapshot: false,
-                                };
-                                changed = true;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                Inst::ReadPlace { .. } => {}
-                Inst::Record { fields, .. } => {
-                    for (_, op) in fields {
-                        changed |= rewrite_op(op, locals);
-                    }
-                }
-                Inst::EnumCase { payload, .. } => {
-                    if let Some(op) = payload {
-                        changed |= rewrite_op(op, locals);
-                    }
-                }
-                Inst::ArrayLit { items, .. }
-                | Inst::Builtin { args: items, .. }
-                | Inst::BufferOp { args: items, .. } => {
-                    for op in items {
-                        changed |= rewrite_op(op, locals);
-                    }
-                }
-                Inst::MakeClosure { captures, .. } => {
-                    for op in captures {
-                        changed |= rewrite_op(op, locals);
-                    }
-                }
-                Inst::Call { args, .. } => {
-                    for arg in args {
-                        if let CallArg::Val { op, .. } = arg {
-                            changed |= rewrite_op(op, locals);
-                        }
-                    }
-                }
-                Inst::CallIndirect { callee, args, .. } => {
-                    changed |= rewrite_op(callee, locals);
-                    for arg in args {
-                        if let CallArg::Val { op, .. } = arg {
-                            changed |= rewrite_op(op, locals);
-                        }
-                    }
-                }
-                Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+            // Unwrap scalar wrapper ReadPlace into Assign before general operand rewriting.
+            if let Inst::ReadPlace { dst, src, .. } = inst
+                && src.fields.len() == 1
+                && is_scalar_wrapper(src.root_ty(locals), store)
+                && let PlaceRoot::Local(base) = src.root
+            {
+                let dst = *dst;
+                let replacement = match resolve_local(base) {
+                    Err((lit, _)) => Operand::Const(lit, locals[dst.index()].ty),
+                    Ok(target) => Operand::Local(target),
+                };
+                *inst = Inst::Assign {
+                    dst,
+                    src: replacement,
+                    snapshot: false,
+                };
+                changed = true;
+                continue;
             }
 
-            // Constant-fold unary and numeric builtin ops.
+            inst.for_each_operand_mut(|op| changed |= rewrite_op(op, locals));
+
             match inst {
                 Inst::UnaryOp {
                     dst,
@@ -382,21 +258,21 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
                         changed = true;
                     }
                 }
-                Inst::Builtin {
+                Inst::Intrinsic {
                     dst: Some(dst),
-                    name,
+                    op,
                     args,
                     ret_ty,
                     ..
                 } => {
                     let lits: Vec<Option<&Literal>> = args
                         .iter()
-                        .map(|op| match op {
+                        .map(|o| match o {
                             Operand::Const(lit, _) => Some(lit),
                             _ => None,
                         })
                         .collect();
-                    if let Some(folded) = eval_builtin(name.as_str(), &lits) {
+                    if let Some(folded) = eval_intrinsic(*op, &lits) {
                         *inst = Inst::Assign {
                             dst: *dst,
                             src: Operand::Const(folded, *ret_ty),
@@ -420,14 +296,16 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
             }
         }
 
-        // Rewrite and fold terminators.
+        block
+            .term
+            .for_each_operand_mut(|op| changed |= rewrite_op(op, locals));
+
         match &mut block.term {
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                changed |= rewrite_op(cond, locals);
                 if *then_bb == *else_bb {
                     block.term = Terminator::Jump(*then_bb);
                     changed = true;
@@ -438,7 +316,6 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
                 }
             }
             Terminator::Switch { subject, arms, .. } => {
-                changed |= rewrite_op(subject, locals);
                 if let Operand::Local(id) = subject
                     && let Some(case) = enum_cases.get(id)
                     && let Some(&(_, target)) = arms.iter().find(|(c, _)| c == case)
@@ -447,10 +324,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
                     changed = true;
                 }
             }
-            Terminator::Return(Some(op)) => {
-                changed |= rewrite_op(op, locals);
-            }
-            Terminator::Jump(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+            _ => {}
         }
     }
 
@@ -482,43 +356,24 @@ fn simplify_cfg(func: &mut Function) -> bool {
         bb
     };
     for bb in &mut func.blocks {
-        match &mut bb.term {
-            Terminator::Jump(t) => {
-                let r = resolve_bb(*t);
-                if r != *t {
-                    *t = r;
-                    changed = true;
-                }
+        bb.term.for_each_successor_mut(|t| {
+            let r = resolve_bb(*t);
+            if r != *t {
+                *t = r;
+                changed = true;
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                let rt = resolve_bb(*then_bb);
-                let re = resolve_bb(*else_bb);
-                if rt != *then_bb || re != *else_bb {
-                    *then_bb = rt;
-                    *else_bb = re;
-                    changed = true;
-                }
-                if *then_bb == *else_bb {
-                    bb.term = Terminator::Jump(*then_bb);
-                    changed = true;
-                }
-            }
-            Terminator::Switch { arms, .. } => {
-                for (_, target) in arms {
-                    let r = resolve_bb(*target);
-                    if r != *target {
-                        *target = r;
-                        changed = true;
-                    }
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
+        });
+        if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = bb.term
+            && then_bb == else_bb
+        {
+            bb.term = Terminator::Jump(then_bb);
+            changed = true;
         }
     }
 
-    // 2. Compute reachability from bb0.
+    // 2. Reachability from bb0.
     let mut reachable = vec![false; func.blocks.len()];
     let mut queue = VecDeque::new();
     reachable[0] = true;
@@ -532,14 +387,13 @@ fn simplify_cfg(func: &mut Function) -> bool {
         }
     }
 
-    // 3. Merge single-predecessor jump targets (A -> B where pred(B) == {A} and B != 0).
+    // 3. Merge linear single-predecessor jump chains.
     let mut pred_count = vec![0u32; func.blocks.len()];
     for (i, bb) in func.blocks.iter().enumerate() {
-        if !reachable[i] {
-            continue;
-        }
-        for succ in bb.term.successors() {
-            pred_count[succ.index()] += 1;
+        if reachable[i] {
+            for succ in bb.term.successors() {
+                pred_count[succ.index()] += 1;
+            }
         }
     }
     for i in 0..func.blocks.len() {
@@ -560,7 +414,7 @@ fn simplify_cfg(func: &mut Function) -> bool {
         }
     }
 
-    // 4. Compact unreachable blocks out of `func.blocks`.
+    // 4. Compact unreachable blocks.
     if reachable.iter().any(|&r| !r) {
         let mut remap = vec![BlockId(0); func.blocks.len()];
         let mut new_blocks = Vec::with_capacity(func.blocks.len());
@@ -571,21 +425,7 @@ fn simplify_cfg(func: &mut Function) -> bool {
             }
         }
         for bb in &mut new_blocks {
-            match &mut bb.term {
-                Terminator::Jump(t) => *t = remap[t.index()],
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    *then_bb = remap[then_bb.index()];
-                    *else_bb = remap[else_bb.index()];
-                }
-                Terminator::Switch { arms, .. } => {
-                    for (_, t) in arms {
-                        *t = remap[t.index()];
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            bb.term.for_each_successor_mut(|t| *t = remap[t.index()]);
         }
         func.blocks = new_blocks;
         changed = true;
@@ -596,95 +436,22 @@ fn simplify_cfg(func: &mut Function) -> bool {
 
 fn eliminate_dead_insts(func: &mut Function) -> bool {
     let mut used = HashSet::new();
-    let mark_op = |op: &Operand, used: &mut HashSet<LocalId>| {
-        if let Operand::Local(id) = op {
-            used.insert(*id);
-        }
-    };
-    let mark_place = |place: &Place, used: &mut HashSet<LocalId>| {
-        if let PlaceRoot::Local(id) = place.root {
-            used.insert(id);
-        }
-    };
-
     for bb in &func.blocks {
         for inst in &bb.insts {
-            match inst {
-                Inst::Assign { src, .. }
-                | Inst::CopyValue { src, .. }
-                | Inst::UnaryOp { operand: src, .. }
-                | Inst::DropClosure { value: src, .. }
-                | Inst::EnumPayload { subject: src, .. } => mark_op(src, &mut used),
-                Inst::ReadPlace { src, .. } => mark_place(src, &mut used),
-                Inst::WritePlace { dst, src } => {
-                    mark_place(dst, &mut used);
-                    mark_op(src, &mut used);
-                }
-                Inst::Record { fields, .. } => {
-                    for (_, op) in fields {
-                        mark_op(op, &mut used);
-                    }
-                }
-                Inst::EnumCase { payload, .. } => {
-                    if let Some(op) = payload {
-                        mark_op(op, &mut used);
-                    }
-                }
-                Inst::ArrayLit { items, .. }
-                | Inst::Builtin { args: items, .. }
-                | Inst::BufferOp { args: items, .. } => {
-                    for op in items {
-                        mark_op(op, &mut used);
-                    }
-                }
-                Inst::MakeClosure {
-                    captures,
-                    stack_env,
-                    ..
-                } => {
-                    for op in captures {
-                        mark_op(op, &mut used);
-                    }
-                    if let Some(env) = stack_env {
-                        used.insert(*env);
-                    }
-                }
-                Inst::Call { args, .. } => {
-                    for arg in args {
-                        match arg {
-                            CallArg::Val { op, .. } => mark_op(op, &mut used),
-                            CallArg::Mut(place) => mark_place(place, &mut used),
-                        }
-                    }
-                }
-                Inst::CallIndirect { callee, args, .. } => {
-                    mark_op(callee, &mut used);
-                    for arg in args {
-                        match arg {
-                            CallArg::Val { op, .. } => mark_op(op, &mut used),
-                            CallArg::Mut(place) => mark_place(place, &mut used),
-                        }
-                    }
-                }
-                Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
-            }
+            inst.for_each_local_use(|id| {
+                used.insert(id);
+            });
         }
-        match &bb.term {
-            Terminator::Branch { cond, .. } => mark_op(cond, &mut used),
-            Terminator::Switch { subject, .. } => mark_op(subject, &mut used),
-            Terminator::Return(Some(op)) => mark_op(op, &mut used),
-            _ => {}
-        }
+        bb.term.for_each_local_use(|id| {
+            used.insert(id);
+        });
     }
 
     let mut changed = false;
     for bb in &mut func.blocks {
         let before = bb.insts.len();
         bb.insts.retain(|inst| {
-            if inst.has_side_effects() {
-                return true;
-            }
-            inst.dst().is_some_and(|dst| used.contains(&dst))
+            inst.has_side_effects() || inst.dst().is_some_and(|d| used.contains(&d))
         });
         if bb.insts.len() != before {
             changed = true;

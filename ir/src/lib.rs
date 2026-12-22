@@ -1,4 +1,5 @@
 //! Mid-end typed CFG IR, verifier, lowering, and optimization pipeline.
+pub mod cfg;
 pub mod lower;
 pub mod mir;
 pub mod opt;
@@ -7,7 +8,7 @@ pub mod verify;
 use errors::{Diagnostic, FileId};
 use syntax::{ast::Stmt, type_provider::TypeStorage};
 
-pub use lower::{is_builtin_name, lower_program};
+pub use lower::lower_program;
 pub use mir::*;
 pub use opt::OptLevel;
 pub use verify::{verify_function, verify_program};
@@ -259,9 +260,9 @@ mod tests {
             ],
             blocks: vec![Block {
                 insts: vec![
-                    Inst::Builtin {
+                    Inst::Intrinsic {
                         dst: Some(LocalId(1)),
-                        name: Symbol::intern("Builtin_int64_add"),
+                        op: Intrinsic::IntAdd,
                         args: vec![
                             Operand::Local(LocalId(0)),
                             Operand::Const(Literal::Int(1), i64_ty),

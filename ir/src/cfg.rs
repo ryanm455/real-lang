@@ -1,0 +1,140 @@
+//! Shared CFG analyses (predecessors, dominators, natural loops, and local write counts).
+use std::collections::{HashSet, VecDeque};
+
+use crate::mir::*;
+
+pub fn predecessors(func: &Function) -> Vec<Vec<usize>> {
+    let mut preds = vec![Vec::new(); func.blocks.len()];
+    for (i, bb) in func.blocks.iter().enumerate() {
+        for succ in bb.term.successors() {
+            preds[succ.index()].push(i);
+        }
+    }
+    preds
+}
+
+/// Bitmatrix dominators: `doms[b][a]` is true iff `a` dominates `b`.
+pub fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<bool>> {
+    let mut doms = vec![vec![true; n]; n];
+    if n == 0 {
+        return doms;
+    }
+    doms[0] = vec![false; n];
+    doms[0][0] = true;
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut new_dom = vec![true; n];
+            for &p in &preds[b] {
+                for i in 0..n {
+                    new_dom[i] &= doms[p][i];
+                }
+            }
+            new_dom[b] = true;
+            if new_dom != doms[b] {
+                doms[b] = new_dom;
+                changed = true;
+            }
+        }
+    }
+    doms
+}
+
+pub fn dominates(doms: &[Vec<bool>], a: usize, b: usize) -> bool {
+    doms[b][a]
+}
+
+/// Immediate dominator of each reachable block (`idom[0] = None`).
+pub fn immediate_dominators(doms: &[Vec<bool>]) -> Vec<Option<usize>> {
+    let n = doms.len();
+    let mut idom = vec![None; n];
+    for b in 1..n {
+        // The immediate dominator is the unique strict dominator `d` dominated by all other strict dominators of `b`.
+        let strict: Vec<usize> = (0..n).filter(|&d| d != b && doms[b][d]).collect();
+        idom[b] = strict
+            .iter()
+            .copied()
+            .find(|&d| strict.iter().all(|&other| doms[d][other]));
+    }
+    idom
+}
+
+/// Count writes per local (values `>= 2` indicate mutated / non-SSA locals).
+pub fn write_counts(func: &Function) -> Vec<u32> {
+    let mut writes = vec![0u32; func.locals.len()];
+    for &p in &func.params {
+        writes[p.index()] += 1;
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(dst) = inst.dst() {
+                writes[dst.index()] += 1;
+            }
+            inst.for_each_place(|place, is_mut| {
+                if is_mut && let PlaceRoot::Local(id) = place.root {
+                    writes[id.index()] += 2;
+                }
+            });
+        }
+    }
+    writes
+}
+
+/// Natural loop discovered from back-edges `latch -> header` where `header` dominates `latch`.
+pub struct NaturalLoop {
+    pub header: usize,
+    pub pre_entries: Vec<usize>,
+    pub latches: Vec<usize>,
+    pub blocks: HashSet<usize>,
+}
+
+pub fn natural_loops(
+    func: &Function,
+    preds: &[Vec<usize>],
+    doms: &[Vec<bool>],
+) -> Vec<NaturalLoop> {
+    let n = func.blocks.len();
+    let mut loops = Vec::new();
+    for header in 0..n {
+        let latches: Vec<usize> = preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| dominates(doms, header, p))
+            .collect();
+        if latches.is_empty() {
+            continue;
+        }
+        let pre_entries: Vec<usize> = preds[header]
+            .iter()
+            .copied()
+            .filter(|&p| !dominates(doms, header, p))
+            .collect();
+        let mut blocks = HashSet::new();
+        blocks.insert(header);
+        let mut work = VecDeque::new();
+        for &latch in &latches {
+            if blocks.insert(latch) {
+                work.push_back(latch);
+            }
+        }
+        while let Some(b) = work.pop_front() {
+            for &p in &preds[b] {
+                if blocks.insert(p) {
+                    work.push_back(p);
+                }
+            }
+        }
+        loops.push(NaturalLoop {
+            header,
+            pre_entries,
+            latches,
+            blocks,
+        });
+    }
+    loops
+}

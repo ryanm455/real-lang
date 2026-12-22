@@ -17,12 +17,7 @@ fn optimize_function(func: &mut Function) -> bool {
     let mut changed = false;
 
     // Build predecessor lists so we can propagate proven-unique pointers into single-pred blocks.
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
-    for (i, bb) in func.blocks.iter().enumerate() {
-        for succ in bb.term.successors() {
-            preds[succ.index()].push(i);
-        }
-    }
+    let preds = crate::cfg::predecessors(func);
 
     // Track pointers proven unique at the end of each block (and via IsUnique true-branch).
     let mut out_unique: Vec<HashSet<LocalId>> = vec![HashSet::new(); func.blocks.len()];

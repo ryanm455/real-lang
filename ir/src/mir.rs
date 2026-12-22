@@ -39,12 +39,164 @@ impl fmt::Display for BlockId {
     }
 }
 
+/// Typed compiler intrinsics replacing stringly-typed `Builtin_*` dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Intrinsic {
+    // 64-bit integer arithmetic & bitwise
+    IntAdd,
+    IntSub,
+    IntMul,
+    IntDiv,
+    IntRem,
+    IntAnd,
+    IntOr,
+    IntXor,
+    IntShl,
+    IntShr,
+    IntNot,
+    // 64-bit integer & bool comparisons
+    IntEq,
+    IntNe,
+    IntLt,
+    IntGt,
+    IntLe,
+    IntGe,
+    BoolEq,
+    BoolNe,
+    // 64-bit float arithmetic, comparisons, and math
+    FloatAdd,
+    FloatSub,
+    FloatMul,
+    FloatDiv,
+    FloatEq,
+    FloatNe,
+    FloatLt,
+    FloatGt,
+    FloatLe,
+    FloatGe,
+    FloatAbs,
+    FloatSqrt,
+    FloatFloor,
+    FloatCeil,
+    FloatNearest,
+    FloatTrunc,
+    // Conversions
+    IntToByte,
+    ByteToInt,
+    IntToFloat,
+    FloatToInt,
+    // Stdio & runtime
+    IoNull,
+    IoIsNull,
+    IoOpen,
+    IoStdinByte,
+    IoWriteBytes,
+    IoWriteStdout,
+    IoReadAt,
+    IoClose,
+    WriteByte,
+    TestFail,
+}
+
+impl Intrinsic {
+    pub fn from_name(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix("Builtin_")?;
+        Some(match rest {
+            "int64_add" => Self::IntAdd,
+            "int64_sub" => Self::IntSub,
+            "int64_mul" => Self::IntMul,
+            "int64_div" => Self::IntDiv,
+            "int64_rem" => Self::IntRem,
+            "int64_and" => Self::IntAnd,
+            "int64_or" => Self::IntOr,
+            "int64_xor" => Self::IntXor,
+            "int64_shl" => Self::IntShl,
+            "int64_shr" => Self::IntShr,
+            "int64_not" => Self::IntNot,
+            "int64_eq" => Self::IntEq,
+            "int64_ne" | "int64_neq" => Self::IntNe,
+            "int64_lt" => Self::IntLt,
+            "int64_gt" => Self::IntGt,
+            "int64_le" => Self::IntLe,
+            "int64_ge" => Self::IntGe,
+            "bool_eq" => Self::BoolEq,
+            "bool_ne" | "bool_neq" => Self::BoolNe,
+            "float64_add" => Self::FloatAdd,
+            "float64_sub" => Self::FloatSub,
+            "float64_mul" => Self::FloatMul,
+            "float64_div" => Self::FloatDiv,
+            "float64_eq" => Self::FloatEq,
+            "float64_ne" | "float64_neq" => Self::FloatNe,
+            "float64_lt" => Self::FloatLt,
+            "float64_gt" => Self::FloatGt,
+            "float64_le" => Self::FloatLe,
+            "float64_ge" => Self::FloatGe,
+            "float64_abs" => Self::FloatAbs,
+            "float64_sqrt" => Self::FloatSqrt,
+            "float64_floor" => Self::FloatFloor,
+            "float64_ceil" => Self::FloatCeil,
+            "float64_nearest" => Self::FloatNearest,
+            "float64_trunc" => Self::FloatTrunc,
+            "int_to_byte" => Self::IntToByte,
+            "byte_to_int" => Self::ByteToInt,
+            "int64_to_float64" => Self::IntToFloat,
+            "float64_to_int64" => Self::FloatToInt,
+            "io_null" => Self::IoNull,
+            "io_is_null" => Self::IoIsNull,
+            "io_open" => Self::IoOpen,
+            "io_stdin_byte" => Self::IoStdinByte,
+            "io_write_bytes" => Self::IoWriteBytes,
+            "io_write_stdout" => Self::IoWriteStdout,
+            "io_read_at" => Self::IoReadAt,
+            "io_close" => Self::IoClose,
+            "write_byte" => Self::WriteByte,
+            "test_fail" => Self::TestFail,
+            _ => return None,
+        })
+    }
+
+    pub fn has_side_effects(self) -> bool {
+        matches!(
+            self,
+            Self::IntDiv
+                | Self::IntRem
+                | Self::IntShl
+                | Self::IntShr
+                | Self::FloatToInt
+                | Self::IoOpen
+                | Self::IoStdinByte
+                | Self::IoWriteBytes
+                | Self::IoWriteStdout
+                | Self::IoReadAt
+                | Self::IoClose
+                | Self::WriteByte
+                | Self::TestFail
+        )
+    }
+
+    pub fn is_pure(self) -> bool {
+        !self.has_side_effects()
+    }
+}
+
 pub struct Program {
     pub globals: Vec<(Symbol, Type)>,
     pub prototypes: Vec<Prototype>,
     pub functions: Vec<Function>,
     pub file_id: FileId,
     pub store: TypeStorage,
+}
+
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, ty) in &self.globals {
+            writeln!(f, "global @{name}: {ty};")?;
+        }
+        for func in &self.functions {
+            writeln!(f, "{func}")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -137,26 +289,20 @@ pub enum CallArg {
 
 #[derive(Clone, Debug)]
 pub enum Inst {
-    /// Assign an operand to a local. If `snapshot` is true and the value is indirect,
-    /// copy into independent stack storage owned by `dst`.
     Assign {
         dst: LocalId,
         src: Operand,
         snapshot: bool,
     },
-    /// Read a place into `dst`. If `snapshot` is true and the value is indirect,
-    /// copy into independent stack storage owned by `dst`.
     ReadPlace {
         dst: LocalId,
         src: Place,
         snapshot: bool,
     },
-    /// Write `src` into a mutable local, field, or global place.
     WritePlace {
         dst: Place,
         src: Operand,
     },
-    /// Deep value copy with recursive retain of buffer/callable fields (`ExprKind::Copy`).
     CopyValue {
         dst: LocalId,
         src: Operand,
@@ -179,7 +325,6 @@ pub enum Inst {
         case: Symbol,
         payload: Option<Operand>,
     },
-    /// Project payload of an enum subject inside a matched arm.
     EnumPayload {
         dst: LocalId,
         subject: Operand,
@@ -214,8 +359,7 @@ pub enum Inst {
         captures: Vec<Operand>,
         env_ty: Type,
         destructor: Symbol,
-        /// When `Some(env_local)`, escape analysis proved the closure never escapes,
-        /// so the environment lives in `env_local`'s stack slot instead of the heap.
+        /// When `Some(env_local)`, escape analysis promoted the environment to a stack slot.
         stack_env: Option<LocalId>,
         span: SimpleSpan,
     },
@@ -237,9 +381,9 @@ pub enum Inst {
         ret_ty: Type,
         span: SimpleSpan,
     },
-    Builtin {
+    Intrinsic {
         dst: Option<LocalId>,
-        name: Symbol,
+        op: Intrinsic,
         args: Vec<Operand>,
         ret_ty: Type,
         span: SimpleSpan,
@@ -289,7 +433,7 @@ impl Inst {
             | Inst::MakeClosure { dst, .. } => Some(*dst),
             Inst::Call { dst, .. }
             | Inst::CallIndirect { dst, .. }
-            | Inst::Builtin { dst, .. }
+            | Inst::Intrinsic { dst, .. }
             | Inst::BufferOp { dst, .. } => *dst,
             Inst::WritePlace { .. } | Inst::DropClosure { .. } => None,
         }
@@ -311,24 +455,146 @@ impl Inst {
                 BufferOp::Load => *checked,
                 _ => true,
             },
-            Inst::Builtin { name, .. } => {
-                let s = name.as_str();
-                matches!(
-                    s,
-                    "Builtin_int64_div"
-                        | "Builtin_int64_rem"
-                        | "Builtin_int64_shl"
-                        | "Builtin_int64_shr"
-                        | "Builtin_write_byte"
-                        | "Builtin_test_fail"
-                ) || s.starts_with("Builtin_io_")
-            }
+            Inst::Intrinsic { op, .. } => op.has_side_effects(),
             Inst::WritePlace { .. }
             | Inst::CopyValue { .. }
             | Inst::MakeClosure { .. }
             | Inst::DropClosure { .. }
             | Inst::Call { .. }
             | Inst::CallIndirect { .. } => true,
+        }
+    }
+
+    /// Visit every `Operand` read by this instruction.
+    pub fn for_each_operand(&self, mut f: impl FnMut(&Operand)) {
+        match self {
+            Inst::Assign { src, .. }
+            | Inst::CopyValue { src, .. }
+            | Inst::UnaryOp { operand: src, .. }
+            | Inst::DropClosure { value: src, .. }
+            | Inst::EnumPayload { subject: src, .. }
+            | Inst::WritePlace { src, .. } => f(src),
+            Inst::Record { fields, .. } => {
+                for (_, op) in fields {
+                    f(op);
+                }
+            }
+            Inst::EnumCase { payload, .. } => {
+                if let Some(op) = payload {
+                    f(op);
+                }
+            }
+            Inst::ArrayLit { items, .. }
+            | Inst::Intrinsic { args: items, .. }
+            | Inst::BufferOp { args: items, .. }
+            | Inst::MakeClosure {
+                captures: items, ..
+            } => {
+                for op in items {
+                    f(op);
+                }
+            }
+            Inst::Call { args, .. } => {
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        f(op);
+                    }
+                }
+            }
+            Inst::CallIndirect { callee, args, .. } => {
+                f(callee);
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        f(op);
+                    }
+                }
+            }
+            Inst::ReadPlace { .. } | Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+        }
+    }
+
+    /// Mutably visit every `Operand` read by this instruction.
+    pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Operand)) {
+        match self {
+            Inst::Assign { src, .. }
+            | Inst::CopyValue { src, .. }
+            | Inst::UnaryOp { operand: src, .. }
+            | Inst::DropClosure { value: src, .. }
+            | Inst::EnumPayload { subject: src, .. }
+            | Inst::WritePlace { src, .. } => f(src),
+            Inst::Record { fields, .. } => {
+                for (_, op) in fields {
+                    f(op);
+                }
+            }
+            Inst::EnumCase { payload, .. } => {
+                if let Some(op) = payload {
+                    f(op);
+                }
+            }
+            Inst::ArrayLit { items, .. }
+            | Inst::Intrinsic { args: items, .. }
+            | Inst::BufferOp { args: items, .. }
+            | Inst::MakeClosure {
+                captures: items, ..
+            } => {
+                for op in items {
+                    f(op);
+                }
+            }
+            Inst::Call { args, .. } => {
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        f(op);
+                    }
+                }
+            }
+            Inst::CallIndirect { callee, args, .. } => {
+                f(callee);
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        f(op);
+                    }
+                }
+            }
+            Inst::ReadPlace { .. } | Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+        }
+    }
+
+    /// Visit every `Place` referenced by this instruction (`is_mut = true` for writes/`Mut` args).
+    pub fn for_each_place(&self, mut f: impl FnMut(&Place, bool)) {
+        match self {
+            Inst::ReadPlace { src, .. } => f(src, false),
+            Inst::WritePlace { dst, .. } => f(dst, true),
+            Inst::Call { args, .. } | Inst::CallIndirect { args, .. } => {
+                for arg in args {
+                    if let CallArg::Mut(place) = arg {
+                        f(place, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Visit every `LocalId` read or mutated (excluding `self.dst()`).
+    pub fn for_each_local_use(&self, mut f: impl FnMut(LocalId)) {
+        self.for_each_operand(|op| {
+            if let Operand::Local(id) = op {
+                f(*id);
+            }
+        });
+        self.for_each_place(|place, _| {
+            if let PlaceRoot::Local(id) = place.root {
+                f(id);
+            }
+        });
+        if let Inst::MakeClosure {
+            stack_env: Some(env),
+            ..
+        } = self
+        {
+            f(*env);
         }
     }
 }
@@ -342,6 +608,50 @@ impl Terminator {
             } => vec![*then_bb, *else_bb],
             Terminator::Switch { arms, .. } => arms.iter().map(|(_, bb)| *bb).collect(),
             Terminator::Return(_) | Terminator::Unreachable => vec![],
+        }
+    }
+
+    pub fn for_each_operand(&self, mut f: impl FnMut(&Operand)) {
+        match self {
+            Terminator::Branch { cond, .. } => f(cond),
+            Terminator::Switch { subject, .. } => f(subject),
+            Terminator::Return(Some(op)) => f(op),
+            _ => {}
+        }
+    }
+
+    pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Operand)) {
+        match self {
+            Terminator::Branch { cond, .. } => f(cond),
+            Terminator::Switch { subject, .. } => f(subject),
+            Terminator::Return(Some(op)) => f(op),
+            _ => {}
+        }
+    }
+
+    pub fn for_each_local_use(&self, mut f: impl FnMut(LocalId)) {
+        self.for_each_operand(|op| {
+            if let Operand::Local(id) = op {
+                f(*id);
+            }
+        });
+    }
+
+    pub fn for_each_successor_mut(&mut self, mut f: impl FnMut(&mut BlockId)) {
+        match self {
+            Terminator::Jump(bb) => f(bb),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                f(then_bb);
+                f(else_bb);
+            }
+            Terminator::Switch { arms, .. } => {
+                for (_, bb) in arms {
+                    f(bb);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
         }
     }
 }

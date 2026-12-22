@@ -18,21 +18,15 @@ pub struct Compiler {
     fn_env: FuncEnv,
     global_vars: GlobalVars,
     function_ir: HashMap<FuncId, String>,
+    mir_dump: Option<String>,
     emit_ir: bool,
     pub verbose: bool,
     file_id: FileId,
-    store: TypeStorage,
     layouts: Layouts,
 }
 
 impl Compiler {
-    pub fn new(
-        opt_level: &str,
-        verbose: bool,
-        emit_ir: bool,
-        file_id: FileId,
-        store: TypeStorage,
-    ) -> Self {
+    pub fn new(opt_level: &str, verbose: bool, emit_ir: bool, file_id: FileId) -> Self {
         let module = Self::init_module(opt_level);
         if verbose {
             println!("\nModule is initialized with optimization level of: {opt_level}");
@@ -46,12 +40,16 @@ impl Compiler {
             fn_env: Default::default(),
             global_vars: Default::default(),
             function_ir: HashMap::new(),
+            mir_dump: None,
             emit_ir,
             verbose,
             file_id,
-            store,
             layouts,
         }
+    }
+
+    pub fn emit_mir(&self) -> Option<&str> {
+        self.mir_dump.as_deref()
     }
 
     pub fn emit_ir(&self) -> String {
@@ -84,14 +82,18 @@ impl Compiler {
         ObjectModule::new(builder)
     }
 
-    fn register_global(&mut self, (name, ty): &(Symbol, ty::Type)) -> Result<(), Diagnostic> {
+    fn register_global(
+        &mut self,
+        (name, ty): &(Symbol, ty::Type),
+        store: &TypeStorage,
+    ) -> Result<(), Diagnostic> {
         if self.global_vars.contains_key(name) {
             return Err(unsupported(
                 ty.span,
                 format!("Global shadowing is unsupported: {name}"),
             ));
         }
-        let layout = self.layouts.value(ty, &self.store)?;
+        let layout = self.layouts.value(ty, store)?;
         let data_id = self
             .module
             .declare_data(
@@ -113,7 +115,11 @@ impl Compiler {
         Ok(())
     }
 
-    pub fn compile_ir(&mut self, program: &ir::Program) -> Result<(), Diagnostic> {
+    pub fn compile_ir(&mut self, program: &ir::Program, emit_mir: bool) -> Result<(), Diagnostic> {
+        if emit_mir {
+            self.mir_dump = Some(program.to_string());
+        }
+        let store = &program.store;
         // Functions whose address is taken (callable handles / closure bodies / destructors)
         // must use the uniform indirect ABI so `call_indirect` always agrees.
         let address_taken = collect_address_taken(program);
@@ -124,10 +130,10 @@ impl Compiler {
             } else {
                 Linkage::Local
             };
-            self.declare_function(proto, linkage, false)?;
+            self.declare_function(proto, linkage, false, store)?;
         }
         for global in &program.globals {
-            self.register_global(global)?;
+            self.register_global(global, store)?;
         }
         let mut funcs = Vec::with_capacity(program.functions.len());
         for func in &program.functions {
@@ -140,11 +146,11 @@ impl Compiler {
                 && func.prototype.name.as_str() != "main"
                 && !address_taken.contains(&func.prototype.name);
             let (func_id, sig) =
-                self.declare_function(&func.prototype, linkage, allow_internal_abi)?;
+                self.declare_function(&func.prototype, linkage, allow_internal_abi, store)?;
             funcs.push((func, func_id, sig));
         }
         for (func, func_id, sig) in funcs {
-            self.define_function(func, func_id, sig)?;
+            self.define_function(func, func_id, sig, store)?;
         }
         Ok(())
     }
@@ -158,13 +164,17 @@ impl Compiler {
         })
     }
 
-    fn build_internal_abi(&mut self, proto: &ast::Prototype) -> Result<InternalAbi, Diagnostic> {
-        let result_layout = self.layouts.get(&proto.ty, &self.store)?;
+    fn build_internal_abi(
+        &mut self,
+        proto: &ast::Prototype,
+        store: &TypeStorage,
+    ) -> Result<InternalAbi, Diagnostic> {
+        let result_layout = self.layouts.get(&proto.ty, store)?;
         let result = small_aggregate_chunks(&result_layout);
         let mut params = Vec::with_capacity(proto.params.len());
         let mut scalar_mut_params = Vec::new();
         for (index, param) in proto.params.iter().enumerate() {
-            let layout = self.layouts.value(&param.ty, &self.store)?;
+            let layout = self.layouts.value(&param.ty, store)?;
             if param.mode == ast::ParamMode::Mutate {
                 if let Some(ty) = layout.scalar {
                     scalar_mut_params.push((index, ty));
@@ -186,14 +196,15 @@ impl Compiler {
         prototype: &ast::Prototype,
         linkage: Linkage,
         allow_internal_abi: bool,
+        store: &TypeStorage,
     ) -> Result<(FuncId, Signature), Diagnostic> {
         let foreign = if prototype.is_extern {
-            ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, &self.store)?
+            ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, store)?
         } else {
             None
         };
         let internal = if allow_internal_abi {
-            let abi = self.build_internal_abi(prototype)?;
+            let abi = self.build_internal_abi(prototype, store)?;
             if abi.result.is_some()
                 || abi.params.iter().any(Option::is_some)
                 || !abi.scalar_mut_params.is_empty()
@@ -205,7 +216,8 @@ impl Compiler {
         } else {
             None
         };
-        let sig = self.translate_signature(prototype, foreign.as_ref(), internal.as_ref())?;
+        let sig =
+            self.translate_signature(prototype, foreign.as_ref(), internal.as_ref(), store)?;
 
         let func_id = self
             .module
@@ -228,6 +240,7 @@ impl Compiler {
         func: &ir::Function,
         func_id: FuncId,
         sig: Signature,
+        store: &TypeStorage,
     ) -> Result<(), Diagnostic> {
         self.fn_ctx.func.signature = sig;
 
@@ -237,7 +250,7 @@ impl Compiler {
             builder,
             &self.fn_env,
             &self.global_vars,
-            &self.store,
+            store,
             &mut self.layouts,
         )
         .translate_func(func)?;
@@ -259,10 +272,11 @@ impl Compiler {
         proto: &ast::Prototype,
         foreign: Option<&ffi::ForeignAbi>,
         internal: Option<&InternalAbi>,
+        store: &TypeStorage,
     ) -> Result<Signature, Diagnostic> {
         let mut sig = self.module.make_signature();
         let ptr = self.module.target_config().pointer_type();
-        let result = self.layouts.get(&proto.ty, &self.store)?;
+        let result = self.layouts.get(&proto.ty, store)?;
 
         if let Some(aggregate) = foreign.and_then(|abi| abi.result.as_ref()) {
             sig.returns
@@ -287,7 +301,7 @@ impl Compiler {
                     .extend(small.chunks.iter().map(|&(_, ty)| AbiParam::new(ty)));
                 continue;
             }
-            let layout = self.layouts.value(&param.ty, &self.store)?;
+            let layout = self.layouts.value(&param.ty, store)?;
             let abi = if param.mode == ast::ParamMode::Mutate {
                 if internal
                     .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(i, _)| i == index))

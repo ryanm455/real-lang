@@ -506,9 +506,9 @@ impl<'a> FunctionTranslator<'a> {
                 let addr = self.eval_operand(value)?;
                 self.release_closure(addr, *span)?;
             }
-            Inst::Builtin {
+            Inst::Intrinsic {
                 dst,
-                name,
+                op,
                 args,
                 ret_ty,
                 span,
@@ -517,9 +517,7 @@ impl<'a> FunctionTranslator<'a> {
                     .iter()
                     .map(|op| self.eval_operand(op))
                     .collect::<Result<Vec<_>, _>>()?;
-                let val = self
-                    .translate_builtin(name.as_str(), &arg_vals, *span)?
-                    .ok_or_else(|| unsupported(*span, format!("Unknown builtin: {name}")))?;
+                let val = self.translate_intrinsic(*op, &arg_vals, *span)?;
                 if let Some(id) = dst {
                     let layout = self.layouts.get(ret_ty, self.store)?;
                     if layout.size > 0 {
@@ -633,30 +631,27 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn translate_builtin(
+    fn translate_intrinsic(
         &mut self,
-        name: &str,
+        op: ir::Intrinsic,
         args: &[Value],
         span: SimpleSpan,
-    ) -> Result<Option<Value>, Diagnostic> {
-        if name.starts_with("Builtin_io_") {
-            return self.io_builtin(name, args, span).map(Some);
+    ) -> Result<Value, Diagnostic> {
+        if let Some(value) = self.translate_numeric_intrinsic(op, args) {
+            return Ok(value);
         }
-        if let Some(value) = self.translate_numeric_builtin(name, args) {
-            return Ok(Some(value));
-        }
-        match (name, args) {
-            ("Builtin_write_byte", [byte]) => {
+        match (op, args) {
+            (ir::Intrinsic::WriteByte, [byte]) => {
                 let arg = self.builder.ins().uextend(types::I32, *byte);
                 self.call_imported("putchar", &[arg], Some(types::I32), span)?;
-                Ok(Some(self.null()))
+                Ok(self.null())
             }
-            ("Builtin_test_fail", []) => {
+            (ir::Intrinsic::TestFail, []) => {
                 let code = self.builder.ins().iconst(types::I32, 1);
                 self.call_imported("exit", &[code], None, span)?;
-                Ok(Some(self.null()))
+                Ok(self.null())
             }
-            _ => Ok(None),
+            _ => self.io_intrinsic(op, args, span),
         }
     }
 
@@ -1087,132 +1082,33 @@ fn assign_pooled_slots(
             if let Some(dst) = inst.dst() {
                 touch(dst, pos, &mut first_pos, &mut last_pos);
             }
+            inst.for_each_local_use(|s| touch(s, pos, &mut first_pos, &mut last_pos));
             match inst {
-                Inst::Assign { dst, src, snapshot } => {
-                    if let Operand::Local(s) = src {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                        if !snapshot {
-                            alias_edges.push((*dst, *s));
-                        }
-                    }
-                }
-                Inst::ReadPlace { dst, src, snapshot } => {
-                    if let PlaceRoot::Local(s) = src.root {
-                        touch(s, pos, &mut first_pos, &mut last_pos);
-                        if !snapshot {
-                            alias_edges.push((*dst, s));
-                        }
-                    }
-                }
-                Inst::EnumPayload { dst, subject, .. } => {
-                    if let Operand::Local(s) = subject {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                        alias_edges.push((*dst, *s));
-                    }
-                }
-                Inst::WritePlace { dst, src } => {
-                    if let PlaceRoot::Local(s) = dst.root {
-                        touch(s, pos, &mut first_pos, &mut last_pos);
-                    }
-                    if let Operand::Local(s) = src {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                    }
-                }
-                Inst::CopyValue { src, .. }
-                | Inst::UnaryOp { operand: src, .. }
-                | Inst::DropClosure { value: src, .. } => {
-                    if let Operand::Local(s) = src {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                    }
-                }
-                Inst::Record { fields, .. } => {
-                    for (_, op) in fields {
-                        if let Operand::Local(s) = op {
-                            touch(*s, pos, &mut first_pos, &mut last_pos);
-                        }
-                    }
-                }
-                Inst::EnumCase { payload, .. } => {
-                    if let Some(Operand::Local(s)) = payload {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                    }
-                }
-                Inst::ArrayLit { items, .. }
-                | Inst::Builtin { args: items, .. }
-                | Inst::BufferOp { args: items, .. } => {
-                    for op in items {
-                        if let Operand::Local(s) = op {
-                            touch(*s, pos, &mut first_pos, &mut last_pos);
-                        }
-                    }
-                }
-                Inst::MakeClosure {
-                    captures,
-                    stack_env,
-                    ..
+                Inst::Assign {
+                    dst,
+                    src: Operand::Local(s),
+                    snapshot: false,
+                } => alias_edges.push((*dst, *s)),
+                Inst::ReadPlace {
+                    dst,
+                    src,
+                    snapshot: false,
                 } => {
-                    for op in captures {
-                        if let Operand::Local(s) = op {
-                            touch(*s, pos, &mut first_pos, &mut last_pos);
-                        }
-                    }
-                    if let Some(env) = stack_env {
-                        touch(*env, pos, &mut first_pos, &mut last_pos);
+                    if let PlaceRoot::Local(s) = src.root {
+                        alias_edges.push((*dst, s));
                     }
                 }
-                Inst::Call { args, .. } => {
-                    for arg in args {
-                        match arg {
-                            CallArg::Val {
-                                op: Operand::Local(s),
-                                ..
-                            } => touch(*s, pos, &mut first_pos, &mut last_pos),
-                            CallArg::Mut(p) => {
-                                if let PlaceRoot::Local(s) = p.root {
-                                    touch(s, pos, &mut first_pos, &mut last_pos);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Inst::CallIndirect { callee, args, .. } => {
-                    if let Operand::Local(s) = callee {
-                        touch(*s, pos, &mut first_pos, &mut last_pos);
-                    }
-                    for arg in args {
-                        match arg {
-                            CallArg::Val {
-                                op: Operand::Local(s),
-                                ..
-                            } => touch(*s, pos, &mut first_pos, &mut last_pos),
-                            CallArg::Mut(p) => {
-                                if let PlaceRoot::Local(s) = p.root {
-                                    touch(s, pos, &mut first_pos, &mut last_pos);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+                Inst::EnumPayload {
+                    dst,
+                    subject: Operand::Local(s),
+                    ..
+                } => alias_edges.push((*dst, *s)),
+                _ => {}
             }
             pos += 1;
         }
-        match &bb.term {
-            Terminator::Branch {
-                cond: Operand::Local(s),
-                ..
-            }
-            | Terminator::Switch {
-                subject: Operand::Local(s),
-                ..
-            }
-            | Terminator::Return(Some(Operand::Local(s))) => {
-                touch(*s, pos, &mut first_pos, &mut last_pos);
-            }
-            _ => {}
-        }
+        bb.term
+            .for_each_local_use(|s| touch(s, pos, &mut first_pos, &mut last_pos));
         block_ranges.push((start, pos));
         pos += 1;
     }
