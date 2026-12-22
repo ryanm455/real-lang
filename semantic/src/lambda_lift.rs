@@ -8,17 +8,20 @@ use syntax::ast::{
     CallExpr, Expr, ExprKind, Function, Prototype, Stmt, StmtKind, StructInstantiationExpr,
     TypedIdentifier,
 };
-use syntax::ty::Type;
+use syntax::ty::{BuiltinType, Type, TypeKind};
+use syntax::type_provider::TypeStorage;
 
-pub struct LambdaLifter {
+pub struct LambdaLifter<'a> {
+    store: &'a mut TypeStorage,
     lifted_functions: HashMap<Symbol, (Rc<RefCell<Function>>, Vec<TypedIdentifier>)>,
     counter: usize,
     symbol_table: SymbolTable<Type>,
     file_id: FileId,
 }
-impl LambdaLifter {
-    pub fn new(file_id: FileId) -> Self {
+impl<'a> LambdaLifter<'a> {
+    pub fn new(file_id: FileId, store: &'a mut TypeStorage) -> Self {
         LambdaLifter {
+            store,
             lifted_functions: HashMap::new(),
             counter: 0,
             symbol_table: SymbolTable::new(),
@@ -167,6 +170,10 @@ impl LambdaLifter {
     fn lift_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => expr.kind,
+            ExprKind::Closure(function) => self.lift_closure(function, expr.span)?,
+            ExprKind::DropClosure(value) => {
+                ExprKind::DropClosure(Box::new(self.lift_expr(*value)?))
+            }
             ExprKind::Temporary(value, name, cleanup) => {
                 ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
             }
@@ -292,6 +299,109 @@ impl LambdaLifter {
         Ok(Vec::new())
     }
 
+    fn lift_closure(
+        &mut self,
+        function: Rc<RefCell<Function>>,
+        span: SimpleSpan,
+    ) -> Result<ExprKind, Located<SemanticError>> {
+        let mut function = function.borrow().clone();
+        // A closure template may be instantiated at several concrete types.
+        // Each emitted body needs its own native symbol and capture layout.
+        let name = function.prototype.name.fresh();
+        function.prototype.name = name;
+        let captures = self.find_free_variables(&function);
+        for &(capture, ty) in &captures {
+            if !self.store.is_copyable(ty) {
+                return Err(Located::new(
+                    SemanticError::InvalidOperation {
+                        message: format!(
+                            "Closure capture {capture} must be Copyable; borrowed resources cannot escape"
+                        ),
+                    },
+                    span,
+                ));
+            }
+        }
+
+        self.symbol_table.enter_scope();
+        for &(name, ty) in function.prototype.args.iter().chain(&captures) {
+            self.symbol_table.add_symbol(name, ty);
+        }
+        let lifted = self.lift_stmts(&mut function.body);
+        self.symbol_table.exit_scope();
+        function.body = lifted?;
+
+        if captures.is_empty() {
+            self.lifted_functions
+                .insert(name, (Rc::new(RefCell::new(function)), vec![]));
+            return Ok(ExprKind::FunctionValue(name));
+        }
+
+        // The extra byte keeps even a one-field environment indirect in the
+        // native ABI. The runtime passes a pointer to this owned tuple.
+        let filler = Type::new(self.store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+        let fields = captures
+            .iter()
+            .map(|(_, ty)| ty.get_id())
+            .chain([filler.get_id()])
+            .collect();
+        let environment = Type::new(self.store.add(TypeKind::Tuple(fields)), span);
+        let parameter = Symbol::intern("closure_environment").fresh();
+        let env = Expr::new(ExprKind::Variable(parameter), environment, span);
+        let unpack = captures.iter().enumerate().map(|(index, &(name, ty))| {
+            let access = Expr::new(
+                ExprKind::Access(Box::new(env.clone()), Symbol::intern(&index.to_string())),
+                ty,
+                span,
+            );
+            // Ownership has already been lowered. These locals are borrowed
+            // projections, not newly owned copies requiring a second drop.
+            Stmt::new(StmtKind::VarDecl(name, false, ty, Some(access)), span)
+        });
+        function.body.splice(0..0, unpack);
+        function.prototype.args.insert(0, (parameter, environment));
+        function
+            .prototype
+            .modes
+            .insert(0, syntax::ast::ParamMode::Borrow);
+        self.lifted_functions
+            .insert(name, (Rc::new(RefCell::new(function)), vec![]));
+
+        let destructor = Symbol::intern("closure_destroy").fresh();
+        let body = crate::ownership::closure_cleanup(env, self.store)?;
+        let nil = Type::new(self.store.add(TypeKind::Nil), span);
+        let cleanup = Function {
+            prototype: Prototype {
+                name: destructor,
+                args: vec![(parameter, environment)],
+                modes: vec![syntax::ast::ParamMode::Borrow],
+                generic_params: None,
+                ty: nil,
+                is_pub: false,
+                is_extern: false,
+                is_static: true,
+            },
+            body,
+        };
+        self.lifted_functions
+            .insert(destructor, (Rc::new(RefCell::new(cleanup)), vec![]));
+        let captures = captures
+            .into_iter()
+            .map(|(name, ty)| Expr::new(ExprKind::Variable(name), ty, span))
+            .chain([Expr::new(
+                ExprKind::Literal(syntax::ast::Literal::Bool(false)),
+                filler,
+                span,
+            )])
+            .collect();
+        Ok(ExprKind::ClosureValue {
+            function: name,
+            captures,
+            environment,
+            destructor,
+        })
+    }
+
     fn find_free_variables(&self, function: &Function) -> Vec<TypedIdentifier> {
         let mut free_vars = HashSet::new();
         let mut defined_vars = HashSet::new();
@@ -386,9 +496,39 @@ impl LambdaLifter {
                 self.find_free_variables_in_expr(&op.rhs, free_vars, defined_vars);
             }
             ExprKind::Call(call_expr) => {
+                if let ExprKind::Variable(name) = call_expr.callee.kind
+                    && let Some((_, captures)) = self.lifted_functions.get(&name)
+                {
+                    for &(capture, ty) in captures {
+                        if !defined_vars.contains(&capture)
+                            && self.symbol_table.lookup(&capture).is_some()
+                        {
+                            free_vars.insert((capture, ty));
+                        }
+                    }
+                }
                 self.find_free_variables_in_expr(&call_expr.callee, free_vars, defined_vars);
                 for arg in call_expr.args.iter() {
                     self.find_free_variables_in_expr(arg, free_vars, defined_vars);
+                }
+            }
+            ExprKind::Closure(f) => {
+                let mut inner = defined_vars.clone();
+                let f = f.borrow();
+                inner.extend(f.prototype.args.iter().map(|(name, _)| *name));
+                self.find_free_variables_in_stmts(&f.body, free_vars, &mut inner);
+            }
+            ExprKind::Access(base, _) | ExprKind::DropClosure(base) => {
+                self.find_free_variables_in_expr(base, free_vars, defined_vars);
+            }
+            ExprKind::Tuple(items) | ExprKind::Array(items) => {
+                for item in items {
+                    self.find_free_variables_in_expr(item, free_vars, defined_vars);
+                }
+            }
+            ExprKind::Record(fields) => {
+                for (_, value) in fields {
+                    self.find_free_variables_in_expr(value, free_vars, defined_vars);
                 }
             }
             ExprKind::Index(array, index) => {
@@ -611,6 +751,26 @@ impl LambdaLifter {
                     ExprKind::FunctionValue(name)
                 }
             }
+            ExprKind::ClosureValue {
+                function,
+                captures,
+                environment,
+                destructor,
+            } => {
+                let captures = captures
+                    .into_iter()
+                    .map(|e| self.replace_expr(e))
+                    .collect::<Result<_, _>>()?;
+                ExprKind::ClosureValue {
+                    function,
+                    captures,
+                    environment,
+                    destructor,
+                }
+            }
+            ExprKind::DropClosure(value) => {
+                ExprKind::DropClosure(Box::new(self.replace_expr(*value)?))
+            }
             ExprKind::Temporary(value, name, cleanup) => ExprKind::Temporary(
                 Box::new(self.replace_expr(*value)?),
                 name,
@@ -696,7 +856,11 @@ impl LambdaLifter {
         Symbol::intern(&new_name)
     }
 }
-pub fn lambda_lift(ast: &mut Vec<Stmt>, file_id: FileId) -> Result<(), Located<SemanticError>> {
-    let mut lifter = LambdaLifter::new(file_id);
+pub fn lambda_lift(
+    ast: &mut Vec<Stmt>,
+    file_id: FileId,
+    store: &mut TypeStorage,
+) -> Result<(), Located<SemanticError>> {
+    let mut lifter = LambdaLifter::new(file_id, store);
     lifter.lift_ast(ast)
 }

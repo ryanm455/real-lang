@@ -1201,6 +1201,52 @@ impl Analyzer {
             return &expr.ty;
         }
         match &mut expr.kind {
+            ExprKind::Closure(function) => {
+                let function = function.clone();
+                if function
+                    .borrow()
+                    .prototype
+                    .args
+                    .iter()
+                    .any(|(_, ty)| ty.get_kind(&self.type_store) == &TypeKind::Unknown)
+                {
+                    self.report_error_and_set_invalid(
+                        SemanticError::InvalidOperation {
+                            message: "Cannot infer closure parameters without an expected fn type; add type annotations".into(),
+                        },
+                        expr,
+                    );
+                    return &expr.ty;
+                }
+                {
+                    let mut f = function.borrow_mut();
+                    if f.prototype.ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                        let id = self.type_store.add(TypeKind::Nil);
+                        f.prototype.ty = Type::new(id, f.prototype.ty.span);
+                    }
+                }
+                let outer_symbols = self.symbol_table.clone();
+                let outer_return = self.return_type;
+                let result = self.analyze_stmt(
+                    &mut Stmt::new(StmtKind::Fn(function.clone()), expr.span),
+                    resolving,
+                );
+                self.symbol_table = outer_symbols;
+                self.return_type = outer_return;
+                if let Err(errors) = result {
+                    self.errors.extend(errors);
+                    let invalid = self.type_store.add(TypeKind::Invalid);
+                    self.type_store.set(expr.ty.get_id(), invalid);
+                    return &expr.ty;
+                }
+                let f = function.borrow();
+                let id = self.type_store.add(TypeKind::Callable(
+                    f.prototype.args.iter().map(|(_, ty)| ty.get_id()).collect(),
+                    f.prototype.ty.get_id(),
+                ));
+                self.type_store.set(expr.ty.get_id(), id);
+            }
+
             ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span, resolving) {
                 Ok(ty) => expr.ty = ty,
                 Err(err) => self.report_error_and_set_invalid(err.value, expr),
@@ -1767,6 +1813,20 @@ impl Analyzer {
     }
 
     fn analyze_expected(&mut self, expr: &mut Expr, target: Type, resolving: &mut HashSet<Symbol>) {
+        if let ExprKind::Closure(f) = &expr.kind
+            && let TypeKind::Callable(params, ret) = target.get_kind(&self.type_store)
+        {
+            let mut f = f.borrow_mut();
+            for ((_, ty), &expected) in f.prototype.args.iter_mut().zip(params) {
+                if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                    *ty = Type::new(expected, ty.span);
+                }
+            }
+            if f.prototype.ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                f.prototype.ty = Type::new(*ret, f.prototype.ty.span);
+            }
+        }
+
         self.provide_context(expr, target);
         self.analyze_expr(expr, resolving);
     }
@@ -2229,6 +2289,16 @@ impl Analyzer {
         let mut new_expr = expr.clone();
         new_expr.ty = self.substitute_type(&expr.ty, substitution_map);
         new_expr.kind = match &expr.kind {
+            ExprKind::Closure(f) => {
+                let template = Stmt::new(StmtKind::Fn(f.clone()), expr.span);
+                let StmtKind::Fn(specialized) =
+                    self.substitute_stmt(&template, substitution_map).kind
+                else {
+                    unreachable!()
+                };
+                ExprKind::Closure(specialized)
+            }
+
             ExprKind::Match(m) => {
                 let mut m = m.clone();
                 m.subject = Box::new(self.substitute_expr(&m.subject, substitution_map));

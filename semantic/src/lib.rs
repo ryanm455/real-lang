@@ -26,9 +26,10 @@ pub fn semantic_processing(
         return Ok(type_store);
     }
 
-    let type_store = hoisting_main::hoist_main(ast, file_id, type_store).map_err(|e| vec![e])?;
+    let mut type_store =
+        hoisting_main::hoist_main(ast, file_id, type_store).map_err(|e| vec![e])?;
 
-    lambda_lift::lambda_lift(ast, file_id).map_err(|e| vec![e])?;
+    lambda_lift::lambda_lift(ast, file_id, &mut type_store).map_err(|e| vec![e])?;
 
     Ok(type_store)
 }

@@ -16,6 +16,7 @@ pub(crate) struct Layout {
     pub cases: Vec<Symbol>,
     pub has_buffers: bool,
     pub array_storage: Option<u32>,
+    pub callable: bool,
     pub fields: Vec<(Symbol, u32, Rc<Layout>)>,
 }
 
@@ -32,6 +33,7 @@ impl Layout {
             cases: vec![],
             has_buffers: false,
             array_storage: None,
+            callable: false,
             fields: vec![],
         }
     }
@@ -54,6 +56,7 @@ impl Layout {
             cases,
             has_buffers: members.iter().any(|(_, f)| f.has_buffers),
             array_storage: None,
+            callable: false,
             fields: members
                 .into_iter()
                 .map(|(name, f)| (name, offset, f))
@@ -89,6 +92,7 @@ impl Layout {
             cases: vec![],
             has_buffers,
             array_storage: None,
+            callable: false,
             fields,
         })
     }
@@ -148,12 +152,26 @@ impl Layouts {
                     cases: vec![],
                     has_buffers: false,
                     array_storage: None,
+                    callable: false,
                     fields: vec![],
                 });
             }
             TypeKind::Builtin(BuiltinType::Int(64)) => return Ok(Layout::scalar(types::I64)),
-            TypeKind::Builtin(BuiltinType::RawPointer) | TypeKind::Callable(..) => {
+            TypeKind::Builtin(BuiltinType::RawPointer) => {
                 return Ok(Layout::scalar(Type::int(usize::BITS as u16).unwrap()));
+            }
+            TypeKind::Callable(..) => {
+                let pointer = Rc::new(Layout::scalar(Type::int(usize::BITS as u16).unwrap()));
+                let mut layout = Layout::record(
+                    ["code", "environment", "destroy"]
+                        .into_iter()
+                        .map(|name| (Symbol::intern(name), pointer.clone()))
+                        .collect(),
+                )
+                .expect("three pointers fit in a callable handle");
+                layout.callable = true;
+                layout.has_buffers = true;
+                return Ok(layout);
             }
             TypeKind::Builtin(BuiltinType::Int(8)) | TypeKind::Builtin(BuiltinType::Bool) => {
                 return Ok(Layout::scalar(types::I8));
