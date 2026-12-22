@@ -4,7 +4,7 @@ Start with [the box example](../examples/box.rl). Run these commands from the re
 
 | Command | Last stage reached |
 | --- | --- |
-| `cargo run -p cli -- --parse-only examples/box.rl` | Parse the library and input into a combined syntax tree |
+| `cargo run -p cli -- --parse-only examples/box.rl` | Parse the library and reachable user modules into a combined syntax tree |
 | `cargo run -p cli -- --analyze-only examples/box.rl` | Analyze types, desugar, insert cleanup and print the resulting tree |
 | `cargo run -p cli -- --emit-ir examples/box.rl -o /tmp/real-box` | Generate Cranelift IR, write it to `/tmp/real-box.ll`, and link the executable |
 | `/tmp/real-box` | Run the program |
@@ -13,7 +13,7 @@ The historical `.ll` extension can be misleading. The file contains Cranelift's 
 
 ## Following a compilation
 
-1. [The CLI](../cli/src/main.rs) parses embedded library sources and then the input. Each parse passes the same type store on to the next file. Standard library declarations enter the combined tree before user code.
+1. [The CLI](../cli/src/main.rs) parses embedded library sources first, then [loads the entry file’s import graph](../cli/src/modules.rs). All parses share a type store. The [module binding pass](../syntax/src/modules.rs) gives each imported module’s declarations a distinct internal identity and rewrites only visible source references. File spans are preserved, and embedded-source provenance is tracked independently of the entry file.
 2. [Semantic analysis](../semantic/src/analyzer.rs) registers names, populates members, checks expressions, resolves operators into typed method calls and specializes generic structs and top-level functions on demand. The [declaration checker](GENERICS_IMPLEMENTATION_PLAN.md#checking-a-generic-function-declaration) checks unused generic functions, struct methods and protocol conformances against their declared bounds. Subscript reads resolve to `[]` and indexed assignments to `[]=`. Both use ordinary method checking.
 3. [Desugaring](../semantic/src/desugar.rs) rewrites constructors into records, invokes literal initializers and lowers method calls to ordinary calls. The [ownership pass](../semantic/src/ownership.rs) then tracks each binding through lexical scopes, checks moves and inserts destructor calls. It gives shadowed bindings distinct symbols before hoisting.
 4. [Main hoisting](../semantic/src/hoisting_main.rs) moves top-level execution into a generated entry point. [Lambda lifting](../semantic/src/lambda_lift.rs) moves functions to module scope and rewrites calls.

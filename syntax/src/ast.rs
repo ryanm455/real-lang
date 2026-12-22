@@ -9,6 +9,18 @@ use crate::ty::{StandardLibraryType, Type, TypeKind};
 use crate::type_provider::TypeStorage;
 use errors::{FileId, SimpleSpan};
 
+/// A single physical source file. Imports are resolved before semantic analysis.
+pub struct SourceUnit {
+    pub imports: Vec<Import>,
+    pub statements: Vec<Stmt>,
+}
+
+pub struct Import {
+    pub names: Vec<Symbol>,
+    pub path: Vec<Symbol>,
+    pub span: SimpleSpan,
+}
+
 #[derive(Clone, Debug)]
 pub enum BinOp {
     Add,
@@ -325,7 +337,7 @@ pub enum StmtKind {
     Prototype(Rc<RefCell<Prototype>>),
     Struct(UncompiledCompositeType),
     Protocol(UncompiledProtocol),
-    Type(bool, TypedIdentifier),
+    Type(bool, TypedIdentifier, Vec<Symbol>),
 
     ExternBlock(Vec<Stmt>),
 
@@ -355,6 +367,7 @@ pub type GlobalDecl = (Symbol, Type);
 
 #[derive(Clone, Debug)]
 pub struct UncompiledCompositeType {
+    pub is_pub: bool,
     pub cases: Vec<Symbol>,
     pub name: Symbol,
     pub generic_params: Option<Vec<GenericParameter>>,
@@ -365,6 +378,7 @@ pub struct UncompiledCompositeType {
 
 #[derive(Clone, Debug)]
 pub struct UncompiledProtocol {
+    pub is_pub: bool,
     pub associated_types: Vec<Symbol>,
     pub name: Symbol,
     pub methods: Vec<Rc<RefCell<Prototype>>>,

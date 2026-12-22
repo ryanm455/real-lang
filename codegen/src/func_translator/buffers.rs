@@ -139,6 +139,23 @@ impl FunctionTranslator<'_> {
         }
     }
 
+    fn check_range(&mut self, start: Value, end: Value, limit: Value) {
+        // Treat all endpoints as unsigned: negative positions and overflowing
+        // signed endpoint arithmetic cannot fit within a live buffer.
+        let reversed = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, start, end);
+        let beyond = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end, limit);
+        let invalid = self.builder.ins().bor(reversed, beyond);
+        self.builder
+            .ins()
+            .trapnz(invalid, TrapCode::HeapOutOfBounds);
+    }
+
     pub(super) fn buffer_call(
         &mut self,
         op: BufferOp,
@@ -174,8 +191,34 @@ impl FunctionTranslator<'_> {
                     .call_memcpy(self.module.target_config(), *dest, *src, bytes);
                 Ok(self.null())
             }
+            (BufferOp::CheckRange, [start, end, limit]) => {
+                self.check_range(*start, *end, *limit);
+                Ok(self.null())
+            }
+            (BufferOp::MoveWithin, [ptr, source, dest, count, capacity]) => {
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.check_range(zero, *count, *capacity);
+                let last_start = self.builder.ins().isub(*capacity, *count);
+                self.check_range(zero, *source, last_start);
+                self.check_range(zero, *dest, last_start);
+                let source_offset = self.bytes(*source, &layout);
+                let dest_offset = self.bytes(*dest, &layout);
+                let bytes = self.bytes(*count, &layout);
+                let source_addr = self.builder.ins().iadd(*ptr, source_offset);
+                let dest_addr = self.builder.ins().iadd(*ptr, dest_offset);
+                // The source and destination can overlap. This transfers raw
+                // ownership. The caller must have made the buffer unique,
+                // move only initialized slots, and adjust which slots are live.
+                self.builder.call_memmove(
+                    self.module.target_config(),
+                    dest_addr,
+                    source_addr,
+                    bytes,
+                );
+                Ok(self.null())
+            }
             (
-                BufferOp::Load | BufferOp::Store | BufferOp::Destroy,
+                BufferOp::Load | BufferOp::Take | BufferOp::Store | BufferOp::Destroy,
                 [ptr, index, count, rest @ ..],
             ) => {
                 let bad =
@@ -189,7 +232,14 @@ impl FunctionTranslator<'_> {
                     self.write_at(addr, *value, &layout);
                     Ok(self.null())
                 } else {
-                    Ok(self.read_at(addr, &layout))
+                    let value = self.read_at(addr, &layout);
+                    // A taken aggregate must be independent before another
+                    // element is shifted into its old slot. Do not retain.
+                    Ok(if op == BufferOp::Take {
+                        self.snapshot(value, &layout)
+                    } else {
+                        value
+                    })
                 }
             }
             _ => Err(Located::new(
