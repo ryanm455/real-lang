@@ -426,7 +426,13 @@ Assignment and `clone()` share a buffer for strings and arrays of copyable eleme
 
 An array containing a unique resource moves on assignment. You can borrow an element to read its fields or call a read-only method. Moving it out by indexing, cloning the array and calling functional `push` are rejected. Indexed replacement drops the old value. The final owner releases live elements in reverse order.
 
-`sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+`sizeOf::<T>()` returns the native inline size of a Real value, including
+padding but excluding separately allocated storage. This internal layout is
+not stable across targets or compiler versions. For example, Real's field
+packing reduced `sizeOf::<(Bool, Int, Bool)>()` from 24 to 16 bytes on x86-64
+Linux. Do not use that size or Real's internal field offsets as a C layout or
+an on-disk format. Supported foreign calls use the separate
+[native C ABI](docs/FOREIGN_ABI.md).
 
 ### Searching, editing and slicing arrays
 
