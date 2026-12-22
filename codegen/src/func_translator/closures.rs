@@ -64,11 +64,7 @@ impl FunctionTranslator<'_> {
             self.buffer(one, &layout, span)?
         };
         for (&capture, (_, offset, field)) in captures.iter().zip(&layout.fields) {
-            let value = if stack_env.is_some() {
-                capture
-            } else {
-                self.copy_value(capture, field)
-            };
+            let value = self.copy_value(capture, field);
             let destination = self.field_addr(addr, *offset);
             self.write_at(destination, value, field);
         }

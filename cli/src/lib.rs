@@ -58,7 +58,7 @@ pub fn compile(
         println!("[3/3] Compiling");
     }
 
-    let program = ir::build(combined_ast, file, type_store)
+    let program = ir::build(combined_ast, file, type_store, opt_level)
         .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
     let mut compiler = Compiler::new(opt_level, verbose, emit_ir, file, program.store.clone());
     compiler
