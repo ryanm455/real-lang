@@ -8,7 +8,7 @@ impl FunctionTranslator<'_> {
         name: Symbol,
         span: SimpleSpan,
     ) -> Result<Value, Located<CodegenError>> {
-        let id = self.fn_env.get(&name).ok_or_else(|| {
+        let id = self.fn_env.ids.get(&name).ok_or_else(|| {
             Located::new(
                 CodegenError::UndefinedFunction {
                     name: name.to_string(),
@@ -43,6 +43,14 @@ impl FunctionTranslator<'_> {
         name: Symbol,
         expr: &ast::Expr,
     ) -> Result<Value, Located<CodegenError>> {
+        if self.fn_env.foreign.contains_key(&name) {
+            return Err(Located::new(
+                CodegenError::UnsupportedOperation {
+                    message: "C aggregate functions must be called by name or through an ordinary Real wrapper".into(),
+                },
+                expr.span,
+            ));
+        }
         let code = self.function_address(name, expr.span)?;
         let nil = self.null();
         self.write_callable(expr, code, nil, nil)

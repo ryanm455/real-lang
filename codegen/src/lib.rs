@@ -8,10 +8,15 @@ use symbols::table::SymbolTable;
 use syntax::ty;
 
 pub mod compiler;
+mod ffi;
 mod func_translator;
 
 type ValueEnv = SymbolTable<Variable>;
-type FuncEnv = HashMap<Symbol, FuncId>;
+#[derive(Default)]
+struct FuncEnv {
+    ids: HashMap<Symbol, FuncId>,
+    foreign: HashMap<Symbol, ffi::ForeignAbi>,
+}
 type GlobalVars = HashMap<Symbol, DataId>;
 
 use syntax::type_provider::TypeStorage;
