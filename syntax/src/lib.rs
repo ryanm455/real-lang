@@ -68,36 +68,79 @@ pub fn parse_unit(
     let ast = parser
         .parse(file_id, &mut type_store, lexer)
         .map_err(|err| {
-            let (message, span) = match err {
-                lalrpop_util::ParseError::InvalidToken { location } => (
+            use lalrpop_util::ParseError;
+
+            let (message, span, summary) = match err {
+                ParseError::InvalidToken { location } => (
                     "Invalid token".to_string(),
                     SimpleSpan::new(location, location + 1, file_id),
+                    None,
                 ),
-                lalrpop_util::ParseError::UnrecognizedEof { location, expected } => (
+                ParseError::UnrecognizedEof { location, expected } => (
                     format!(
                         "Unexpected end of file, expected one of: {}",
                         expected.join(", ")
                     ),
                     SimpleSpan::new(location, location, file_id),
+                    Some(concise_expected("Unexpected end of file", &expected)),
                 ),
-                lalrpop_util::ParseError::UnrecognizedToken { token, expected } => (
-                    format!(
-                        "Unexpected token: {:?}, expected one of: {}",
-                        token.1,
-                        expected.join(", ")
-                    ),
-                    SimpleSpan::new(token.0, token.2, file_id),
-                ),
-                lalrpop_util::ParseError::ExtraToken { token } => (
+                ParseError::UnrecognizedToken { token, expected } => {
+                    let span = SimpleSpan::new(token.0, token.2, file_id);
+                    let text = source.get(token.0..token.2).unwrap_or("");
+                    let excerpt: String = text.chars().take(24).collect();
+                    let suffix = if excerpt.len() < text.len() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!(
+                            "Unexpected token: {:?}, expected one of: {}",
+                            token.1,
+                            expected.join(", ")
+                        ),
+                        span,
+                        Some(concise_expected(
+                            &format!("Unexpected token {excerpt:?}{suffix}"),
+                            &expected,
+                        )),
+                    )
+                }
+                ParseError::ExtraToken { token } => (
                     format!("Extra token: {:?}", token.1),
                     SimpleSpan::new(token.0, token.2, file_id),
+                    None,
                 ),
-                lalrpop_util::ParseError::User { error } => {
-                    (error.to_string(), error.span(file_id))
-                }
+                ParseError::User { error } => (error.to_string(), error.span(file_id), None),
             };
-            Diagnostic::error(span, message)
+            let diagnostic = Diagnostic::error(span, message);
+            match summary {
+                Some(summary) => diagnostic.with_summary(summary),
+                None => diagnostic,
+            }
         })?;
 
     Ok((ast, type_store))
+}
+
+fn concise_expected(unexpected: &str, expected: &[String]) -> String {
+    if expected.is_empty() {
+        return unexpected.to_owned();
+    }
+    let mut labels: Vec<_> = expected.iter().map(String::as_str).collect();
+    // A delimiter is often useful when a token on the following line triggered
+    // the error. List valid alternatives; do not assert a delimiter is missing.
+    labels.sort_by_key(|label| match *label {
+        "\";\"" => 0,
+        "\")\"" | "\"]\"" | "\"}\"" | "\",\"" => 1,
+        _ => 2,
+    });
+    let omitted = labels.len().saturating_sub(4);
+    labels.truncate(4);
+    let alternatives = labels.join(", ");
+    if omitted > 0 {
+        format!("{unexpected}; expected {alternatives} or {omitted} other alternatives")
+    } else {
+        format!("{unexpected}; expected {alternatives}")
+    }
 }

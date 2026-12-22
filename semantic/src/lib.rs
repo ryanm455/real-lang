@@ -56,15 +56,25 @@ pub(crate) fn call_unary_method(
     ))
 }
 
+/// Check frontend semantics, including ownership, without emitting or dumping code.
+pub fn check_frontend(
+    ast: &mut Vec<Stmt>,
+    file_id: FileId,
+    type_store: TypeStorage,
+) -> Result<TypeStorage, Vec<Diagnostic>> {
+    let mut type_store = analyzer::analysis(ast, file_id, type_store)?;
+    desugar::desugar(ast, &mut type_store).map_err(|e| vec![e])?;
+    ownership::lower(ast, &mut type_store).map_err(|e| vec![e])?;
+    Ok(type_store)
+}
+
 pub fn semantic_processing(
     ast: &mut Vec<Stmt>,
     file_id: FileId,
     type_store: TypeStorage,
     analyze_only: bool,
 ) -> Result<TypeStorage, Vec<Diagnostic>> {
-    let mut type_store = analyzer::analysis(ast, file_id, type_store)?;
-    desugar::desugar(ast, &mut type_store).map_err(|e| vec![e])?;
-    ownership::lower(ast, &mut type_store).map_err(|e| vec![e])?;
+    let mut type_store = check_frontend(ast, file_id, type_store)?;
 
     if analyze_only {
         for stmt in ast {

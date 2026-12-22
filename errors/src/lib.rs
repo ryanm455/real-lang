@@ -78,6 +78,7 @@ pub struct Diagnostic {
     pub message: String,
     pub span: SimpleSpan,
     pub notes: Vec<(SimpleSpan, String)>,
+    summary: Option<String>,
 }
 
 impl Diagnostic {
@@ -86,7 +87,21 @@ impl Diagnostic {
             message: message.into(),
             span,
             notes: Vec::new(),
+            summary: None,
         }
+    }
+
+    /// A concise rendering for tools, while the usual human diagnostic keeps full detail.
+    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = Some(summary.into());
+        self
+    }
+
+    pub fn into_summary(mut self) -> Self {
+        if let Some(summary) = self.summary.take() {
+            self.message = summary;
+        }
+        self
     }
 
     pub fn with_note(mut self, span: SimpleSpan, message: impl Into<String>) -> Self {

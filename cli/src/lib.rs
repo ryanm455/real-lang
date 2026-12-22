@@ -1,18 +1,19 @@
-use ariadne::Report;
 use codegen::compiler::Compiler;
-use errors::{Diagnostic, FileId, SimpleSpan, error_report};
+use errors::{Diagnostic, FileId, SimpleSpan};
 pub use ir::OptLevel;
 use semantic::semantic_processing;
 use std::{borrow::Cow, collections::HashMap, path::Path};
 
 mod api_docs;
+mod check;
+pub use check::package_json;
+use check::{Code, Entry};
 mod modules;
 pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 
-type ReportTy = Report<'static, SimpleSpan>;
 type SourceMap = HashMap<&'static str, Cow<'static, str>>;
-type Diagnostics = (Vec<ReportTy>, SourceMap);
+pub struct Diagnostics(Vec<Entry>, SourceMap);
 
 include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
 
@@ -35,11 +36,50 @@ pub struct CompileOptions<'a> {
     pub mode: CompileMode,
 }
 
-fn to_diagnostics(errs: impl IntoIterator<Item = Diagnostic>, sources: SourceMap) -> Diagnostics {
-    (
-        errs.into_iter().map(Diagnostic::to_report).collect(),
+fn to_diagnostics(
+    code: Code,
+    errs: impl IntoIterator<Item = Diagnostic>,
+    sources: SourceMap,
+) -> Diagnostics {
+    Diagnostics(
+        errs.into_iter()
+            .map(|diagnostic| Entry::new(code, diagnostic))
+            .collect(),
         sources,
     )
+}
+
+/// Type-check a source file or local package without writing or emitting code.
+pub fn check(file_name: &Path, project: Option<&packages::Project>) -> Result<(), Diagnostics> {
+    let (file, mut program) = load_program(file_name, project, false, false)?;
+    semantic::check_frontend(&mut program.statements, file, program.types)
+        .map_err(|errors| to_diagnostics(Code::Semantic, errors, program.sources))?;
+    Ok(())
+}
+
+impl Diagnostics {
+    /// Render check diagnostics, with bounded syntax summaries and source order.
+    pub fn render_check(mut self, json: bool) -> String {
+        self.0 = self
+            .0
+            .into_iter()
+            .map(|entry| Entry::new(entry.code, entry.diagnostic.into_summary()))
+            .collect();
+        self.0.sort_by(|a, b| {
+            let ord = |entry: &Entry| {
+                let span = entry.diagnostic.span;
+                (span.file_id, span.start, span.end, entry.code)
+            };
+            ord(a)
+                .cmp(&ord(b))
+                .then(a.diagnostic.message.cmp(&b.diagnostic.message))
+        });
+        if json {
+            check::json(&self.0)
+        } else {
+            diagnostics(self)
+        }
+    }
 }
 
 pub fn compile(
@@ -64,7 +104,7 @@ pub fn compile(
 
     let analyze_only = options.mode == CompileMode::AnalyzeOnly;
     type_store = semantic_processing(&mut combined_ast, file, type_store, analyze_only)
-        .map_err(|errs| to_diagnostics(errs, sources_map.clone()))?;
+        .map_err(|errs| to_diagnostics(Code::Semantic, errs, sources_map.clone()))?;
 
     if analyze_only {
         return Ok(None);
@@ -79,11 +119,11 @@ pub fn compile(
     } else {
         ir::build(combined_ast, file, type_store, options.opt_level)
     }
-    .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
+    .map_err(|err| to_diagnostics(Code::Codegen, [err], sources_map.clone()))?;
     let mut compiler = Compiler::new(options.opt_level, options.verbose, options.emit_ir, file);
     compiler
         .compile_ir(&program, options.emit_mir)
-        .map_err(|err| to_diagnostics([err], sources_map))?;
+        .map_err(|err| to_diagnostics(Code::Codegen, [err], sources_map))?;
     Ok(Some(compiler))
 }
 
@@ -101,10 +141,14 @@ fn load_program(
     let absolute = std::path::absolute(file_name).map_err(|err| {
         let file = FileId::intern(&file_name.display().to_string());
         let name = file.as_str();
-        let report = error_report(SimpleSpan::dummy(file))
-            .with_message(format!("Cannot resolve {name}: {err}"))
-            .finish();
-        (vec![report], HashMap::from([(name, Cow::Borrowed(""))]))
+        to_diagnostics(
+            Code::Source,
+            [Diagnostic::error(
+                SimpleSpan::dummy(file),
+                format!("Cannot resolve {name}: {err}"),
+            )],
+            HashMap::from([(name, Cow::Borrowed(""))]),
+        )
     })?;
     let file = FileId::intern(&absolute.display().to_string());
     if verbose {
@@ -117,7 +161,7 @@ fn load_program(
         sources_map.insert(stdlib_file, Cow::Borrowed(text));
         let (ast, store) =
             parse_source(stdlib_file, text, type_store, SourceOrigin::StandardLibrary)
-                .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
+                .map_err(|err| to_diagnostics(Code::Syntax, [err], sources_map.clone()))?;
         type_store = store;
         combined_ast.extend(ast);
     }
@@ -143,18 +187,19 @@ pub fn generate_api_docs(
     let (file, mut program) = load_program(file_name, project, false, true)?;
     // Type-check the package but do not lower native code or print analysis logs.
     semantic::analyzer::analysis(&mut program.statements, file, program.types)
-        .map_err(|errors| to_diagnostics(errors, program.sources))?;
+        .map_err(|errors| to_diagnostics(Code::Semantic, errors, program.sources))?;
     Ok(program
         .documentation
         .expect("documentation was requested")
         .render())
 }
 
-pub fn diagnostics((reports, sources): Diagnostics) -> String {
+pub fn diagnostics(Diagnostics(entries, sources): Diagnostics) -> String {
     let mut cache = ariadne::sources(sources);
     let mut output = Vec::new();
-    for report in reports {
-        report
+    for entry in entries {
+        entry
+            .into_report()
             .write(&mut cache, &mut output)
             .expect("write diagnostic");
     }

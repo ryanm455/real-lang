@@ -5,8 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ariadne::Label;
-use errors::{Diagnostic, FileId, SimpleSpan, error_report};
+use errors::{Diagnostic, FileId, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::{
     SourceOrigin,
@@ -17,32 +16,11 @@ use syntax::{
 };
 
 use crate::{
-    Diagnostics, ReportTy, SourceMap,
+    Diagnostics, SourceMap,
     api_docs::ApiDocs,
+    check::{Code, Entry as DiagnosticEntry},
     packages::{self, Project},
 };
-
-enum ImportError {
-    Diagnostic(Diagnostic),
-    Import(SimpleSpan, String),
-}
-
-impl ImportError {
-    fn into_report(self) -> ReportTy {
-        match self {
-            Self::Diagnostic(err) => err.to_report(),
-            Self::Import(span, message) => {
-                let builder = error_report(span).with_message(&message);
-                let builder = if span.start == span.end {
-                    builder
-                } else {
-                    builder.with_label(Label::new(span).with_message(message))
-                };
-                builder.finish()
-            }
-        }
-    }
-}
 
 type Exports = HashMap<Symbol, (Symbol, bool)>;
 
@@ -80,7 +58,7 @@ pub(super) fn load(
         documentation: document.then(ApiDocs::default),
     };
     if let Err(report) = loader.entry(path, file) {
-        return Err((vec![report.into_report()], loader.sources));
+        return Err(Diagnostics(vec![report], loader.sources));
     }
     Ok(ParsedProgram {
         statements: loader.statements,
@@ -102,8 +80,8 @@ struct Loader<'project> {
     statements: Vec<Stmt>,
 }
 
-fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
-    ImportError::Import(span, message.into())
+fn report(span: SimpleSpan, message: impl Into<String>) -> DiagnosticEntry {
+    DiagnosticEntry::new(Code::Import, Diagnostic::error(span, message))
 }
 
 impl Loader<'_> {
@@ -122,11 +100,14 @@ impl Loader<'_> {
         path: &Path,
         file: FileId,
         origin: SimpleSpan,
-    ) -> Result<SourceUnit, ImportError> {
+    ) -> Result<SourceUnit, DiagnosticEntry> {
         let display = file.as_str();
         let source = fs::read_to_string(path).map_err(|err| {
             self.sources.entry(display).or_insert(Cow::Borrowed(""));
-            report(origin, format!("Cannot read {display}: {err}"))
+            DiagnosticEntry::new(
+                Code::Source,
+                Diagnostic::error(origin, format!("Cannot read {display}: {err}")),
+            )
         })?;
         if self.verbose {
             println!("Parsing {display}");
@@ -134,12 +115,12 @@ impl Loader<'_> {
         self.sources.insert(display, Cow::Owned(source.clone()));
         let types = std::mem::take(&mut self.types);
         let (unit, types) = parse_unit(display, &source, types, SourceOrigin::User)
-            .map_err(ImportError::Diagnostic)?;
+            .map_err(|diagnostic| DiagnosticEntry::new(Code::Syntax, diagnostic))?;
         self.types = types;
         Ok(unit)
     }
 
-    fn entry(&mut self, path: &Path, file: FileId) -> Result<(), ImportError> {
+    fn entry(&mut self, path: &Path, file: FileId) -> Result<(), DiagnosticEntry> {
         let span = SimpleSpan::dummy(file);
         let mut unit = self.read_file(path, file, span)?;
         let package = self.project.map(|project| project.root_name.as_str());
@@ -171,7 +152,7 @@ impl Loader<'_> {
         imports: &[Import],
         declared: &Names,
         package: Option<&str>,
-    ) -> Result<Names, ImportError> {
+    ) -> Result<Names, DiagnosticEntry> {
         let mut visible = declared.clone();
         for import in imports {
             if import.names.is_empty() {
@@ -217,7 +198,7 @@ impl Loader<'_> {
         &self,
         import: &Import,
         source_package: Option<&str>,
-    ) -> Result<ModuleFile, ImportError> {
+    ) -> Result<ModuleFile, DiagnosticEntry> {
         let pieces = import
             .path
             .iter()
@@ -276,7 +257,7 @@ impl Loader<'_> {
         path: &Path,
         imported_at: SimpleSpan,
         package: Option<&str>,
-    ) -> Result<(), ImportError> {
+    ) -> Result<(), DiagnosticEntry> {
         if self.loaded.contains_key(path) {
             return Ok(());
         }
