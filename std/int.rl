@@ -49,6 +49,49 @@ struct Int: ExpressibleByIntegerLiteral, Equatable, Comparable, Describable {
         ret new Bool { value: Builtin.int64_ge(self.value, other.value) };
     }
 
+    pub static fn minValue() -> Int { ret -9223372036854775807 - 1; }
+    pub static fn maxValue() -> Int { ret 9223372036854775807; }
+
+    pub fn checkedAbs(self: Self) -> Int? {
+        if self == Int.minValue() { ret Optional.none(); }
+        ret Optional.some(if self < 0 { -self } else { self });
+    }
+
+    pub fn toFloat(self: Self) -> Float {
+        ret new Float { value: Builtin.int64_to_float64(self.value) };
+    }
+
+    pub fn toFloatExact(self: Self) -> Float? {
+        let converted = self.toFloat();
+        let exact = match converted.toInt() { some(value) => value == self, none => false };
+        if exact { ret Optional.some(converted); }
+        ret Optional.none();
+    }
+
+    pub fn bitAnd(self: Self, other: Int) -> Int {
+        ret new Int { value: Builtin.int64_and(self.value, other.value) };
+    }
+
+    pub fn bitOr(self: Self, other: Int) -> Int {
+        ret new Int { value: Builtin.int64_or(self.value, other.value) };
+    }
+
+    pub fn bitXor(self: Self, other: Int) -> Int {
+        ret new Int { value: Builtin.int64_xor(self.value, other.value) };
+    }
+
+    pub fn shiftLeft(self: Self, count: Int) -> Int {
+        ret new Int { value: Builtin.int64_shl(self.value, count.value) };
+    }
+
+    pub fn shiftRight(self: Self, count: Int) -> Int {
+        ret new Int { value: Builtin.int64_shr(self.value, count.value) };
+    }
+
+    pub fn bitNot(self: Self) -> Int {
+        ret new Int { value: Builtin.int64_not(self.value) };
+    }
+
     pub fn describe(self: Self) -> String {
         if self == 0 { ret "0"; }
         // Keep the dividend signed so the smallest Int never needs negating.

@@ -24,6 +24,8 @@ struct Bool: ExpressibleByBooleanLiteral, Equatable, Comparable, Describable {
     pub fn <=(self: Self, other: Self) -> Bool { ret !(other < self); }
     pub fn >=(self: Self, other: Self) -> Bool { ret !(self < other); }
 
+    pub fn xor(self: Self, other: Self) -> Bool { ret self != other; }
+
     pub fn describe(self: Self) -> String {
         if self { ret "true"; }
         ret "false";

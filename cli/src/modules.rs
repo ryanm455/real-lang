@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ariadne::{Config, IndexType, Label, Report, ReportKind, Source};
-use errors::{FileId, IntoDiagnosticReport, SimpleSpan};
+use ariadne::{Label, Source};
+use errors::{FileId, IntoDiagnosticReport, SimpleSpan, error_report};
 use symbols::interner::Symbol;
 use syntax::{
     SourceOrigin,
@@ -15,10 +15,19 @@ use syntax::{
     type_provider::TypeStorage,
 };
 
-use crate::{Diagnostics, LEXICAL, ReportTy, SourceMap};
+use crate::{
+    Diagnostics, LEXICAL, ReportTy, SourceMap,
+    packages::{self, Project},
+};
 
 type ImportError = Box<ReportTy>;
 type Exports = HashMap<Symbol, (Symbol, bool)>;
+
+struct ModuleFile {
+    module: String,
+    path: PathBuf,
+    package: Option<String>,
+}
 
 pub(super) struct ParsedProgram {
     pub statements: Vec<Stmt>,
@@ -32,6 +41,7 @@ pub(super) fn load(
     types: TypeStorage,
     sources: SourceMap,
     verbose: bool,
+    project: Option<&Project>,
 ) -> Result<ParsedProgram, Diagnostics> {
     let mut loader = Loader {
         root: PathBuf::new(),
@@ -41,6 +51,8 @@ pub(super) fn load(
         stack: Vec::new(),
         loaded: HashMap::new(),
         statements: Vec::new(),
+        project,
+        next_module: 0,
     };
     if let Err(report) = loader.entry(path, display) {
         return Err((vec![*report], loader.sources));
@@ -52,8 +64,10 @@ pub(super) fn load(
     })
 }
 
-struct Loader {
+struct Loader<'project> {
     root: PathBuf,
+    project: Option<&'project Project>,
+    next_module: usize,
     types: TypeStorage,
     sources: SourceMap,
     verbose: bool,
@@ -64,9 +78,7 @@ struct Loader {
 
 fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
     let message = message.into();
-    let builder = Report::build(ReportKind::Error, span)
-        .with_config(Config::default().with_index_type(IndexType::Byte))
-        .with_message(&message);
+    let builder = error_report(span).with_message(&message);
     let builder = if span.start == span.end {
         builder
     } else {
@@ -75,7 +87,7 @@ fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
     Box::new(builder.finish())
 }
 
-impl Loader {
+impl Loader<'_> {
     fn read_file(
         &mut self,
         path: &Path,
@@ -124,7 +136,8 @@ impl Loader {
                     }
                 }
             }
-            let names = self.include_imports(&unit.imports, &declared)?;
+            let package = self.project.map(|project| project.root_name.as_str());
+            let names = self.include_imports(&unit.imports, &declared, package)?;
             resolve_names(&mut unit.statements, &declared, &names, &mut self.types);
             self.stack.pop();
         }
@@ -136,14 +149,20 @@ impl Loader {
         &mut self,
         imports: &[Import],
         declared: &Names,
+        package: Option<&str>,
     ) -> Result<Names, ImportError> {
         let mut visible = declared.clone();
         for import in imports {
             if import.names.is_empty() {
                 return Err(report(import.span, "An import must list at least one name"));
             }
-            let (module, path) = self.discover(import)?;
-            self.read_module(&module, &path, import.span)?;
+            let found = self.discover(import, package)?;
+            let ModuleFile {
+                module,
+                path,
+                package,
+            } = found;
+            self.read_module(&module, &path, import.span, package.as_deref())?;
             let exports = &self.loaded[&path];
             for &name in &import.names {
                 let Some(&(resolved, public)) = exports.get(&name) else {
@@ -174,23 +193,35 @@ impl Loader {
         Ok(visible)
     }
 
-    fn discover(&self, import: &Import) -> Result<(String, PathBuf), ImportError> {
+    fn discover(
+        &self,
+        import: &Import,
+        source_package: Option<&str>,
+    ) -> Result<ModuleFile, ImportError> {
         let pieces = import
             .path
             .iter()
             .map(|name| name.as_str())
             .collect::<Vec<_>>();
         let name = pieces.join("::");
-        let mut file = self.root.clone();
-        file.extend(pieces);
-        file.set_extension("rl");
+        let (package, file) = if let Some((project, source)) = self.project.zip(source_package) {
+            let (name, file) = project.resolve_import(source, &pieces);
+            (Some(name), file)
+        } else {
+            (None, packages::source_file(&self.root, &pieces))
+        };
         let canonical = file.canonicalize().map_err(|err| {
             report(
                 import.span,
                 format!("Cannot find module {name} ({}): {err}", file.display()),
             )
         })?;
-        if !canonical.starts_with(&self.root) {
+        let allowed = if let Some((project, target)) = self.project.zip(package.as_deref()) {
+            project.permits_source(target, &canonical)
+        } else {
+            canonical.starts_with(&self.root)
+        };
+        if !allowed {
             return Err(report(
                 import.span,
                 format!("Module {name} resolves outside the project root"),
@@ -212,7 +243,11 @@ impl Loader {
                 format!("Cyclic module import: {}", cycle.join(" -> ")),
             ));
         }
-        Ok((name, canonical))
+        Ok(ModuleFile {
+            module: name,
+            path: canonical,
+            package,
+        })
     }
 
     fn read_module(
@@ -220,12 +255,15 @@ impl Loader {
         module: &str,
         path: &Path,
         imported_at: SimpleSpan,
+        package: Option<&str>,
     ) -> Result<(), ImportError> {
         if self.loaded.contains_key(path) {
             return Ok(());
         }
         let display = Box::leak(path.display().to_string().into_boxed_str());
         self.stack.push(path.to_path_buf());
+        let module_id = self.next_module;
+        self.next_module += 1;
         let mut unit = self.read_file(path, display, imported_at)?;
         let mut local = Names::new();
         let mut exports = Exports::new();
@@ -244,7 +282,12 @@ impl Loader {
             let (name, public) = declaration(statement).unwrap();
             // '$' is not an identifier character. The separator cannot occur
             // in a source name, so distinct module/name pairs stay distinct.
-            let resolved = Symbol::intern(&format!("$module${module}${name}"));
+            let identity = if package.is_some() {
+                format!("$package_module${module_id}${name}")
+            } else {
+                format!("$module${module}${name}")
+            };
+            let resolved = Symbol::intern(&identity);
             if local.insert(name, resolved).is_some() {
                 return Err(report(
                     statement.span,
@@ -253,7 +296,7 @@ impl Loader {
             }
             exports.insert(name, (resolved, public));
         }
-        let visible = self.include_imports(&unit.imports, &local)?;
+        let visible = self.include_imports(&unit.imports, &local, package)?;
         resolve_names(&mut unit.statements, &local, &visible, &mut self.types);
         self.statements.extend(unit.statements);
         self.loaded.insert(path.to_path_buf(), exports);

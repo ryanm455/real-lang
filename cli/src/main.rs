@@ -15,7 +15,15 @@ use std::{
 struct Args {
     // Input file to compile
     #[clap(value_parser)]
-    input: PathBuf,
+    input: Option<PathBuf>,
+
+    /// Build a local package from a Real manifest instead of a single source.
+    #[clap(long, value_parser)]
+    manifest_path: Option<PathBuf>,
+
+    /// Require the existing lock file to match, without rewriting it.
+    #[clap(long)]
+    locked: bool,
 
     // Emit IR
     #[clap(short, long)]
@@ -61,7 +69,10 @@ fn package_file(
     }
 
     let compiled_file = output_path.with_extension("o");
-    fs::write(&compiled_file, compiler.output().expect("Output failed"))?;
+    let object = compiler
+        .output()
+        .map_err(|error| std::io::Error::other(error.value))?;
+    fs::write(&compiled_file, object)?;
 
     if verbose {
         println!(
@@ -73,26 +84,26 @@ fn package_file(
 
     let mut command = if cfg!(not(target_os = "windows")) {
         let mut cmd = Command::new("gcc");
-        cmd.args([
-            "-no-pie",
-            "-o",
-            output_path.to_str().unwrap(),
-            compiled_file.to_str().unwrap(),
-        ]);
+        cmd.args(["-no-pie", "-o"])
+            .arg(output_path)
+            .arg(&compiled_file);
         cmd
     } else {
         let mut cmd = Command::new("link");
-        cmd.arg(compiled_file.to_str().unwrap()).args([
-            "/subsystem:console",
-            &format!("/out:{}", output_path.to_str().unwrap()),
-            "kernel32.lib",
-            "legacy_stdio_definitions.lib",
-            "msvcrt.lib",
-        ]);
+        let mut output_arg = std::ffi::OsString::from("/out:");
+        output_arg.push(output_path);
+        cmd.arg(&compiled_file)
+            .arg("/subsystem:console")
+            .arg(output_arg)
+            .args(["kernel32.lib", "legacy_stdio_definitions.lib", "msvcrt.lib"]);
         cmd
     };
 
     command.args(includes);
+    if cfg!(not(target_os = "windows")) {
+        // Cranelift can lower rounding to libm calls on baseline CPUs.
+        command.arg("-lm");
+    }
     let output = command.output()?;
 
     if output.status.success() {
@@ -110,8 +121,26 @@ fn main() {
 
     let started = Instant::now();
 
+    let project = match (&args.input, &args.manifest_path) {
+        (None, Some(path)) => Some(
+            cli::packages::open(path, args.locked).unwrap_or_else(|err| {
+                eprintln!("Package error: {err}");
+                std::process::exit(1);
+            }),
+        ),
+        (Some(_), None) if !args.locked => None,
+        _ => {
+            eprintln!("Specify one entry file or --manifest-path; --locked requires a manifest");
+            std::process::exit(2);
+        }
+    };
+    let input = project
+        .as_ref()
+        .map(|project| &project.entry)
+        .or(args.input.as_ref())
+        .unwrap();
     let output_path = args.output.unwrap_or_else(|| {
-        args.input.with_extension(if cfg!(target_os = "windows") {
+        input.with_extension(if cfg!(target_os = "windows") {
             "exe"
         } else {
             ""
@@ -119,24 +148,39 @@ fn main() {
     });
 
     if args.verbose {
-        println!("Input file: {}", args.input.display());
+        println!("Input file: {}", input.display());
         println!("Output file: {}", output_path.display());
         println!("Optimization level: {}", args.opt_level);
     }
 
-    match cli::compile_file(
-        &args.input,
-        &args.opt_level,
-        args.verbose,
-        args.parse_only,
-        args.analyze_only,
-    ) {
+    let result = if let Some(project) = &project {
+        cli::compile_project_file(
+            input,
+            project,
+            &args.opt_level,
+            args.verbose,
+            args.parse_only,
+            args.analyze_only,
+        )
+    } else {
+        cli::compile_file(
+            input,
+            &args.opt_level,
+            args.verbose,
+            args.parse_only,
+            args.analyze_only,
+        )
+    };
+    match result {
         Ok(Some(compiler)) => {
             if args.emit_ir {
                 // Emit IR
                 let output_ir = compiler.emit_ir();
                 let output_file = output_path.with_extension("ll");
-                std::fs::write(output_file, output_ir).expect("Failed to write IR");
+                if let Err(error) = fs::write(&output_file, output_ir) {
+                    eprintln!("Cannot write IR to {}: {error}", output_file.display());
+                    std::process::exit(1);
+                }
             }
 
             match package_file(compiler, &output_path, &args.include_paths, args.verbose) {
@@ -146,6 +190,12 @@ fn main() {
                             "Compilation failed: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
+                        std::process::exit(1);
+                    }
+                    if let Some(project) = &project
+                        && let Err(err) = project.write_lock()
+                    {
+                        eprintln!("Package error: {err}");
                         std::process::exit(1);
                     }
                 }
