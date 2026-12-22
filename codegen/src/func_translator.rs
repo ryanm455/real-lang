@@ -182,6 +182,18 @@ impl<'a> FunctionTranslator<'a> {
                 self.translate_record(&expr.ty, fields.iter().map(|(_, field)| field))
             }
             ast::ExprKind::Tuple(items) => self.translate_record(&expr.ty, items.iter()),
+            ast::ExprKind::FunctionValue(name) => {
+                let id = self.fn_env.get(name).ok_or_else(|| {
+                    Located::new(
+                        CodegenError::UndefinedFunction {
+                            name: name.to_string(),
+                        },
+                        expr.span,
+                    )
+                })?;
+                let reference = self.module.declare_func_in_func(*id, self.builder.func);
+                Ok(self.builder.ins().func_addr(self.ptr_type, reference))
+            }
             ast::ExprKind::Variable(var) => {
                 if self.value_env.lookup(var).is_none() && self.global_vars.contains_key(var) {
                     let value = self.get_global_value_ptr(var)?;
@@ -319,12 +331,18 @@ impl<'a> FunctionTranslator<'a> {
     ) -> Result<Value, Located<CodegenError>> {
         let result = self.layouts.get(result_ty, self.store)?;
         let destination = result.indirect().then(|| self.allocate(&result));
+        let indirect_target = if matches!(callee.ty.get_kind(self.store), TypeKind::Callable(..)) {
+            Some(self.translate_expr(callee)?)
+        } else {
+            None
+        };
         let mut arg_values = Vec::new();
         arg_values.extend(destination);
-        let TypeKind::Function(signature) = callee.ty.get_kind(self.store) else {
-            unreachable!()
-        };
-        let signature = signature.clone();
+        let signature = callee
+            .ty
+            .get_kind(self.store)
+            .signature(callee.span)
+            .expect("callable checked by analysis");
         let mut writebacks = vec![];
         // Lambda lifting prepends borrowed captures to the original arguments.
         let captures = args.len().saturating_sub(signature.params.len());
@@ -354,54 +372,70 @@ impl<'a> FunctionTranslator<'a> {
             arg_values.push(value);
         }
 
-        let func_name = match &callee.kind {
-            ast::ExprKind::Variable(v) => v,
-            i => {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: format!("Unsupported callee: {:?}", i),
+        let inst = if let Some(target) = indirect_target {
+            let mut sig = self.module.make_signature();
+            sig.params.extend(
+                arg_values
+                    .iter()
+                    .map(|arg| AbiParam::new(self.builder.func.dfg.value_type(*arg))),
+            );
+            if let Some(scalar) = result.scalar {
+                sig.returns.push(AbiParam::new(scalar));
+            }
+            let signature = self.builder.import_signature(sig);
+            self.builder
+                .ins()
+                .call_indirect(signature, target, &arg_values)
+        } else {
+            let func_name = match &callee.kind {
+                ast::ExprKind::Variable(v) => v,
+                i => {
+                    return Err(Located::new(
+                        CodegenError::UnsupportedOperation {
+                            message: format!("Unsupported callee: {:?}", i),
+                        },
+                        SimpleSpan::new(0, 0, self.file_id),
+                    ));
+                }
+            };
+
+            if let Some(value) = self.translate_numeric_builtin(func_name.as_str(), &arg_values) {
+                return Ok(value);
+            }
+            if let ("Builtin_write_byte", [byte]) = (func_name.as_str(), arg_values.as_slice()) {
+                // C putchar accepts an unsigned byte promoted to int, including NUL.
+                let mut sig = self.module.make_signature();
+                sig.params.push(AbiParam::new(types::I32));
+                sig.returns.push(AbiParam::new(types::I32));
+                let id = self
+                    .module
+                    .declare_function("putchar", Linkage::Import, &sig)
+                    .map_err(|e| {
+                        Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: e.to_string(),
+                            },
+                            callee.span,
+                        )
+                    })?;
+                let output = self.module.declare_func_in_func(id, self.builder.func);
+                let arg = self.builder.ins().uextend(types::I32, *byte);
+                self.builder.ins().call(output, &[arg]);
+                return Ok(self.null());
+            }
+            let func_id = self.fn_env.get(func_name).ok_or_else(|| {
+                Located::new(
+                    CodegenError::UndefinedFunction {
+                        name: func_name.to_string(),
                     },
                     SimpleSpan::new(0, 0, self.file_id),
-                ));
-            }
-        };
-
-        if let Some(value) = self.translate_numeric_builtin(func_name.as_str(), &arg_values) {
-            return Ok(value);
-        }
-        if let ("Builtin_write_byte", [byte]) = (func_name.as_str(), arg_values.as_slice()) {
-            // C putchar accepts an unsigned byte promoted to int, including NUL.
-            let mut sig = self.module.make_signature();
-            sig.params.push(AbiParam::new(types::I32));
-            sig.returns.push(AbiParam::new(types::I32));
-            let id = self
+                )
+            })?;
+            let func_ref = self
                 .module
-                .declare_function("putchar", Linkage::Import, &sig)
-                .map_err(|e| {
-                    Located::new(
-                        CodegenError::UnsupportedOperation {
-                            message: e.to_string(),
-                        },
-                        callee.span,
-                    )
-                })?;
-            let output = self.module.declare_func_in_func(id, self.builder.func);
-            let arg = self.builder.ins().uextend(types::I32, *byte);
-            self.builder.ins().call(output, &[arg]);
-            return Ok(self.null());
-        }
-        let func_id = self.fn_env.get(func_name).ok_or_else(|| {
-            Located::new(
-                CodegenError::UndefinedFunction {
-                    name: func_name.to_string(),
-                },
-                SimpleSpan::new(0, 0, self.file_id),
-            )
-        })?;
-        let func_ref = self
-            .module
-            .declare_func_in_func(*func_id, self.builder.func);
-        let inst = self.builder.ins().call(func_ref, &arg_values);
+                .declare_func_in_func(*func_id, self.builder.func);
+            self.builder.ins().call(func_ref, &arg_values)
+        };
         for (arg, addr, layout) in writebacks {
             let value = self.read_at(addr, &layout);
             self.assign_value(arg, value)?;

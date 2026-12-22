@@ -166,7 +166,7 @@ impl LambdaLifter {
     }
     fn lift_expr(&mut self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
-            ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => expr.kind,
             ExprKind::Temporary(value, name, cleanup) => {
                 ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
             }
@@ -541,22 +541,15 @@ impl LambdaLifter {
         args: Vec<Expr>,
         generic_args: Option<Vec<Type>>,
     ) -> Result<ExprKind, Located<SemanticError>> {
-        let old_name = match &func.kind {
-            ExprKind::Variable(n) => n,
-            ExprKind::Access(composite, _) => {
-                // If it's an access, we need to replace the composite part
-                // and then use the method name as the 'old_name' for lookup.
-                // The actual lifting will happen for the function itself.
-                return self.replace_call(composite.clone(), args, generic_args);
-            }
-            _ => {
-                return Err(Located::new(
-                    SemanticError::InvalidCallExpression {
-                        message: "Invalid callee in replace_call".to_string(),
-                    },
-                    SimpleSpan::new(0, 0, self.file_id),
-                ));
-            }
+        let ExprKind::Variable(old_name) = &func.kind else {
+            return Ok(ExprKind::Call(CallExpr {
+                callee: Box::new(self.replace_expr(*func)?),
+                args: args
+                    .into_iter()
+                    .map(|arg| self.replace_expr(arg))
+                    .collect::<Result<_, _>>()?,
+                generic_args,
+            }));
         };
 
         let args = args
@@ -601,6 +594,23 @@ impl LambdaLifter {
     fn replace_expr(&self, expr: Expr) -> Result<Expr, Located<SemanticError>> {
         let new_kind = match expr.kind {
             ExprKind::Literal(_) | ExprKind::Variable(_) => expr.kind,
+            ExprKind::FunctionValue(name) => {
+                if let Some((function, captures)) = self.lifted_functions.get(&name) {
+                    if !captures.is_empty() {
+                        return Err(Located::new(
+                            SemanticError::InvalidOperation {
+                                message:
+                                    "Capturing functions cannot be used as function values yet"
+                                        .into(),
+                            },
+                            expr.span,
+                        ));
+                    }
+                    ExprKind::FunctionValue(function.borrow().prototype.name)
+                } else {
+                    ExprKind::FunctionValue(name)
+                }
+            }
             ExprKind::Temporary(value, name, cleanup) => ExprKind::Temporary(
                 Box::new(self.replace_expr(*value)?),
                 name,

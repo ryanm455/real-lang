@@ -288,3 +288,38 @@ fn an_imported_alias_cannot_name_string_storage() {
         "lib.rl:2:",
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_functions_support_callable_signatures_using_module_types() {
+    let (dir, main) = project(&[
+        (
+            "main.rl",
+            "import {Item, read, apply} from helper;
+             let f: fn(Item) -> Int = read;
+             print(apply(f, new Item { value: 8 }));",
+        ),
+        (
+            "helper.rl",
+            "pub struct Item { let value: Int; }
+             pub fn read(x: Item) -> Int { ret x.value; }
+             pub fn apply(f: fn(Item) -> Int, x: Item) -> Int { ret f(x); }",
+        ),
+    ]);
+    let executable = dir.path().join("program");
+    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .arg(main)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(executable).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"8\n");
+    assert!(output.stderr.is_empty());
+}
