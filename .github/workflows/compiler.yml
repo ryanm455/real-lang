@@ -11,3 +11,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
+
+  test-macos-arm64:
+    name: Native tests (macOS arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up native Rust nightly
+        run: |
+          rustup toolchain install nightly --profile minimal
+          test "$(rustc +nightly -vV | sed -n 's/^host: //p')" = aarch64-apple-darwin
+      - run: cargo +nightly test --workspace --no-fail-fast
