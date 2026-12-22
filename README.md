@@ -8,7 +8,7 @@ This project has been in development for many years (on and off) with the langua
 
 ## Running the compiler
 
-Build from the repository root with Rust nightly. Native compilation on Linux requires GCC. The build embeds the top-level sources in [std](std/), so the resulting compiler works from any directory. The entry file can also [import declarations from other files](SYNTAX.md#modules). To build a local package with a manifest and lock, see [local packages](docs/PACKAGES.md).
+Build from the repository root with Rust nightly. Native compilation uses the platform C toolchain (GCC on Linux or Xcode Command Line Tools on macOS). The build embeds the top-level sources in [std](std/), so the resulting compiler works from any directory. The entry file can also [import declarations from other files](SYNTAX.md#modules). To build a local package with a manifest and lock, see [local packages](docs/PACKAGES.md).
 
 ```sh
 cargo run -p cli -- --analyze-only examples/collection.rl
@@ -37,6 +37,16 @@ Hello, Ada!
 Hello, Zoë!
 ```
 
+Use `--emit-mir` during compilation to write the compiler's mid-level
+control-flow IR next to the executable. For a reference build, add
+`--no-mir-opt` to skip MIR optimisation without changing the Cranelift
+optimisation level selected by `-O`:
+
+```sh
+cargo run -p cli -- -O speed --emit-mir examples/array.rl -o /tmp/real-array-opt
+cargo run -p cli -- -O speed --no-mir-opt --emit-mir examples/array.rl -o /tmp/real-array-reference
+```
+
 Generate a public [API reference](docs/API_DOCUMENTATION.md) with `--emit-docs`.
 
 ## Testing
@@ -47,7 +57,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
 
-The [portable fixtures](compiler-tests/src/lib.rs) compile through the same frontend as the CLI. The [integration tests](cli/tests/) also run native Linux programs and check their results, bounds traps, IR output and destructor order. See [verification](docs/COMPILER_DESIGN_NOTES.md#verifying-changes) for focused checks.
+The [portable fixtures](compiler-tests/src/lib.rs) use the same frontend as the CLI. The [integration tests](cli/tests/) exercise native programs on Linux and Apple Silicon macOS. Linux also runs the platform-specific C aggregate ABI and allocation-instrumentation tests. See [verification](docs/COMPILER_DESIGN_NOTES.md#verifying-changes) for focused checks.
 
 ## Project vision
 
