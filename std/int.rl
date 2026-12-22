@@ -1,4 +1,4 @@
-struct Int: ExpressibleByIntegerLiteral, Equatable, Comparable, Describable {
+struct Int: ExpressibleByIntegerLiteral, Equatable, Comparable, Describable, Hashable {
     let value: Builtin.Int64;
 
     pub fn init(value: Int) -> Int {
@@ -48,6 +48,8 @@ struct Int: ExpressibleByIntegerLiteral, Equatable, Comparable, Describable {
     pub fn >=(self: Int, other: Int) -> Bool {
         ret new Bool { value: Builtin.int64_ge(self.value, other.value) };
     }
+
+    pub fn hash(self: Self) -> Int { ret self; }
 
     pub fn describe(self: Self) -> String {
         if self == 0 { ret "0"; }
