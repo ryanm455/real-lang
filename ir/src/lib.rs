@@ -6,11 +6,18 @@ pub mod opt;
 pub mod verify;
 
 use errors::{Diagnostic, FileId};
-use syntax::{ast::Stmt, type_provider::TypeStorage};
+use syntax::ast::Stmt;
 
 pub use lower::lower_program;
 pub use mir::*;
 pub use opt::OptLevel;
+pub mod ty {
+    pub use syntax::ty::*;
+}
+pub use syntax::{
+    ast::{Literal, ParamMode, Prototype, UnaryOp},
+    type_provider::TypeStorage,
+};
 pub use verify::{verify_function, verify_program};
 
 /// Lower post-`lambda_lift` AST to verified, optimized MIR.
@@ -18,11 +25,11 @@ pub fn build(
     ast: Vec<Stmt>,
     file_id: FileId,
     store: TypeStorage,
-    opt_level: &str,
+    opt_level: OptLevel,
 ) -> Result<Program, Diagnostic> {
     let mut program = lower_program(ast, file_id, store)?;
     verify_program(&program)?;
-    opt::optimize(&mut program, OptLevel::parse(opt_level));
+    opt::optimize(&mut program, opt_level);
     verify_program(&program)?;
     Ok(program)
 }

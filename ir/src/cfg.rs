@@ -13,12 +13,37 @@ pub fn predecessors(func: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// Bitmatrix dominators: `doms[b][a]` is true iff `a` dominates `b`.
-pub fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<bool>> {
-    let mut doms = vec![vec![true; n]; n];
+/// Blocks reachable from `bb0` via CFG edges.
+pub fn reachable_blocks(func: &Function) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut reachable = vec![false; n];
     if n == 0 {
-        return doms;
+        return reachable;
     }
+    let mut queue = VecDeque::new();
+    reachable[0] = true;
+    queue.push_back(0usize);
+    while let Some(bb) = queue.pop_front() {
+        for succ in func.blocks[bb].term.successors() {
+            let idx = succ.index();
+            if !reachable[idx] {
+                reachable[idx] = true;
+                queue.push_back(idx);
+            }
+        }
+    }
+    reachable
+}
+
+/// Bitmatrix dominators: `doms[b][a]` is true iff `a` dominates `b`.
+/// Unreachable blocks have an all-`false` row.
+pub fn dominators(func: &Function, preds: &[Vec<usize>]) -> Vec<Vec<bool>> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let reachable = reachable_blocks(func);
+    let mut doms: Vec<Vec<bool>> = (0..n).map(|b| vec![reachable[b]; n]).collect();
     doms[0] = vec![false; n];
     doms[0][0] = true;
 
@@ -26,14 +51,22 @@ pub fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<bool>> {
     while changed {
         changed = false;
         for b in 1..n {
-            if preds[b].is_empty() {
+            if !reachable[b] {
                 continue;
             }
             let mut new_dom = vec![true; n];
+            let mut has_reachable_pred = false;
             for &p in &preds[b] {
+                if !reachable[p] {
+                    continue;
+                }
+                has_reachable_pred = true;
                 for i in 0..n {
                     new_dom[i] &= doms[p][i];
                 }
+            }
+            if !has_reachable_pred {
+                continue;
             }
             new_dom[b] = true;
             if new_dom != doms[b] {
@@ -49,11 +82,14 @@ pub fn dominates(doms: &[Vec<bool>], a: usize, b: usize) -> bool {
     doms[b][a]
 }
 
-/// Immediate dominator of each reachable block (`idom[0] = None`).
+/// Immediate dominator of each reachable block (`idom[0] = None`; unreachable blocks yield `None`).
 pub fn immediate_dominators(doms: &[Vec<bool>]) -> Vec<Option<usize>> {
     let n = doms.len();
     let mut idom = vec![None; n];
     for b in 1..n {
+        if !doms[b][b] {
+            continue;
+        }
         // The immediate dominator is the unique strict dominator `d` dominated by all other strict dominators of `b`.
         let strict: Vec<usize> = (0..n).filter(|&d| d != b && doms[b][d]).collect();
         idom[b] = strict

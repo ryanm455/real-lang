@@ -1,5 +1,5 @@
 //! Constant propagation, folding, branch/switch simplification, CFG cleanup, and DCE.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use syntax::{
     ast::{Literal, UnaryOp},
@@ -222,18 +222,20 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
     }
 
     let resolve_local = |mut id: LocalId| -> Result<LocalId, Literal> {
-        for _ in 0..16 {
+        let mut visited = None::<HashSet<LocalId>>;
+        loop {
             if let Some(c) = consts.get(&id) {
                 return Err(c.clone());
             }
             match aliases.get(&id) {
-                Some(&next) if next != id => id = next,
-                _ => break,
+                Some(&next) if next != id => {
+                    if !visited.get_or_insert_with(HashSet::new).insert(id) {
+                        return Ok(id);
+                    }
+                    id = next;
+                }
+                _ => return Ok(id),
             }
-        }
-        match consts.get(&id) {
-            Some(c) => Err(c.clone()),
-            None => Ok(id),
         }
     };
 
@@ -383,11 +385,16 @@ fn simplify_cfg(func: &mut Function) -> bool {
         }
     }
     let resolve_bb = |mut bb: BlockId| {
-        for _ in 0..16 {
-            if let Some(next) = forward[bb.index()] {
-                bb = next;
-            } else {
-                break;
+        let Some(first) = forward[bb.index()] else {
+            return bb;
+        };
+        let mut visited = HashSet::new();
+        visited.insert(bb);
+        bb = first;
+        while visited.insert(bb) {
+            match forward[bb.index()] {
+                Some(next) => bb = next,
+                None => break,
             }
         }
         bb
@@ -411,18 +418,7 @@ fn simplify_cfg(func: &mut Function) -> bool {
     }
 
     // 2. Reachability from bb0.
-    let mut reachable = vec![false; func.blocks.len()];
-    let mut queue = VecDeque::new();
-    reachable[0] = true;
-    queue.push_back(BlockId(0));
-    while let Some(bb) = queue.pop_front() {
-        for succ in func.blocks[bb.index()].term.successors() {
-            if !reachable[succ.index()] {
-                reachable[succ.index()] = true;
-                queue.push_back(succ);
-            }
-        }
-    }
+    let mut reachable = cfg::reachable_blocks(func);
 
     // 3. Merge linear single-predecessor jump chains.
     let mut pred_count = vec![0u32; func.blocks.len()];

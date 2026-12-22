@@ -7,32 +7,27 @@ use syntax::ty::{Type, TypeKind};
 use syntax::type_provider::TypeStorage;
 use syntax::visit::{TryAstMut, try_walk_expr_mut};
 
-pub fn desugar(ast: &mut Vec<Stmt>, type_store: TypeStorage) -> Result<TypeStorage, Diagnostic> {
+pub fn desugar(ast: &mut Vec<Stmt>, type_store: &mut TypeStorage) -> Result<(), Diagnostic> {
     let mut desugarer = Desugarer::new(type_store);
-    desugarer.desugar(ast)?;
-    Ok(desugarer.type_store)
+    desugarer.desugar(ast)
 }
 
-pub(crate) struct Desugarer {
+pub(crate) struct Desugarer<'a> {
     composites: HashMap<Symbol, Vec<(Symbol, Option<Expr>)>>,
-    type_store: TypeStorage,
+    type_store: &'a mut TypeStorage,
 }
 
-impl Desugarer {
-    pub(crate) fn new(type_store: TypeStorage) -> Self {
+impl<'a> Desugarer<'a> {
+    pub(crate) fn new(type_store: &'a mut TypeStorage) -> Self {
         Desugarer {
             composites: HashMap::new(),
             type_store,
         }
     }
 
-    pub(crate) fn into_store(self) -> TypeStorage {
-        self.type_store
-    }
-
-    pub(crate) fn register_structs<'a>(
+    pub(crate) fn register_structs<'s>(
         &mut self,
-        declarations: impl IntoIterator<Item = &'a Stmt>,
+        declarations: impl IntoIterator<Item = &'s Stmt>,
     ) {
         for stmt in declarations {
             if let StmtKind::Struct(def) = &stmt.kind {
@@ -93,7 +88,7 @@ impl Desugarer {
                 // Preserve side effects of a Nil call without returning a machine value.
                 if expr
                     .as_ref()
-                    .is_some_and(|e| matches!(e.ty.get_kind(&self.type_store), TypeKind::Nil))
+                    .is_some_and(|e| matches!(e.ty.get_kind(self.type_store), TypeKind::Nil))
                 {
                     out.push(Stmt::new(StmtKind::Expr(expr.take().unwrap()), stmt.span));
                 }
@@ -178,7 +173,7 @@ impl Desugarer {
                 }
                 StmtKind::Fn(mut method) => {
                     method.prototype.name =
-                        Symbol::intern(&format!("{struct_name}_{}", method.prototype.name));
+                        crate::mangle_method(struct_name, method.prototype.name);
                     methods.push(Stmt::new(StmtKind::Fn(method), body.span));
                 }
                 _ => {
@@ -196,7 +191,7 @@ impl Desugarer {
     }
 }
 
-impl TryAstMut for Desugarer {
+impl TryAstMut for Desugarer<'_> {
     type Error = Diagnostic;
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), Self::Error> {
@@ -226,7 +221,7 @@ impl TryAstMut for Desugarer {
                 let fn_ty = call
                     .callee
                     .ty
-                    .get_kind(&self.type_store)
+                    .get_kind(self.type_store)
                     .signature(call.callee.span)
                     .ok_or_else(|| {
                         Diagnostic::error(
@@ -242,11 +237,8 @@ impl TryAstMut for Desugarer {
                 }
                 call.generic_args = None;
                 if let Some(parent) = fn_ty.parent {
-                    let call_name = Symbol::intern(&format!(
-                        "{}_{}",
-                        self.type_store.composite(parent).name.as_str(),
-                        fn_ty.name.as_str(),
-                    ));
+                    let call_name =
+                        crate::mangle_method(self.type_store.composite(parent).name, fn_ty.name);
                     let callee_ty = call.callee.ty;
                     let prev_callee = std::mem::replace(
                         call.callee.as_mut(),
@@ -275,7 +267,7 @@ impl TryAstMut for Desugarer {
                 };
                 self.visit_expr(&mut inner)?;
                 *expr = crate::call_unary_method(
-                    &mut self.type_store,
+                    self.type_store,
                     target,
                     *inner,
                     "init",

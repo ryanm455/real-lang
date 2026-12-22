@@ -77,11 +77,12 @@ fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
     }
 
     let root_of = |mut id: LocalId| -> LocalId {
-        for _ in 0..16 {
-            match parent_alias.get(&id) {
-                Some(&p) if p != id => id = p,
-                _ => break,
-            }
+        let mut visited = None::<HashSet<LocalId>>;
+        while let Some(&p) = parent_alias.get(&id)
+            && p != id
+            && visited.get_or_insert_with(HashSet::new).insert(id)
+        {
+            id = p;
         }
         id
     };

@@ -35,7 +35,7 @@ pub struct TypeStorage {
     protocols: Vec<ProtocolType>,
     stdlib_files: HashSet<FileId>,
     /// Ownership assumptions used only while checking generic declarations.
-    pub abstract_parameters: HashMap<Symbol, ValueSemantics>,
+    pub abstract_parameters: HashMap<CompositeId, ValueSemantics>,
     /// Concrete name to template and resolved arguments, shared with ownership lowering.
     pub specializations: HashMap<Symbol, (Symbol, Vec<Type>)>,
     type_map: HashMap<TypeKind, usize>,
@@ -162,7 +162,7 @@ impl TypeStorage {
                     if let Some(element) = store.array_element(def.name) {
                         return Shared.max(visit(store, element.get_id(), seen));
                     }
-                    if let Some(semantics) = store.abstract_parameters.get(&def.name) {
+                    if let Some(semantics) = store.abstract_parameters.get(cid) {
                         return *semantics;
                     }
                     if def.has_destructor(store) {
@@ -199,6 +199,15 @@ impl TypeStorage {
                 self.composite(*id).name.to_string()
             }
             TypeKind::Protocol(id) => self.protocol(*id).name.to_string(),
+            TypeKind::GenericInstance(base, args) => format!(
+                "{}<{}>",
+                self.describe(self.get(*base)),
+                args.iter()
+                    .map(|id| self.describe(self.get(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            TypeKind::Access(obj, field) => format!("{}.{field}", self.describe(self.get(*obj))),
             TypeKind::Tuple(items) => {
                 let fields = items
                     .iter()

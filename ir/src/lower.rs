@@ -656,9 +656,10 @@ impl Lowerer<'_> {
             }
             ExprKind::Array(items) => {
                 let elem_ty = match expr.ty.get_kind(self.store) {
-                    TypeKind::Composite(cid) => {
-                        self.store.composite(*cid).types[&Symbol::intern("Element")]
-                    }
+                    TypeKind::Composite(cid) => self
+                        .store
+                        .array_element(self.store.composite(*cid).name)
+                        .expect("array literal must have Array<T> type"),
                     _ => unreachable!("array literal must have Array<T> type"),
                 };
                 let mut lowered = Vec::with_capacity(items.len());

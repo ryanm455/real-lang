@@ -5,7 +5,7 @@ use cranelift_codegen::Context;
 use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use func_translator::FunctionTranslator;
-use syntax::ast;
+use ir::{ParamMode, Prototype};
 use target_lexicon::Triple;
 
 use crate::*;
@@ -26,7 +26,7 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn new(opt_level: &str, verbose: bool, emit_ir: bool, file_id: FileId) -> Self {
+    pub fn new(opt_level: ir::OptLevel, verbose: bool, emit_ir: bool, file_id: FileId) -> Self {
         let module = Self::init_module(opt_level);
         if verbose {
             println!("\nModule is initialized with optimization level of: {opt_level}");
@@ -65,12 +65,12 @@ impl Compiler {
         result
     }
 
-    fn init_module(opt_level: &str) -> ObjectModule {
+    fn init_module(opt_level: ir::OptLevel) -> ObjectModule {
         let triple = Triple::host();
         let mut flag_builder = settings::builder();
         flag_builder.set("use_colocated_libcalls", "false").unwrap();
         flag_builder.set("is_pic", "true").unwrap();
-        flag_builder.set("opt_level", opt_level).unwrap();
+        flag_builder.set("opt_level", opt_level.as_str()).unwrap();
 
         let isa_builder = cranelift_codegen::isa::lookup(triple).unwrap();
         let isa = isa_builder
@@ -166,7 +166,7 @@ impl Compiler {
 
     fn build_internal_abi(
         &mut self,
-        proto: &ast::Prototype,
+        proto: &Prototype,
         store: &TypeStorage,
     ) -> Result<InternalAbi, Diagnostic> {
         let result_layout = self.layouts.get(&proto.ty, store)?;
@@ -175,7 +175,7 @@ impl Compiler {
         let mut scalar_mut_params = Vec::new();
         for (index, param) in proto.params.iter().enumerate() {
             let layout = self.layouts.value(&param.ty, store)?;
-            if param.mode == ast::ParamMode::Mutate {
+            if param.mode == ParamMode::Mutate {
                 if let Some(ty) = layout.scalar {
                     scalar_mut_params.push((index, ty));
                 }
@@ -193,7 +193,7 @@ impl Compiler {
 
     fn declare_function(
         &mut self,
-        prototype: &ast::Prototype,
+        prototype: &Prototype,
         linkage: Linkage,
         allow_internal_abi: bool,
         store: &TypeStorage,
@@ -269,7 +269,7 @@ impl Compiler {
 
     fn translate_signature(
         &mut self,
-        proto: &ast::Prototype,
+        proto: &Prototype,
         foreign: Option<&ffi::ForeignAbi>,
         internal: Option<&InternalAbi>,
         store: &TypeStorage,
@@ -302,7 +302,7 @@ impl Compiler {
                 continue;
             }
             let layout = self.layouts.value(&param.ty, store)?;
-            let abi = if param.mode == ast::ParamMode::Mutate {
+            let abi = if param.mode == ParamMode::Mutate {
                 if internal.is_some_and(|abi| abi.is_scalar_mut(index)) {
                     layout.scalar.unwrap()
                 } else {

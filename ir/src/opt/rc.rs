@@ -110,7 +110,7 @@ fn elide_last_use_copies(
                 TypeKind::Composite(id) => {
                     let d = store.composite(*id);
                     if d.cases.is_empty() {
-                        let arr = d.name.as_str().starts_with("Array<");
+                        let arr = store.array_element(d.name).is_some();
                         (arr, arr || d.name.as_str() == "String")
                     } else {
                         (false, false)

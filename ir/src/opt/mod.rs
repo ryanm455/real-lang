@@ -9,8 +9,9 @@ pub mod rc;
 
 use crate::mir::Program;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptLevel {
+    #[default]
     None,
     Speed,
     SpeedAndSize,
@@ -25,8 +26,22 @@ impl OptLevel {
         }
     }
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Speed => "speed",
+            Self::SpeedAndSize => "speed_and_size",
+        }
+    }
+
     pub fn is_optimized(self) -> bool {
         !matches!(self, Self::None)
+    }
+}
+
+impl std::fmt::Display for OptLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

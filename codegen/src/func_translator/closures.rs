@@ -1,6 +1,6 @@
 //! First-class callable handles: code, a nullable environment, and its drop thunk.
 use super::*;
-use syntax::ty::BufferOp;
+use ir::ty::BufferOp;
 
 impl FunctionTranslator<'_> {
     fn function_address(&mut self, name: Symbol, span: SimpleSpan) -> Result<Value, Diagnostic> {

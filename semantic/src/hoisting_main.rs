@@ -9,8 +9,8 @@ use syntax::{
 pub fn hoist_main(
     ast: &mut Vec<Stmt>,
     file_id: FileId,
-    mut type_store: TypeStorage,
-) -> Result<TypeStorage, Diagnostic> {
+    type_store: &mut TypeStorage,
+) -> Result<(), Diagnostic> {
     let dummy_span = SimpleSpan::dummy(file_id);
     let mut new_ast = Vec::new();
     let mut main_body = Vec::new();
@@ -44,7 +44,7 @@ pub fn hoist_main(
             StmtKind::Fn(..) | StmtKind::Prototype(..) => new_ast.push(stmt),
             _ => {
                 return Err(Diagnostic::error(
-                    dummy_span,
+                    stmt.span,
                     "Invalid top level statement: Only variable declarations, expressions, if statements, while loops, for loops, functions, and prototypes are allowed at the top level",
                 ));
             }
@@ -80,5 +80,5 @@ pub fn hoist_main(
     ));
 
     *ast = new_ast;
-    Ok(type_store)
+    Ok(())
 }

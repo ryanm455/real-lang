@@ -113,10 +113,17 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum LexerError {
     PrivateBuiltin(usize, usize),
     InvalidToken(usize, usize),
+}
+
+impl LexerError {
+    pub fn span(self, file_id: FileId) -> SimpleSpan {
+        let (Self::PrivateBuiltin(start, end) | Self::InvalidToken(start, end)) = self;
+        SimpleSpan::new(start, end, file_id)
+    }
 }
 
 impl fmt::Display for LexerError {

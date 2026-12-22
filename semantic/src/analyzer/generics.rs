@@ -81,7 +81,7 @@ impl Analyzer {
         // Check moves and borrows on the isolated declarations, using exactly
         // the same lowering as concrete calls. Referenced layouts are needed
         // for constructors, but their method bodies must stay untouched.
-        let mut lower = crate::desugar::Desugarer::new(checker.type_store);
+        let mut lower = crate::desugar::Desugarer::new(&mut checker.type_store);
         lower.register_structs(
             ast.iter().chain(
                 self.pending_stmts
@@ -91,8 +91,7 @@ impl Analyzer {
             ),
         );
         lower.desugar(&mut declarations).map_err(|e| vec![e])?;
-        let mut store = lower.into_store();
-        crate::ownership::lower(&mut declarations, &mut store).map_err(|e| vec![e])
+        crate::ownership::lower(&mut declarations, &mut checker.type_store).map_err(|e| vec![e])
     }
 
     fn check_return_paths(&mut self, stmt: &Stmt) {
@@ -108,9 +107,6 @@ impl Analyzer {
     }
 
     fn opaque_type(&mut self, name: Symbol, span: SimpleSpan) -> (Type, CompositeId) {
-        self.type_store
-            .abstract_parameters
-            .insert(name, ValueSemantics::MoveOnly);
         let cid = self.type_store.add_composite(SyntaxCompositeType {
             cases: vec![],
             name,
@@ -120,6 +116,9 @@ impl Analyzer {
             conformances: Vec::new(),
             template: None,
         });
+        self.type_store
+            .abstract_parameters
+            .insert(cid, ValueSemantics::MoveOnly);
         let ty = Type::new(self.type_store.add(TypeKind::Composite(cid)), span);
         (ty, cid)
     }
@@ -152,7 +151,7 @@ impl Analyzer {
                 // which buffers, if any, must be retained for each copy.
                 self.type_store
                     .abstract_parameters
-                    .insert(name, ValueSemantics::Trivial);
+                    .insert(cid, ValueSemantics::Trivial);
                 continue;
             }
             self.type_store.composite_mut(cid).conformances.push(pid);

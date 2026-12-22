@@ -2,7 +2,7 @@
 //! This does not change Real's internal pointer-and-destination convention.
 use super::*;
 use errors::{Diagnostic, SimpleSpan};
-use syntax::ast::{ParamMode, Prototype};
+use ir::{ParamMode, Prototype};
 
 #[derive(Clone)]
 pub(crate) struct ForeignAbi {

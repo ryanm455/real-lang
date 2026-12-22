@@ -1,7 +1,7 @@
 //! Compiler-private operations used by the standard library's Array<T>.
 use super::*;
 use cranelift_codegen::ir::TrapCode;
-use syntax::ty::BufferOp;
+use ir::ty::BufferOp;
 
 // A single allocation holds an i64 owner count followed by aligned data.
 // All supported native element alignments are at most eight bytes.

@@ -175,10 +175,10 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         .unwrap();
 
     if args.emit_docs {
-        if args.emit_ir || args.parse_only || args.analyze_only {
+        if args.emit_ir || args.emit_mir || args.parse_only || args.analyze_only {
             return Err((
                 2,
-                "--emit-docs cannot be combined with --emit-ir, --parse-only or --analyze-only"
+                "--emit-docs cannot be combined with --emit-ir, --emit-mir, --parse-only or --analyze-only"
                     .into(),
             ));
         }
@@ -197,6 +197,26 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         return Ok(());
     }
 
+    let mode = match (args.parse_only, args.analyze_only) {
+        (true, true) => {
+            return Err((
+                2,
+                "--parse-only and --analyze-only cannot be combined".into(),
+            ));
+        }
+        (true, false) => cli::CompileMode::ParseOnly,
+        (false, true) => cli::CompileMode::AnalyzeOnly,
+        (false, false) => cli::CompileMode::Build,
+    };
+    if mode != cli::CompileMode::Build && (args.emit_ir || args.emit_mir) {
+        return Err((
+            2,
+            "--parse-only and --analyze-only cannot be combined with --emit-ir or --emit-mir"
+                .into(),
+        ));
+    }
+
+    let opt_level = cli::OptLevel::parse(&args.opt_level);
     let output_path = args
         .output
         .unwrap_or_else(|| input.with_extension(EXE_EXTENSION));
@@ -204,18 +224,19 @@ fn run(args: Args) -> Result<(), (i32, String)> {
     if args.verbose {
         println!("Input file: {}", input.display());
         println!("Output file: {}", output_path.display());
-        println!("Optimization level: {}", args.opt_level);
+        println!("Optimization level: {opt_level}");
     }
 
     let compiled = cli::compile(
         input,
-        project.as_ref(),
-        &args.opt_level,
-        args.verbose,
-        args.emit_ir,
-        args.emit_mir,
-        args.parse_only,
-        args.analyze_only,
+        cli::CompileOptions {
+            project: project.as_ref(),
+            opt_level,
+            verbose: args.verbose,
+            emit_ir: args.emit_ir,
+            emit_mir: args.emit_mir,
+            mode,
+        },
     )
     .map_err(|diagnostics| (1, cli::diagnostics(diagnostics)))?;
 

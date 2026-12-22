@@ -1,6 +1,7 @@
 use ariadne::Report;
 use codegen::compiler::Compiler;
 use errors::{Diagnostic, FileId, SimpleSpan, error_report};
+pub use ir::OptLevel;
 use semantic::semantic_processing;
 use std::{borrow::Cow, collections::HashMap, path::Path};
 
@@ -15,6 +16,24 @@ type Diagnostics = (Vec<ReportTy>, SourceMap);
 
 include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompileMode {
+    #[default]
+    Build,
+    ParseOnly,
+    AnalyzeOnly,
+}
+
+#[derive(Default)]
+pub struct CompileOptions<'a> {
+    pub project: Option<&'a packages::Project>,
+    pub opt_level: OptLevel,
+    pub verbose: bool,
+    pub emit_ir: bool,
+    pub emit_mir: bool,
+    pub mode: CompileMode,
+}
+
 fn to_diagnostics(errs: impl IntoIterator<Item = Diagnostic>, sources: SourceMap) -> Diagnostics {
     (
         errs.into_iter().map(Diagnostic::to_report).collect(),
@@ -22,33 +41,27 @@ fn to_diagnostics(errs: impl IntoIterator<Item = Diagnostic>, sources: SourceMap
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compile(
     file_name: &Path,
-    project: Option<&packages::Project>,
-    opt_level: &str,
-    verbose: bool,
-    emit_ir: bool,
-    emit_mir: bool,
-    parse_only: bool,
-    analyze_only: bool,
+    options: CompileOptions<'_>,
 ) -> Result<Option<Compiler>, Diagnostics> {
-    let (file, program) = load_program(file_name, project, verbose, false)?;
+    let (file, program) = load_program(file_name, options.project, options.verbose, false)?;
     let mut combined_ast = program.statements;
     let mut type_store = program.types;
     let sources_map = program.sources;
 
-    if parse_only {
+    if options.mode == CompileMode::ParseOnly {
         for stmt in combined_ast {
             println!("{stmt}");
         }
         return Ok(None);
     }
 
-    if verbose {
+    if options.verbose {
         println!("[2/3] Running Semantic Analysis & Transformations");
     }
 
+    let analyze_only = options.mode == CompileMode::AnalyzeOnly;
     type_store = semantic_processing(&mut combined_ast, file, type_store, analyze_only)
         .map_err(|errs| to_diagnostics(errs, sources_map.clone()))?;
 
@@ -56,15 +69,15 @@ pub fn compile(
         return Ok(None);
     }
 
-    if verbose {
+    if options.verbose {
         println!("[3/3] Compiling");
     }
 
-    let program = ir::build(combined_ast, file, type_store, opt_level)
+    let program = ir::build(combined_ast, file, type_store, options.opt_level)
         .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
-    let mut compiler = Compiler::new(opt_level, verbose, emit_ir, file);
+    let mut compiler = Compiler::new(options.opt_level, options.verbose, options.emit_ir, file);
     compiler
-        .compile_ir(&program, emit_mir)
+        .compile_ir(&program, options.emit_mir)
         .map_err(|err| to_diagnostics([err], sources_map))?;
     Ok(Some(compiler))
 }

@@ -73,9 +73,15 @@ fn discover(root: &Path, filter: Option<&str>) -> io::Result<Vec<Case>> {
 }
 
 fn build(source: &Path, executable: &Path, project: Option<&Project>) -> Result<(), String> {
-    let compiler = cli::compile(source, project, "none", false, false, false, false, false)
-        .map_err(cli::diagnostics)?
-        .ok_or_else(|| "Compiler did not produce a native program".to_string())?;
+    let compiler = cli::compile(
+        source,
+        cli::CompileOptions {
+            project,
+            ..Default::default()
+        },
+    )
+    .map_err(cli::diagnostics)?
+    .ok_or_else(|| "Compiler did not produce a native program".to_string())?;
     package_file(compiler, executable, &[])
 }
 

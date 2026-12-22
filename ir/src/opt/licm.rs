@@ -31,7 +31,7 @@ fn hoist_once(func: &mut Function, store: &TypeStorage) -> bool {
         return false;
     }
     let preds = cfg::predecessors(func);
-    let doms = cfg::dominators(n, &preds);
+    let doms = cfg::dominators(func, &preds);
     let mut loops = cfg::natural_loops(func, &preds, &doms);
     if loops.is_empty() {
         return false;

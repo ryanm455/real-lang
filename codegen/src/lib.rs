@@ -1,9 +1,9 @@
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId};
 use errors::{Diagnostic, SimpleSpan};
+use ir::ty;
 use std::collections::HashMap;
 use symbols::interner::Symbol;
-use syntax::ty;
 
 pub mod compiler;
 mod ffi;
@@ -40,7 +40,7 @@ struct FuncEnv {
 }
 type GlobalVars = HashMap<Symbol, DataId>;
 
-use syntax::type_provider::TypeStorage;
+use ir::TypeStorage;
 use ty::{BuiltinType, TypeKind};
 
 mod layout;

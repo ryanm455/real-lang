@@ -18,6 +18,10 @@ pub(crate) fn invalid(span: SimpleSpan, message: impl Into<String>) -> Diagnosti
     Diagnostic::error(span, format!("Invalid operation: {}", message.into()))
 }
 
+pub(crate) fn mangle_method(owner: Symbol, method: impl std::fmt::Display) -> Symbol {
+    Symbol::intern(&format!("{owner}_{method}"))
+}
+
 /// Synthesize a direct call to a 1-argument lowered method (`{Struct}_{method}`)
 /// such as `_init` or `_drop`.
 pub(crate) fn call_unary_method(
@@ -33,7 +37,7 @@ pub(crate) fn call_unary_method(
         return Err(invalid(span, "Invalid method target"));
     };
     let def = store.composite(id);
-    let name = Symbol::intern(&format!("{}_{method}", def.name));
+    let name = mangle_method(def.name, method);
     let func = def
         .method(Symbol::intern(method))
         .filter(|f| f.params.len() == 1)
@@ -58,8 +62,8 @@ pub fn semantic_processing(
     type_store: TypeStorage,
     analyze_only: bool,
 ) -> Result<TypeStorage, Vec<Diagnostic>> {
-    let type_store = analyzer::analysis(ast, file_id, type_store)?;
-    let mut type_store = desugar::desugar(ast, type_store).map_err(|e| vec![e])?;
+    let mut type_store = analyzer::analysis(ast, file_id, type_store)?;
+    desugar::desugar(ast, &mut type_store).map_err(|e| vec![e])?;
     ownership::lower(ast, &mut type_store).map_err(|e| vec![e])?;
 
     if analyze_only {
@@ -69,8 +73,7 @@ pub fn semantic_processing(
         return Ok(type_store);
     }
 
-    let mut type_store =
-        hoisting_main::hoist_main(ast, file_id, type_store).map_err(|e| vec![e])?;
+    hoisting_main::hoist_main(ast, file_id, &mut type_store).map_err(|e| vec![e])?;
     lambda_lift::lambda_lift(ast, file_id, &mut type_store).map_err(|e| vec![e])?;
     Ok(type_store)
 }

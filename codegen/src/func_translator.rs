@@ -12,9 +12,11 @@ use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind, TrapCode};
 use cranelift_module::{DataDescription, Linkage, Module};
 use cranelift_object::ObjectModule;
-use ir::{BlockId, CallArg, Inst, LocalId, Operand, Place, PlaceRoot, Terminator};
+use ir::{
+    BlockId, CallArg, Inst, Literal, LocalId, Operand, ParamMode, Place, PlaceRoot, Terminator,
+    UnaryOp,
+};
 use symbols::interner::Symbol;
-use syntax::ast;
 
 use crate::*;
 use errors::{Diagnostic, SimpleSpan};
@@ -170,7 +172,7 @@ impl<'a> FunctionTranslator<'a> {
             }
             let input = inputs[index];
             index += 1;
-            let value = if param.mode == ast::ParamMode::Mutate && !layout.indirect() {
+            let value = if param.mode == ParamMode::Mutate && !layout.indirect() {
                 if internal.as_ref().is_some_and(|abi| abi.is_scalar_mut(i)) {
                     self.mut_return_vars.push(var);
                     input
@@ -248,11 +250,11 @@ impl<'a> FunctionTranslator<'a> {
                 Ok(self.read_at(ptr, &layout))
             }
             Operand::Const(lit, _ty) => Ok(match lit {
-                ast::Literal::Int(i) => self.builder.ins().iconst(types::I64, *i),
-                ast::Literal::Float(f) => self.builder.ins().f64const(f.into_inner()),
-                ast::Literal::Bool(b) => self.builder.ins().iconst(types::I8, i64::from(*b)),
-                ast::Literal::Nil => self.null(),
-                ast::Literal::Str(_) => unreachable!("string literals lower to Inst::StringLit"),
+                Literal::Int(i) => self.builder.ins().iconst(types::I64, *i),
+                Literal::Float(f) => self.builder.ins().f64const(f.into_inner()),
+                Literal::Bool(b) => self.builder.ins().iconst(types::I8, i64::from(*b)),
+                Literal::Nil => self.null(),
+                Literal::Str(_) => unreachable!("string literals lower to Inst::StringLit"),
             }),
         }
     }
@@ -349,12 +351,12 @@ impl<'a> FunctionTranslator<'a> {
             } => {
                 let rhs = self.eval_operand(operand)?;
                 let res = match op {
-                    ast::UnaryOp::Neg if self.builder.func.dfg.value_type(rhs).is_float() => {
+                    UnaryOp::Neg if self.builder.func.dfg.value_type(rhs).is_float() => {
                         self.builder.ins().fneg(rhs)
                     }
-                    ast::UnaryOp::Neg => self.builder.ins().ineg(rhs),
-                    ast::UnaryOp::Not => self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0),
-                    ast::UnaryOp::Pos => rhs,
+                    UnaryOp::Neg => self.builder.ins().ineg(rhs),
+                    UnaryOp::Not => self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0),
+                    UnaryOp::Pos => rhs,
                 };
                 self.builder.def_var(self.var(*dst), res);
             }
@@ -981,7 +983,7 @@ fn compute_owned_slots(func: &ir::Function, layouts: &[Option<Rc<Layout>>]) -> V
                 }
                 Inst::BufferOp {
                     dst: Some(id),
-                    op: syntax::ty::BufferOp::Take,
+                    op: ty::BufferOp::Take,
                     ..
                 } => mark(*id),
                 _ => {}

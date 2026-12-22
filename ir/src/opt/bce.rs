@@ -51,7 +51,7 @@ fn eliminate_counted_loop_checks(func: &mut Function) -> bool {
         return false;
     }
     let preds = cfg::predecessors(func);
-    let doms = cfg::dominators(n, &preds);
+    let doms = cfg::dominators(func, &preds);
     let loops = cfg::natural_loops(func, &preds, &doms);
 
     let mut known_nonneg_init: HashMap<LocalId, HashSet<usize>> = HashMap::new();

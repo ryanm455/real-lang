@@ -237,7 +237,7 @@ fn optimize_function(func: &mut Function, store: &TypeStorage) -> bool {
         return false;
     }
     let preds = cfg::predecessors(func);
-    let doms = cfg::dominators(n, &preds);
+    let doms = cfg::dominators(func, &preds);
     let idom = cfg::immediate_dominators(&doms);
     let writes = cfg::write_counts(func);
 

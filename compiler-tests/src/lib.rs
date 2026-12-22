@@ -4,7 +4,7 @@ mod tests {
     use std::path::Path;
     fn compile(name: &str, dir: &str) -> Result<(), String> {
         let path = Path::new("tests").join(dir).join(format!("{name}.rl"));
-        let compiler = cli::compile(&path, None, "none", false, false, false, false, false)
+        let compiler = cli::compile(&path, cli::CompileOptions::default())
             .map_err(cli::diagnostics)?
             .expect("native compiler");
         let object = compiler.output().map_err(|e| format!("{e:?}"))?;

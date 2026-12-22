@@ -99,7 +99,7 @@ impl Analyzer {
             let message = match kind {
                 TypeKind::Composite(cid) => {
                     let name = self.type_store.composite(*cid).name;
-                    if self.type_store.abstract_parameters.contains_key(&name) {
+                    if self.type_store.abstract_parameters.contains_key(cid) {
                         format!("Type parameter {name} has no declared requirement for `{symbol}`")
                     } else {
                         format!(
@@ -1325,7 +1325,7 @@ impl Analyzer {
                         self.type_store.set(expr.ty.get_id(), fn_ty);
                     }
                 } else {
-                    let msg = if self.type_store.abstract_parameters.contains_key(&name) {
+                    let msg = if self.type_store.abstract_parameters.contains_key(&cid) {
                         format!("Type parameter {name} has no declared requirement for `{member}`")
                     } else {
                         format!("Field not found in struct {name}: {member}")

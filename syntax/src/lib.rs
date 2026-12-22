@@ -92,11 +92,9 @@ pub fn parse_unit(
                     format!("Extra token: {:?}", token.1),
                     SimpleSpan::new(token.0, token.2, file_id),
                 ),
-                lalrpop_util::ParseError::User {
-                    error:
-                        error @ (LexerError::PrivateBuiltin(start, end)
-                        | LexerError::InvalidToken(start, end)),
-                } => (error.to_string(), SimpleSpan::new(start, end, file_id)),
+                lalrpop_util::ParseError::User { error } => {
+                    (error.to_string(), error.span(file_id))
+                }
             };
             Diagnostic::error(span, message)
         })?;
