@@ -42,6 +42,10 @@ struct Args {
     #[clap(long)]
     emit_mir: bool,
 
+    /// Skip MIR optimization for reference builds. Does not change the backend optimization level.
+    #[clap(long, conflicts_with_all = &["emit-docs", "parse-only", "analyze-only"])]
+    no_mir_opt: bool,
+
     // Output file name (default: input file name without extension)
     #[clap(short, long, value_parser)]
     output: Option<PathBuf>,
@@ -141,6 +145,12 @@ fn package_file(
 
 fn run(args: Args) -> Result<(), (i32, String)> {
     if let Some(CommandMode::Test(options)) = args.command {
+        if args.no_mir_opt {
+            return Err((
+                2,
+                "--no-mir-opt cannot be combined with the test subcommand".into(),
+            ));
+        }
         if args.emit_docs {
             return Err((
                 2,
@@ -225,6 +235,9 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         println!("Input file: {}", input.display());
         println!("Output file: {}", output_path.display());
         println!("Optimization level: {opt_level}");
+        if args.no_mir_opt {
+            println!("MIR optimization disabled");
+        }
     }
 
     let compiled = cli::compile(
@@ -232,6 +245,7 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         cli::CompileOptions {
             project: project.as_ref(),
             opt_level,
+            no_mir_opt: args.no_mir_opt,
             verbose: args.verbose,
             emit_ir: args.emit_ir,
             emit_mir: args.emit_mir,
