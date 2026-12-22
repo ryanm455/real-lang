@@ -86,13 +86,7 @@ impl Analyzer {
         Type::new(self.type_store.add(TypeKind::Invalid), span)
     }
 
-    pub(super) fn resolve_alias(
-        &mut self,
-        binding: Type,
-        args: &[Type],
-        span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Type {
+    pub(super) fn resolve_alias(&mut self, binding: Type, args: &[Type], span: SimpleSpan) -> Type {
         let Some(alias) = self.aliases.get(&binding.get_id()).cloned() else {
             return binding;
         };
@@ -126,7 +120,7 @@ impl Analyzer {
         // arguments retain the caller's types. Make redirects on a fresh copy.
         let scope = alias.scope.map(|scope| (*scope).clone());
         self.with_scope(scope, |this| {
-            this.resolve_type(&target, alias.owner, resolving);
+            this.resolve_type(&target, alias.owner);
         });
         self.active_aliases.remove(&alias.declaration);
         if args.is_empty()
@@ -146,7 +140,6 @@ impl Analyzer {
         args: &[Type],
         span: SimpleSpan,
         owner: Option<CompositeId>,
-        resolving: &mut HashSet<Symbol>,
     ) -> Type {
         match base.get_kind(&self.type_store).clone() {
             TypeKind::Named(name) => {
@@ -156,7 +149,7 @@ impl Analyzer {
                 if let Some(binding) = candidate
                     && self.aliases.contains_key(&binding.get_id())
                 {
-                    return self.resolve_alias(binding, args, span, resolving);
+                    return self.resolve_alias(binding, args, span);
                 }
                 match self.instantiate_struct(name, args, span) {
                     Ok(ty) => ty,
@@ -167,11 +160,11 @@ impl Analyzer {
                 }
             }
             TypeKind::Access(obj, member) => {
-                let Some(binding) = self.member_binding(obj, member, span, owner, resolving) else {
+                let Some(binding) = self.member_binding(obj, member, span, owner) else {
                     return self.invalid_type(span);
                 };
                 if self.aliases.contains_key(&binding.get_id()) {
-                    self.resolve_alias(binding, args, span, resolving)
+                    self.resolve_alias(binding, args, span)
                 } else {
                     self.fail_type(format!("Type is not generic: {member}"), span)
                 }
@@ -190,10 +183,9 @@ impl Analyzer {
         field: Symbol,
         span: SimpleSpan,
         owner: Option<CompositeId>,
-        resolving: &mut HashSet<Symbol>,
     ) -> Option<Type> {
         let obj = Type::new(obj, span);
-        self.resolve_type(&obj, owner, resolving);
+        self.resolve_type(&obj, owner);
         let message = match obj.get_kind(&self.type_store) {
             TypeKind::Composite(cid) => {
                 let def = self.type_store.composite(*cid);

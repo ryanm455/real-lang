@@ -81,11 +81,7 @@ impl FunctionTranslator<'_> {
             );
         }
         let bytes = self.builder.ins().imul_imm(count, i64::from(layout.size));
-        if self.ptr_type == types::I64 {
-            bytes
-        } else {
-            self.builder.ins().ireduce(self.ptr_type, bytes)
-        }
+        self.emit_ptr_int(bytes)
     }
 
     pub(super) fn buffer(

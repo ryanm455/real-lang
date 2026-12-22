@@ -194,6 +194,11 @@ fn canonical(path: &Path, kind: &str) -> Result<PathBuf> {
         .map_err(|err| format!("Cannot resolve {kind} {}: {err}", path.display()))
 }
 
+pub fn portable_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 struct Resolver {
     root: PathBuf,
     current: Vec<PathBuf>,
@@ -204,8 +209,8 @@ impl Resolver {
     fn relative(&self, path: &Path) -> Result<String> {
         path.strip_prefix(&self.root)
             .ok()
-            .and_then(|path| path.to_str())
-            .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
+            .filter(|path| path.to_str().is_some())
+            .map(portable_path)
             .ok_or_else(|| {
                 format!(
                     "Path is not a portable project-relative path: {}",
@@ -361,8 +366,7 @@ fn valid_name(name: &str) -> bool {
     let mut lexer = Lexer::new(name);
     matches!(lexer.next(), Some(Ok((0, Token::Ident(_), end))) if end == name.len())
         && lexer.next().is_none()
-        && name != "Builtin"
-        && !name.starts_with("Builtin_")
+        && !syntax::is_private_builtin(name)
 }
 
 fn valid_version(version: &str) -> bool {

@@ -34,25 +34,24 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
         self.reserved = capacity;
     }
 
-    pub fn append(mut self: Self, consuming item: T) {
+    pub fn Builtin_ensureSpaceForOne(mut self: Self) {
         let mut next = self.reserved;
         if self.count == next {
             next = self.reserved * 2;
             if next <= self.reserved { next = self.count + 1; }
         }
         self.reserve(next);
+    }
+
+    pub fn append(mut self: Self, consuming item: T) {
+        self.Builtin_ensureSpaceForOne();
         Builtin.initialize::<T>(self.storage, self.count, self.reserved, item);
         self.count = self.count + 1;
     }
 
     pub fn insert(mut self: Self, index: Int, consuming item: T) {
         Builtin.checkRange::<T>(index, index, self.count);
-        let mut next = self.reserved;
-        if self.count == next {
-            next = self.reserved * 2;
-            if next <= self.reserved { next = self.count + 1; }
-        }
-        self.reserve(next);
+        self.Builtin_ensureSpaceForOne();
         if index < self.count {
             Builtin.moveWithin::<T>(self.storage, index, index + 1,
                 self.count - index, self.reserved);

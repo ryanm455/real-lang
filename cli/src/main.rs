@@ -76,9 +76,9 @@ fn package_file(
     compiler: Compiler,
     output_path: &Path,
     includes: &[PathBuf],
-    verbose: bool,
 ) -> Result<(), String> {
-    if compiler.verbose {
+    let verbose = compiler.verbose;
+    if verbose {
         println!("\n[1/2] Packaging");
     }
 
@@ -238,8 +238,7 @@ fn run(args: Args) -> Result<(), (i32, String)> {
                 )
             })?;
         }
-        package_file(compiler, &output_path, &args.include_paths, args.verbose)
-            .map_err(|err| (1, err))?;
+        package_file(compiler, &output_path, &args.include_paths).map_err(|err| (1, err))?;
         if let Some(project) = &project {
             project
                 .write_lock()

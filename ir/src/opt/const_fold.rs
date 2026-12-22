@@ -128,7 +128,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
     let mut changed = false;
     let writes = cfg::write_counts(func);
 
-    let mut consts: HashMap<LocalId, (Literal, Type)> = HashMap::new();
+    let mut consts: HashMap<LocalId, Literal> = HashMap::new();
     let mut aliases: HashMap<LocalId, LocalId> = HashMap::new();
     let mut enum_cases: HashMap<LocalId, symbols::interner::Symbol> = HashMap::new();
 
@@ -180,7 +180,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
                         src: Operand::Const(lit, _),
                         ..
                     } => {
-                        consts.insert(dst, (lit.clone(), dst_ty));
+                        consts.insert(dst, lit.clone());
                     }
                     Inst::Assign {
                         src: Operand::Local(src),
@@ -194,7 +194,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
                     {
                         match &fields[0].1 {
                             Operand::Const(lit, _) => {
-                                consts.insert(dst, (lit.clone(), dst_ty));
+                                consts.insert(dst, lit.clone());
                             }
                             Operand::Local(src) if writes[src.index()] == 1 => {
                                 aliases.insert(dst, *src);
@@ -221,7 +221,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
         }
     }
 
-    let resolve_local = |mut id: LocalId| -> Result<LocalId, (Literal, Type)> {
+    let resolve_local = |mut id: LocalId| -> Result<LocalId, Literal> {
         for _ in 0..16 {
             if let Some(c) = consts.get(&id) {
                 return Err(c.clone());
@@ -240,7 +240,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
     let rewrite_op = |op: &mut Operand, locals: &[LocalDecl]| -> bool {
         if let Operand::Local(id) = *op {
             match resolve_local(id) {
-                Err((lit, _)) => {
+                Err(lit) => {
                     *op = Operand::Const(lit, locals[id.index()].ty);
                     return true;
                 }
@@ -265,7 +265,7 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
             {
                 let dst = *dst;
                 let replacement = match resolve_local(base) {
-                    Err((lit, _)) => Operand::Const(lit, locals[dst.index()].ty),
+                    Err(lit) => Operand::Const(lit, locals[dst.index()].ty),
                     Ok(target) => Operand::Local(target),
                 };
                 *inst = Inst::Assign {

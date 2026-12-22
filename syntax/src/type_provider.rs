@@ -74,6 +74,10 @@ impl TypeStorage {
         Type::new(self.add(TypeKind::Nil), span)
     }
 
+    pub fn bool(&mut self, span: SimpleSpan) -> Type {
+        Type::new(self.add(TypeKind::Builtin(BuiltinType::Bool)), span)
+    }
+
     pub(crate) fn mark_stdlib_file(&mut self, file: FileId) {
         self.stdlib_files.insert(file);
     }

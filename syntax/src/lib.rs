@@ -16,7 +16,10 @@ lalrpop_mod!(
     grammar
 );
 
-type ParseResult = Result<(Vec<Stmt>, TypeStorage), Diagnostic>;
+/// Names reserved for compiler-private standard library intrinsics and fields.
+pub fn is_private_builtin(name: &str) -> bool {
+    name == "Builtin" || name.starts_with("Builtin_")
+}
 
 /// Only the compiler's embedded sources are trusted. A filename never grants access.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,7 +33,7 @@ pub fn parse_source(
     source: &str,
     type_store: TypeStorage,
     origin: SourceOrigin,
-) -> ParseResult {
+) -> Result<(Vec<Stmt>, TypeStorage), Diagnostic> {
     let (unit, types) = parse_unit(filename, source, type_store, origin)?;
     if let Some(import) = unit.imports.first() {
         return Err(Diagnostic::error(
@@ -55,7 +58,7 @@ pub fn parse_unit(
     let lexer = lexer::Lexer::new(source).map(|token| {
         if origin == SourceOrigin::User
             && let Ok((start, lexer::Token::Ident(name), end)) = &token
-            && (name.as_str() == "Builtin" || name.as_str().starts_with("Builtin_"))
+            && is_private_builtin(name.as_str())
         {
             return Err(LexerError::PrivateBuiltin(*start, *end));
         }

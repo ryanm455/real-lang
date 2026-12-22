@@ -7,7 +7,7 @@ use symbols::interner::Symbol;
 use syntax::ast::{
     BinOp, BinOpExpr, Expr, ExprKind, Literal, MatchArm, MatchExpr, ParamMode, Stmt, StmtKind,
 };
-use syntax::ty::{BuiltinType, Type, TypeId, TypeKind};
+use syntax::ty::{Type, TypeId, TypeKind};
 use syntax::type_provider::{TypeStorage, ValueSemantics};
 use syntax::visit::{AstMut, AstVisit, walk_expr, walk_expr_mut, walk_stmt_mut};
 
@@ -154,9 +154,7 @@ impl AstMut for StripUnusedFlags<'_> {
             }
         };
         if unwrap_sequence {
-            let ExprKind::Sequence(_, value) =
-                std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil))
-            else {
+            let ExprKind::Sequence(_, value) = expr.take_kind() else {
                 unreachable!()
             };
             *expr = *value;
@@ -248,7 +246,7 @@ impl<'a> Ownership<'a> {
     }
 
     fn flag_type(&mut self, span: SimpleSpan) -> Type {
-        Type::new(self.store.add(TypeKind::Builtin(BuiltinType::Bool)), span)
+        self.store.bool(span)
     }
 
     fn new_flag(&mut self, ty: Type, live: bool) -> Option<Symbol> {
@@ -282,7 +280,7 @@ impl<'a> Ownership<'a> {
 
     fn with_flag(&mut self, expr: &mut Expr, flag: Symbol, live: bool) {
         let update = self.set_flag(flag, live, expr.span);
-        let value = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil));
+        let value = expr.take_kind();
         expr.kind =
             ExprKind::Sequence(vec![update], Box::new(Expr::new(value, expr.ty, expr.span)));
     }
@@ -445,6 +443,19 @@ impl<'a> Ownership<'a> {
         Ok(())
     }
 
+    fn check_mutable_local(&self, name: Symbol, span: SimpleSpan) -> Result<usize> {
+        let i = self
+            .lookup(name)
+            .ok_or_else(|| invalid(span, "Cannot replace a non-local resource"))?;
+        if !self.bindings[i].mutable || i < self.captures {
+            return Err(Diagnostic::error(
+                span,
+                format!("Cannot assign to immutable variable: {name}"),
+            ));
+        }
+        Ok(i)
+    }
+
     // Updating a nested field writes through every component of the path.
     fn check_write(&self, target: &Expr) -> Result<()> {
         let mut current = target;
@@ -453,9 +464,8 @@ impl<'a> Ownership<'a> {
                 && !self
                     .store
                     .composite(id)
-                    .fields
-                    .iter()
-                    .any(|(name, _, mutable)| name == field && *mutable)
+                    .field(*field)
+                    .is_some_and(|(_, _, mutable)| *mutable)
             {
                 return Err(invalid(
                     current.span,
@@ -470,15 +480,7 @@ impl<'a> Ownership<'a> {
                 "Assignment requires a mutable binding",
             ));
         };
-        if !self
-            .lookup(name)
-            .is_some_and(|i| self.bindings[i].mutable && i >= self.captures)
-        {
-            return Err(Diagnostic::error(
-                current.span,
-                format!("Cannot assign to immutable variable: {name}"),
-            ));
-        }
+        self.check_mutable_local(name, current.span)?;
         Ok(())
     }
 
@@ -592,7 +594,7 @@ impl<'a> Ownership<'a> {
             && semantics == ValueSemantics::Shared
         {
             self.expr(expr, false)?;
-            let source = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil));
+            let source = expr.take_kind();
             expr.kind = ExprKind::Copy(Box::new(Expr::new(source, expr.ty, span)));
             return Ok(());
         }
@@ -772,14 +774,7 @@ impl<'a> Ownership<'a> {
             self.bindings.clone_from(&before);
             let mut arm_flag = None;
             if let Some(name) = &mut arm.binding {
-                let ty = self
-                    .store
-                    .composite(cid)
-                    .fields
-                    .iter()
-                    .find(|(n, _, _)| *n == arm.case)
-                    .unwrap()
-                    .1;
+                let ty = self.store.composite(cid).field_type(arm.case).unwrap();
                 let local = name.fresh();
                 if consume {
                     arm_flag = self.new_flag(ty, false);
@@ -942,15 +937,7 @@ impl<'a> Ownership<'a> {
         let ExprKind::Variable(name) = lhs.kind else {
             return Err(invalid(lhs.span, "Only local resources can be reassigned"));
         };
-        let i = self
-            .lookup(name)
-            .ok_or_else(|| invalid(lhs.span, "Cannot replace a non-local resource"))?;
-        if !self.bindings[i].mutable || i < self.captures {
-            return Err(Diagnostic::error(
-                lhs.span,
-                format!("Cannot assign to immutable variable: {name}"),
-            ));
-        }
+        let i = self.check_mutable_local(name, lhs.span)?;
         self.expr(rhs, true)?;
         save(rhs, out);
         // A mutable borrow owns no cleanup at scope exit, but replacing

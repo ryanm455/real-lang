@@ -7,7 +7,7 @@ use syntax::ast::{
     Expr, ExprKind, Function, Literal, MatchExpr, Param, ParamMode, Prototype, Stmt, StmtKind,
     TypedIdentifier,
 };
-use syntax::ty::{BuiltinType, Type, TypeKind};
+use syntax::ty::{Type, TypeKind};
 use syntax::type_provider::TypeStorage;
 use syntax::visit::{
     AstVisit, TryAstMut, try_walk_expr_mut, try_walk_stmt_mut, walk_expr, walk_stmt,
@@ -15,7 +15,7 @@ use syntax::visit::{
 
 type LiftedInfo = (Symbol, Vec<TypedIdentifier>);
 
-pub struct LambdaLifter<'a> {
+struct LambdaLifter<'a> {
     store: &'a mut TypeStorage,
     lifted_info: HashMap<Symbol, LiftedInfo>,
     emitted: Vec<Function>,
@@ -25,7 +25,7 @@ pub struct LambdaLifter<'a> {
 }
 
 impl<'a> LambdaLifter<'a> {
-    pub fn new(file_id: FileId, store: &'a mut TypeStorage) -> Self {
+    fn new(file_id: FileId, store: &'a mut TypeStorage) -> Self {
         LambdaLifter {
             store,
             lifted_info: HashMap::new(),
@@ -36,7 +36,7 @@ impl<'a> LambdaLifter<'a> {
         }
     }
 
-    pub fn lift_ast(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
+    fn lift_ast(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         self.symbol_table.enter_scope();
         self.lift_stmts(ast)?;
 
@@ -101,11 +101,8 @@ impl<'a> LambdaLifter<'a> {
                 let ty = self
                     .store
                     .composite(cid)
-                    .fields
-                    .iter()
-                    .find(|(case, _, _)| *case == arm.case)
-                    .expect("semantic analysis validates match case bindings")
-                    .1;
+                    .field_type(arm.case)
+                    .expect("semantic analysis validates match case bindings");
                 (name, ty)
             });
             self.lift_scoped(|this| {
@@ -193,7 +190,7 @@ impl<'a> LambdaLifter<'a> {
 
         // The extra byte keeps even a one-field environment indirect in the
         // native ABI. The runtime passes a pointer to this owned tuple.
-        let filler = Type::new(self.store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+        let filler = self.store.bool(span);
         let fields = captures
             .iter()
             .map(|(_, ty)| ty.get_id())
@@ -317,9 +314,7 @@ impl TryAstMut for LambdaLifter<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), Self::Error> {
         match &mut expr.kind {
             ExprKind::Closure(_) => {
-                let ExprKind::Closure(func) =
-                    std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil))
-                else {
+                let ExprKind::Closure(func) = expr.take_kind() else {
                     unreachable!()
                 };
                 expr.kind = self.lift_closure(*func, expr.span)?;

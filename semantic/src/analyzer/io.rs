@@ -6,7 +6,6 @@ impl Analyzer {
         &mut self,
         raw_pointer: Type,
         int64: Type,
-        _byte: Type,
         boolean: Type,
         builtin: CompositeId,
     ) {

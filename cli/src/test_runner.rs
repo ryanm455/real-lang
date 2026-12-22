@@ -48,9 +48,7 @@ fn collect(root: &Path, directory: &Path, cases: &mut Vec<Case>) -> io::Result<(
                 .is_some_and(|stem| stem.starts_with("test_") && stem.len() > 5)
         {
             let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-            let name = relative
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            let name = cli::packages::portable_path(relative);
             cases.push(Case { name, source: path });
         }
     }
@@ -78,7 +76,7 @@ fn build(source: &Path, executable: &Path, project: Option<&Project>) -> Result<
     let compiler = cli::compile(source, project, "none", false, false, false, false, false)
         .map_err(cli::diagnostics)?
         .ok_or_else(|| "Compiler did not produce a native program".to_string())?;
-    package_file(compiler, executable, &[], false)
+    package_file(compiler, executable, &[])
 }
 
 enum Outcome {

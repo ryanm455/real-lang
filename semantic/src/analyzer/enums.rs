@@ -26,7 +26,7 @@ pub(super) fn check_constructor(
             .iter()
             .any(|s| matches!(s.kind, StmtKind::VarDecl(n, ..) if n == case))
     } else {
-        def.fields.iter().any(|(n, _, _)| *n == case)
+        def.field(case).is_some()
     };
     if arity != usize::from(has_payload) {
         let expected = if has_payload {
@@ -62,7 +62,6 @@ impl Analyzer {
         expr: &mut Expr,
         name: Symbol,
         case: Symbol,
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<(), Diagnostic> {
         let ExprKind::Call(call) = &mut expr.kind else {
             unreachable!()
@@ -79,7 +78,7 @@ impl Analyzer {
                 .map(|arg| (case, arg))
                 .collect(),
         };
-        expr.ty = self.constructor(&mut inst, expr.span, resolving, Some(case))?;
+        expr.ty = self.constructor(&mut inst, expr.span, Some(case))?;
         if inst.fields.is_empty() {
             let nil = self.type_store.nil(expr.span);
             inst.fields.push((
@@ -96,9 +95,8 @@ impl Analyzer {
         m: &mut MatchExpr,
         expected: Type,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<Type, Diagnostic> {
-        let ty = *self.analyze_expr(&mut m.subject, resolving);
+        let ty = *self.analyze_expr(&mut m.subject);
         let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store) else {
             return Err(invalid(span, "Expected an enum value in match"));
         };
@@ -129,9 +127,9 @@ impl Analyzer {
                 self.symbol_table.add_symbol(name, Binding::Value(*ty));
             }
             if let Some(target) = result {
-                self.check_expected(&mut arm.value, target, resolving);
+                self.check_expected(&mut arm.value, target);
             } else {
-                self.analyze_defaulted(&mut arm.value, resolving);
+                self.analyze_defaulted(&mut arm.value);
                 result = Some(arm.value.ty);
             }
             self.symbol_table.exit_scope();

@@ -47,12 +47,9 @@ impl Analyzer {
                 name
             };
             let params = params.unwrap();
-            let mut resolving = HashSet::new();
             let args: Vec<_> = params
                 .iter()
-                .map(|(param, bound)| {
-                    checker.abstract_parameter(name, *param, bound, &mut resolving)
-                })
+                .map(|(param, bound)| checker.abstract_parameter(name, *param, bound))
                 .collect();
             let mut declaration = match &template.kind {
                 StmtKind::Struct(def) => {
@@ -66,7 +63,7 @@ impl Analyzer {
                     checker.substitute_stmt(template, &substitutions)
                 }
             };
-            checker.analyze_stmt(&mut declaration, &mut resolving)?;
+            checker.analyze_stmt(&mut declaration)?;
             match &declaration.kind {
                 StmtKind::Struct(def) => {
                     for member in &def.body {
@@ -84,7 +81,7 @@ impl Analyzer {
         // Check moves and borrows on the isolated declarations, using exactly
         // the same lowering as concrete calls. Referenced layouts are needed
         // for constructors, but their method bodies must stay untouched.
-        let mut lower = crate::desugar::Desugarer::new(self.file_id, checker.type_store);
+        let mut lower = crate::desugar::Desugarer::new(checker.type_store);
         lower.register_structs(
             ast.iter().chain(
                 self.pending_stmts
@@ -134,21 +131,14 @@ impl Analyzer {
         function: Symbol,
         parameter: Symbol,
         bounds: &GenericBounds,
-        resolving: &mut HashSet<Symbol>,
     ) -> Type {
         let name = Symbol::intern(&format!("{function}.{parameter}"));
         let (ty, cid) = self.opaque_type(name, bounds.span);
-        self.install_bounds(name, cid, bounds, resolving);
+        self.install_bounds(name, cid, bounds);
         ty
     }
 
-    fn install_bounds(
-        &mut self,
-        name: Symbol,
-        cid: CompositeId,
-        bounds: &GenericBounds,
-        resolving: &mut HashSet<Symbol>,
-    ) {
+    fn install_bounds(&mut self, name: Symbol, cid: CompositeId, bounds: &GenericBounds) {
         for bound in &bounds.protocols {
             let TypeKind::Protocol(pid) = *bound.get_kind(&self.type_store) else {
                 continue;
@@ -172,7 +162,7 @@ impl Analyzer {
                 if let Some((_, constraints)) =
                     bounds.associated.iter().find(|(n, _)| *n == associated)
                 {
-                    self.install_bounds(qualified, member_cid, constraints, resolving);
+                    self.install_bounds(qualified, member_cid, constraints);
                 }
                 self.type_store
                     .composite_mut(cid)
@@ -186,9 +176,9 @@ impl Analyzer {
                     method.borrows_result = true;
                 }
                 for param in &mut method.params {
-                    param.ty = self.requirement_type(param.ty, cid, resolving);
+                    param.ty = self.requirement_type(param.ty, cid);
                 }
-                method.return_type = self.requirement_type(method.return_type, cid, resolving);
+                method.return_type = self.requirement_type(method.return_type, cid);
                 method.is_pub = true;
                 method.parent = Some(cid);
                 self.type_store
@@ -268,7 +258,7 @@ impl Analyzer {
 
         let mut args = Vec::with_capacity(generic_args.len());
         for ((parameter, bounds), arg) in generic_params.iter().zip(generic_args) {
-            self.resolve_type(arg, None, &mut HashSet::new());
+            self.resolve_type(arg, None);
             let kind = arg.get_kind(&self.type_store);
             let resolved = self.type_store.resolved(kind).ok_or_else(|| {
                 Diagnostic::error(
@@ -309,7 +299,7 @@ impl Analyzer {
             let ty = arg
                 .get_kind(&self.type_store)
                 .composite()
-                .and_then(|cid| self.resolve_member_type(cid, *member, &mut HashSet::new()))
+                .and_then(|cid| self.resolve_member_type(cid, *member))
                 .ok_or_else(|| Diagnostic::error(span, format!("Type not found: {qualified}")))?;
             self.check_bounds(qualified, ty, constraints, span)?;
         }
@@ -694,7 +684,6 @@ impl Analyzer {
         expected: Option<(Type, Type)>,
         analyzed: &mut HashSet<usize>,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<Vec<Type>, Diagnostic> {
         let mut inferred = HashMap::new();
         if let Some((pattern, target)) = expected
@@ -712,7 +701,7 @@ impl Analyzer {
                 continue;
             }
             if analyzed.insert(index) {
-                self.analyze_expr(arg, resolving);
+                self.analyze_expr(arg);
             }
             if !matches!(
                 arg.ty.get_kind(&self.type_store),
@@ -753,11 +742,11 @@ impl Analyzer {
                         return None;
                     }
                     let target = Type::new(id, span);
-                    this.resolve_type(&target, None, resolving);
+                    this.resolve_type(&target, None);
                     Some(target)
                 });
             }
-            self.analyze_expr(arg, resolving);
+            self.analyze_expr(arg);
             analyzed.insert(index);
             if !matches!(arg.ty.get_kind(&self.type_store), TypeKind::Invalid) {
                 self.infer_from(*pattern, arg.ty, &mut inferred);
@@ -781,13 +770,12 @@ impl Analyzer {
         call: &mut CallExpr,
         expected: Type,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<HashSet<usize>, Diagnostic> {
         let mut analyzed = HashSet::new();
         if let ExprKind::Access(receiver, member) = &mut call.callee.kind {
-            self.analyze_expr(receiver, resolving);
+            self.analyze_expr(receiver);
             let Some((name, mut outer)) = self.generic_method(receiver.ty, *member) else {
-                self.resolve_access(&mut call.callee, resolving);
+                self.resolve_access(&mut call.callee);
                 return Ok(analyzed);
             };
             if let Some(args) = &mut call.generic_args {
@@ -803,7 +791,7 @@ impl Analyzer {
             analyzed.insert(0);
         }
         let Some((id, template)) = self.call_template(call) else {
-            self.analyze_callee(&mut call.callee, resolving);
+            self.analyze_callee(&mut call.callee);
             return Ok(analyzed);
         };
         let StmtKind::Fn(f) = &template.kind else {
@@ -844,7 +832,6 @@ impl Analyzer {
                 Some((proto.ty, expected)),
                 &mut analyzed,
                 span,
-                resolving,
             )?
         };
         let key = (id, self.resolve_arguments(params, &args, span)?);
@@ -859,7 +846,7 @@ impl Analyzer {
             let name = self.specialized_name(proto.name, &args);
             f.prototype.name = name;
             f.prototype.generic_params = None;
-            self.resolve_signature(&f.prototype, None, resolving);
+            self.resolve_signature(&f.prototype, None);
             let kind = TypeKind::Function(Rc::new(f.prototype.function_type(None)));
             let ty = Type::new(self.type_store.add(kind), span);
             // Publish the signature before checking the body for recursive calls.

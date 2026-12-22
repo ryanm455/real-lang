@@ -66,22 +66,15 @@ fn hoist_once(func: &mut Function, store: &TypeStorage) -> bool {
 
         for &bb_idx in &sorted_blocks {
             for inst in &func.blocks[bb_idx].insts {
-                if let Some(dst) = inst.dst() {
-                    loop_written.insert(dst);
-                }
-                inst.for_each_place(|place, is_mut| {
-                    if is_mut {
-                        match place.root {
-                            PlaceRoot::Local(id) => {
-                                loop_written.insert(id);
-                            }
-                            PlaceRoot::Global(..) => {
-                                loop_writes_global = true;
-                            }
-                        }
+                inst.for_each_mutated_root(|root| match root {
+                    PlaceRoot::Local(id) => {
+                        loop_written.insert(*id);
+                    }
+                    PlaceRoot::Global(..) => {
+                        loop_writes_global = true;
                     }
                 });
-                if matches!(inst, Inst::Call { .. } | Inst::CallIndirect { .. }) {
+                if inst.is_call() {
                     loop_writes_global = true;
                 }
             }

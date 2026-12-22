@@ -436,6 +436,83 @@ pub enum Terminator {
     Unreachable,
 }
 
+macro_rules! for_each_operand_impl {
+    ($self:expr, $f:expr) => {
+        match $self {
+            Inst::Assign { src, .. }
+            | Inst::CopyValue { src, .. }
+            | Inst::UnaryOp { operand: src, .. }
+            | Inst::DropClosure { value: src, .. }
+            | Inst::EnumPayload { subject: src, .. }
+            | Inst::WritePlace { src, .. } => $f(src),
+            Inst::Record { fields, .. } => {
+                for (_, op) in fields {
+                    $f(op);
+                }
+            }
+            Inst::EnumCase { payload, .. } => {
+                if let Some(op) = payload {
+                    $f(op);
+                }
+            }
+            Inst::ArrayLit { items, .. }
+            | Inst::Intrinsic { args: items, .. }
+            | Inst::BufferOp { args: items, .. }
+            | Inst::MakeClosure {
+                captures: items, ..
+            } => {
+                for op in items {
+                    $f(op);
+                }
+            }
+            Inst::Call { args, .. } => {
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        $f(op);
+                    }
+                }
+            }
+            Inst::CallIndirect { callee, args, .. } => {
+                $f(callee);
+                for arg in args {
+                    if let CallArg::Val { op, .. } = arg {
+                        $f(op);
+                    }
+                }
+            }
+            Inst::ReadPlace { .. } | Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+        }
+    };
+}
+
+macro_rules! for_each_place_impl {
+    ($self:expr, $f:expr) => {
+        match $self {
+            Inst::ReadPlace { src, .. } => $f(src, false),
+            Inst::WritePlace { dst, .. } => $f(dst, true),
+            Inst::Call { args, .. } | Inst::CallIndirect { args, .. } => {
+                for arg in args {
+                    if let CallArg::Mut(place) = arg {
+                        $f(place, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
+macro_rules! for_each_term_operand_impl {
+    ($self:expr, $f:expr) => {
+        match $self {
+            Terminator::Branch { cond, .. } => $f(cond),
+            Terminator::Switch { subject, .. } => $f(subject),
+            Terminator::Return(Some(op)) => $f(op),
+            _ => {}
+        }
+    };
+}
+
 impl Inst {
     pub fn dst(&self) -> Option<LocalId> {
         match self {
@@ -455,6 +532,46 @@ impl Inst {
             | Inst::Intrinsic { dst, .. }
             | Inst::BufferOp { dst, .. } => *dst,
             Inst::WritePlace { .. } | Inst::DropClosure { .. } => None,
+        }
+    }
+
+    pub fn dst_mut(&mut self) -> Option<&mut LocalId> {
+        match self {
+            Inst::Assign { dst, .. }
+            | Inst::ReadPlace { dst, .. }
+            | Inst::CopyValue { dst, .. }
+            | Inst::UnaryOp { dst, .. }
+            | Inst::Record { dst, .. }
+            | Inst::EnumCase { dst, .. }
+            | Inst::EnumPayload { dst, .. }
+            | Inst::ArrayLit { dst, .. }
+            | Inst::StringLit { dst, .. }
+            | Inst::MakeFnVal { dst, .. }
+            | Inst::MakeClosure { dst, .. } => Some(dst),
+            Inst::Call { dst, .. }
+            | Inst::CallIndirect { dst, .. }
+            | Inst::Intrinsic { dst, .. }
+            | Inst::BufferOp { dst, .. } => dst.as_mut(),
+            Inst::WritePlace { .. } | Inst::DropClosure { .. } => None,
+        }
+    }
+
+    pub fn is_call(&self) -> bool {
+        matches!(self, Inst::Call { .. } | Inst::CallIndirect { .. })
+    }
+
+    /// Visit every function symbol referenced by this instruction with `is_address_taken`.
+    pub fn for_each_fn_ref(&self, mut f: impl FnMut(Symbol, bool)) {
+        match self {
+            Inst::Call { callee, .. } => f(*callee, false),
+            Inst::MakeFnVal { func, .. } => f(*func, true),
+            Inst::MakeClosure {
+                func, destructor, ..
+            } => {
+                f(*func, true);
+                f(*destructor, true);
+            }
+            _ => {}
         }
     }
 
@@ -486,114 +603,44 @@ impl Inst {
 
     /// Visit every `Operand` read by this instruction.
     pub fn for_each_operand(&self, mut f: impl FnMut(&Operand)) {
-        match self {
-            Inst::Assign { src, .. }
-            | Inst::CopyValue { src, .. }
-            | Inst::UnaryOp { operand: src, .. }
-            | Inst::DropClosure { value: src, .. }
-            | Inst::EnumPayload { subject: src, .. }
-            | Inst::WritePlace { src, .. } => f(src),
-            Inst::Record { fields, .. } => {
-                for (_, op) in fields {
-                    f(op);
-                }
-            }
-            Inst::EnumCase { payload, .. } => {
-                if let Some(op) = payload {
-                    f(op);
-                }
-            }
-            Inst::ArrayLit { items, .. }
-            | Inst::Intrinsic { args: items, .. }
-            | Inst::BufferOp { args: items, .. }
-            | Inst::MakeClosure {
-                captures: items, ..
-            } => {
-                for op in items {
-                    f(op);
-                }
-            }
-            Inst::Call { args, .. } => {
-                for arg in args {
-                    if let CallArg::Val { op, .. } = arg {
-                        f(op);
-                    }
-                }
-            }
-            Inst::CallIndirect { callee, args, .. } => {
-                f(callee);
-                for arg in args {
-                    if let CallArg::Val { op, .. } = arg {
-                        f(op);
-                    }
-                }
-            }
-            Inst::ReadPlace { .. } | Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
-        }
+        for_each_operand_impl!(self, f);
     }
 
     /// Mutably visit every `Operand` read by this instruction.
     pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Operand)) {
-        match self {
-            Inst::Assign { src, .. }
-            | Inst::CopyValue { src, .. }
-            | Inst::UnaryOp { operand: src, .. }
-            | Inst::DropClosure { value: src, .. }
-            | Inst::EnumPayload { subject: src, .. }
-            | Inst::WritePlace { src, .. } => f(src),
-            Inst::Record { fields, .. } => {
-                for (_, op) in fields {
-                    f(op);
-                }
-            }
-            Inst::EnumCase { payload, .. } => {
-                if let Some(op) = payload {
-                    f(op);
-                }
-            }
-            Inst::ArrayLit { items, .. }
-            | Inst::Intrinsic { args: items, .. }
-            | Inst::BufferOp { args: items, .. }
-            | Inst::MakeClosure {
-                captures: items, ..
-            } => {
-                for op in items {
-                    f(op);
-                }
-            }
-            Inst::Call { args, .. } => {
-                for arg in args {
-                    if let CallArg::Val { op, .. } = arg {
-                        f(op);
-                    }
-                }
-            }
-            Inst::CallIndirect { callee, args, .. } => {
-                f(callee);
-                for arg in args {
-                    if let CallArg::Val { op, .. } = arg {
-                        f(op);
-                    }
-                }
-            }
-            Inst::ReadPlace { .. } | Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
-        }
+        for_each_operand_impl!(self, f);
     }
 
     /// Visit every `Place` referenced by this instruction (`is_mut = true` for writes/`Mut` args).
     pub fn for_each_place(&self, mut f: impl FnMut(&Place, bool)) {
-        match self {
-            Inst::ReadPlace { src, .. } => f(src, false),
-            Inst::WritePlace { dst, .. } => f(dst, true),
-            Inst::Call { args, .. } | Inst::CallIndirect { args, .. } => {
-                for arg in args {
-                    if let CallArg::Mut(place) = arg {
-                        f(place, true);
-                    }
-                }
-            }
-            _ => {}
+        for_each_place_impl!(self, f);
+    }
+
+    /// Mutably visit every `Place` referenced by this instruction (`is_mut = true` for writes/`Mut` args).
+    pub fn for_each_place_mut(&mut self, mut f: impl FnMut(&mut Place, bool)) {
+        for_each_place_impl!(self, f);
+    }
+
+    /// Visit every root mutated by this instruction (`dst` and any mutated `Place` root).
+    pub fn for_each_mutated_root(&self, mut f: impl FnMut(&PlaceRoot)) {
+        if let Some(dst) = self.dst() {
+            f(&PlaceRoot::Local(dst));
         }
+        self.for_each_place(|place, is_mut| {
+            if is_mut {
+                f(&place.root);
+            }
+        });
+    }
+
+    /// True if this instruction completely overwrites `target` (ignoring partial field writes).
+    pub fn is_full_local_write(&self, target: LocalId) -> bool {
+        self.dst() == Some(target)
+            || matches!(
+                self,
+                Inst::WritePlace { dst, .. }
+                    if dst.fields.is_empty() && matches!(dst.root, PlaceRoot::Local(id) if id == target)
+            )
     }
 
     /// Visit every `LocalId` read or mutated (excluding `self.dst()`).
@@ -616,6 +663,16 @@ impl Inst {
             f(*env);
         }
     }
+
+    pub fn uses_local(&self, target: LocalId) -> bool {
+        let mut found = false;
+        self.for_each_local_use(|id| {
+            if id == target {
+                found = true;
+            }
+        });
+        found
+    }
 }
 
 impl Terminator {
@@ -631,21 +688,11 @@ impl Terminator {
     }
 
     pub fn for_each_operand(&self, mut f: impl FnMut(&Operand)) {
-        match self {
-            Terminator::Branch { cond, .. } => f(cond),
-            Terminator::Switch { subject, .. } => f(subject),
-            Terminator::Return(Some(op)) => f(op),
-            _ => {}
-        }
+        for_each_term_operand_impl!(self, f);
     }
 
     pub fn for_each_operand_mut(&mut self, mut f: impl FnMut(&mut Operand)) {
-        match self {
-            Terminator::Branch { cond, .. } => f(cond),
-            Terminator::Switch { subject, .. } => f(subject),
-            Terminator::Return(Some(op)) => f(op),
-            _ => {}
-        }
+        for_each_term_operand_impl!(self, f);
     }
 
     pub fn for_each_local_use(&self, mut f: impl FnMut(LocalId)) {
@@ -654,6 +701,16 @@ impl Terminator {
                 f(*id);
             }
         });
+    }
+
+    pub fn uses_local(&self, target: LocalId) -> bool {
+        let mut found = false;
+        self.for_each_local_use(|id| {
+            if id == target {
+                found = true;
+            }
+        });
+        found
     }
 
     pub fn for_each_successor_mut(&mut self, mut f: impl FnMut(&mut BlockId)) {

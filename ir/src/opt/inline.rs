@@ -229,45 +229,6 @@ fn inline_call_site(caller: &mut Function, call_bb: BlockId, call_pos: usize, ca
         }
 
         let term = match &src_bb.term {
-            Terminator::Jump(t) => Terminator::Jump(map_bb(*t)),
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => {
-                let cond = remap_op(
-                    cond,
-                    &local_map,
-                    &mut_map,
-                    &mut caller.locals,
-                    &mut out_insts,
-                );
-                Terminator::Branch {
-                    cond,
-                    then_bb: map_bb(*then_bb),
-                    else_bb: map_bb(*else_bb),
-                }
-            }
-            Terminator::Switch {
-                subject,
-                subject_ty,
-                arms,
-                span,
-            } => {
-                let subject = remap_op(
-                    subject,
-                    &local_map,
-                    &mut_map,
-                    &mut caller.locals,
-                    &mut out_insts,
-                );
-                Terminator::Switch {
-                    subject,
-                    subject_ty: *subject_ty,
-                    arms: arms.iter().map(|&(c, bb)| (c, map_bb(bb))).collect(),
-                    span: *span,
-                }
-            }
             Terminator::Return(val) => {
                 if let (Some(dst), Some(op)) = (call_dst, val) {
                     let src =
@@ -277,7 +238,14 @@ fn inline_call_site(caller: &mut Function, call_bb: BlockId, call_pos: usize, ca
                 }
                 Terminator::Jump(cont_bb)
             }
-            Terminator::Unreachable => Terminator::Unreachable,
+            other => {
+                let mut term = other.clone();
+                term.for_each_operand_mut(|op| {
+                    *op = remap_op(op, &local_map, &mut_map, &mut caller.locals, &mut out_insts);
+                });
+                term.for_each_successor_mut(|bb| *bb = map_bb(*bb));
+                term
+            }
         };
 
         caller.blocks[dst_bb.index()] = Block {
@@ -287,36 +255,19 @@ fn inline_call_site(caller: &mut Function, call_bb: BlockId, call_pos: usize, ca
     }
 }
 
-fn remap_place(
-    place: &Place,
+fn remap_place_in_place(
+    place: &mut Place,
     local_map: &[Option<LocalId>],
     mut_map: &HashMap<LocalId, Place>,
-) -> Place {
-    match place.root {
-        PlaceRoot::Global(name, ty) => Place {
-            root: PlaceRoot::Global(name, ty),
-            fields: place.fields.clone(),
-            ty: place.ty,
-            span: place.span,
-        },
-        PlaceRoot::Local(id) => {
-            if let Some(caller_place) = mut_map.get(&id) {
-                let mut combined = caller_place.fields.clone();
-                combined.extend_from_slice(&place.fields);
-                Place {
-                    root: caller_place.root.clone(),
-                    fields: combined,
-                    ty: place.ty,
-                    span: place.span,
-                }
-            } else {
-                Place {
-                    root: PlaceRoot::Local(local_map[id.index()].expect("mapped local")),
-                    fields: place.fields.clone(),
-                    ty: place.ty,
-                    span: place.span,
-                }
-            }
+) {
+    if let PlaceRoot::Local(id) = place.root {
+        if let Some(caller_place) = mut_map.get(&id) {
+            let mut combined = caller_place.fields.clone();
+            combined.extend_from_slice(&place.fields);
+            place.root = caller_place.root.clone();
+            place.fields = combined;
+        } else {
+            place.root = PlaceRoot::Local(local_map[id.index()].expect("mapped local"));
         }
     }
 }
@@ -367,264 +318,30 @@ fn remap_inst(
     out: &mut Vec<Inst>,
 ) {
     let map_dst = |id: LocalId| local_map[id.index()].expect("non-mut dst local");
-    let mapped = match inst {
-        Inst::Assign { dst, src, snapshot } => {
-            let src = remap_op(src, local_map, mut_map, caller_locals, out);
-            if let Some(place) = mut_map.get(dst) {
-                Inst::WritePlace {
-                    dst: place.clone(),
-                    src,
-                }
-            } else {
-                Inst::Assign {
-                    dst: map_dst(*dst),
-                    src,
-                    snapshot: *snapshot,
-                }
-            }
-        }
-        Inst::ReadPlace { dst, src, snapshot } => {
-            let src = remap_place(src, local_map, mut_map);
-            Inst::ReadPlace {
-                dst: map_dst(*dst),
-                src,
-                snapshot: *snapshot,
-            }
-        }
-        Inst::WritePlace { dst, src } => {
-            let src = remap_op(src, local_map, mut_map, caller_locals, out);
-            let dst = remap_place(dst, local_map, mut_map);
-            Inst::WritePlace { dst, src }
-        }
-        Inst::CopyValue { dst, src, ty } => {
-            let src = remap_op(src, local_map, mut_map, caller_locals, out);
-            Inst::CopyValue {
-                dst: map_dst(*dst),
-                src,
-                ty: *ty,
-            }
-        }
-        Inst::UnaryOp {
-            dst,
-            op,
-            operand,
-            ty,
-        } => {
-            let operand = remap_op(operand, local_map, mut_map, caller_locals, out);
-            Inst::UnaryOp {
-                dst: map_dst(*dst),
-                op: *op,
-                operand,
-                ty: *ty,
-            }
-        }
-        Inst::Record { dst, ty, fields } => {
-            let fields = fields
-                .iter()
-                .map(|(n, op)| (*n, remap_op(op, local_map, mut_map, caller_locals, out)))
-                .collect();
-            Inst::Record {
-                dst: map_dst(*dst),
-                ty: *ty,
-                fields,
-            }
-        }
-        Inst::EnumCase {
-            dst,
-            ty,
-            case,
-            payload,
-        } => {
-            let payload = payload
-                .as_ref()
-                .map(|op| remap_op(op, local_map, mut_map, caller_locals, out));
-            Inst::EnumCase {
-                dst: map_dst(*dst),
-                ty: *ty,
-                case: *case,
-                payload,
-            }
-        }
-        Inst::EnumPayload {
-            dst,
-            subject,
-            subject_ty,
-            case,
-            ty,
-            span,
-        } => {
-            let subject = remap_op(subject, local_map, mut_map, caller_locals, out);
-            Inst::EnumPayload {
-                dst: map_dst(*dst),
-                subject,
-                subject_ty: *subject_ty,
-                case: *case,
-                ty: *ty,
-                span: *span,
-            }
-        }
-        Inst::ArrayLit {
-            dst,
-            elem_ty,
-            ty,
-            items,
-            span,
-        } => {
-            let items = items
-                .iter()
-                .map(|op| remap_op(op, local_map, mut_map, caller_locals, out))
-                .collect();
-            Inst::ArrayLit {
-                dst: map_dst(*dst),
-                elem_ty: *elem_ty,
-                ty: *ty,
-                items,
-                span: *span,
-            }
-        }
-        Inst::StringLit {
-            dst,
-            ty,
-            bytes,
-            span,
-        } => Inst::StringLit {
-            dst: map_dst(*dst),
-            ty: *ty,
-            bytes: bytes.clone(),
-            span: *span,
-        },
-        Inst::MakeFnVal {
-            dst,
-            ty,
-            func,
-            span,
-        } => Inst::MakeFnVal {
-            dst: map_dst(*dst),
-            ty: *ty,
-            func: *func,
-            span: *span,
-        },
-        Inst::MakeClosure {
-            dst,
-            ty,
-            func,
-            captures,
-            env_ty,
-            destructor,
-            stack_env,
-            span,
-        } => {
-            let captures = captures
-                .iter()
-                .map(|op| remap_op(op, local_map, mut_map, caller_locals, out))
-                .collect();
-            Inst::MakeClosure {
-                dst: map_dst(*dst),
-                ty: *ty,
-                func: *func,
-                captures,
-                env_ty: *env_ty,
-                destructor: *destructor,
-                stack_env: stack_env.map(map_dst),
-                span: *span,
-            }
-        }
-        Inst::DropClosure { value, span } => {
-            let value = remap_op(value, local_map, mut_map, caller_locals, out);
-            Inst::DropClosure { value, span: *span }
-        }
-        Inst::Call {
-            dst,
-            callee,
-            args,
-            ret_ty,
-            span,
-        } => {
-            let args = args
-                .iter()
-                .map(|arg| match arg {
-                    CallArg::Val { op, snapshot } => CallArg::Val {
-                        op: remap_op(op, local_map, mut_map, caller_locals, out),
-                        snapshot: *snapshot,
-                    },
-                    CallArg::Mut(place) => CallArg::Mut(remap_place(place, local_map, mut_map)),
-                })
-                .collect();
-            Inst::Call {
-                dst: dst.map(map_dst),
-                callee: *callee,
-                args,
-                ret_ty: *ret_ty,
-                span: *span,
-            }
-        }
-        Inst::CallIndirect {
-            dst,
-            callee,
-            args,
-            ret_ty,
-            span,
-        } => {
-            let callee = remap_op(callee, local_map, mut_map, caller_locals, out);
-            let args = args
-                .iter()
-                .map(|arg| match arg {
-                    CallArg::Val { op, snapshot } => CallArg::Val {
-                        op: remap_op(op, local_map, mut_map, caller_locals, out),
-                        snapshot: *snapshot,
-                    },
-                    CallArg::Mut(place) => CallArg::Mut(remap_place(place, local_map, mut_map)),
-                })
-                .collect();
-            Inst::CallIndirect {
-                dst: dst.map(map_dst),
-                callee,
-                args,
-                ret_ty: *ret_ty,
-                span: *span,
-            }
-        }
-        Inst::Intrinsic {
-            dst,
-            op,
-            args,
-            ret_ty,
-            span,
-        } => {
-            let args = args
-                .iter()
-                .map(|a| remap_op(a, local_map, mut_map, caller_locals, out))
-                .collect();
-            Inst::Intrinsic {
-                dst: dst.map(map_dst),
-                op: *op,
-                args,
-                ret_ty: *ret_ty,
-                span: *span,
-            }
-        }
-        Inst::BufferOp {
-            dst,
-            op,
-            elem_ty,
-            args,
-            checked,
-            span,
-        } => {
-            let args = args
-                .iter()
-                .map(|a| remap_op(a, local_map, mut_map, caller_locals, out))
-                .collect();
-            Inst::BufferOp {
-                dst: dst.map(map_dst),
-                op: *op,
-                elem_ty: *elem_ty,
-                args,
-                checked: *checked,
-                span: *span,
-            }
-        }
-    };
+    if let Inst::Assign { dst, src, .. } = inst
+        && let Some(place) = mut_map.get(dst)
+    {
+        let src = remap_op(src, local_map, mut_map, caller_locals, out);
+        out.push(Inst::WritePlace {
+            dst: place.clone(),
+            src,
+        });
+        return;
+    }
+
+    let mut mapped = inst.clone();
+    mapped.for_each_operand_mut(|op| {
+        *op = remap_op(op, local_map, mut_map, caller_locals, out);
+    });
+    mapped.for_each_place_mut(|place, _| {
+        remap_place_in_place(place, local_map, mut_map);
+    });
+    if let Some(dst) = mapped.dst_mut() {
+        *dst = map_dst(*dst);
+    }
+    if let Inst::MakeClosure { stack_env, .. } = &mut mapped {
+        *stack_env = stack_env.map(map_dst);
+    }
     out.push(mapped);
 }
 
@@ -661,21 +378,7 @@ pub fn prune_dead_functions(program: &mut Program, inlined: &HashSet<Symbol>) {
     while let Some(idx) = worklist.pop() {
         for bb in &program.functions[idx].blocks {
             for inst in &bb.insts {
-                match inst {
-                    Inst::Call { callee, .. } => {
-                        mark(*callee, &fn_map, &mut reachable, &mut worklist);
-                    }
-                    Inst::MakeFnVal { func, .. } => {
-                        mark(*func, &fn_map, &mut reachable, &mut worklist);
-                    }
-                    Inst::MakeClosure {
-                        func, destructor, ..
-                    } => {
-                        mark(*func, &fn_map, &mut reachable, &mut worklist);
-                        mark(*destructor, &fn_map, &mut reachable, &mut worklist);
-                    }
-                    _ => {}
-                }
+                inst.for_each_fn_ref(|name, _| mark(name, &fn_map, &mut reachable, &mut worklist));
             }
         }
     }

@@ -1,33 +1,27 @@
 use std::collections::HashMap;
 
-use errors::{Diagnostic, FileId, SimpleSpan};
+use errors::{Diagnostic, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{BinOp, Expr, ExprKind, Literal, Stmt, StmtKind, UncompiledCompositeType};
-use syntax::ty::{BuiltinType, Type, TypeKind};
+use syntax::ty::{Type, TypeKind};
 use syntax::type_provider::TypeStorage;
 use syntax::visit::{TryAstMut, try_walk_expr_mut};
 
-pub fn desugar(
-    ast: &mut Vec<Stmt>,
-    file_id: FileId,
-    type_store: TypeStorage,
-) -> Result<TypeStorage, Diagnostic> {
-    let mut desugarer = Desugarer::new(file_id, type_store);
+pub fn desugar(ast: &mut Vec<Stmt>, type_store: TypeStorage) -> Result<TypeStorage, Diagnostic> {
+    let mut desugarer = Desugarer::new(type_store);
     desugarer.desugar(ast)?;
     Ok(desugarer.type_store)
 }
 
-pub struct Desugarer {
+pub(crate) struct Desugarer {
     composites: HashMap<Symbol, Vec<(Symbol, Option<Expr>)>>,
-    file_id: FileId,
     type_store: TypeStorage,
 }
 
 impl Desugarer {
-    pub fn new(file_id: FileId, type_store: TypeStorage) -> Self {
+    pub(crate) fn new(type_store: TypeStorage) -> Self {
         Desugarer {
             composites: HashMap::new(),
-            file_id,
             type_store,
         }
     }
@@ -55,7 +49,7 @@ impl Desugarer {
         }
     }
 
-    pub fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
+    pub(crate) fn desugar(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Diagnostic> {
         let mut new_ast = Vec::new();
         // A specialization can be emitted after its first use.
         self.register_structs(ast.iter());
@@ -68,10 +62,7 @@ impl Desugarer {
 
     fn desugar_cond(&mut self, cond: &mut Expr) -> Result<(), Diagnostic> {
         let span = cond.span;
-        let ty = Type::new(
-            self.type_store.add(TypeKind::Builtin(BuiltinType::Bool)),
-            span,
-        );
+        let ty = self.type_store.bool(span);
         let inner = std::mem::replace(cond, Expr::new(ExprKind::Literal(Literal::Nil), ty, span));
         *cond = Expr::new(
             ExprKind::Access(Box::new(inner), Symbol::intern("value")),
@@ -192,7 +183,7 @@ impl Desugarer {
                 }
                 _ => {
                     return Err(Diagnostic::error(
-                        SimpleSpan::dummy(self.file_id),
+                        body.span,
                         "Invalid struct body: Only type declarations, variable declarations, and functions are allowed in struct bodies",
                     ));
                 }
@@ -278,7 +269,7 @@ impl TryAstMut for Desugarer {
                 let ExprKind::Coercion {
                     expr: mut inner,
                     ty: target,
-                } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil))
+                } = expr.take_kind()
                 else {
                     unreachable!()
                 };

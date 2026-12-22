@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use errors::{FileId, SimpleSpan};
+use errors::SimpleSpan;
 use symbols::interner::Symbol;
 
 use crate::ast::{Param, ParamMode, Prototype, UncompiledCompositeType, UncompiledProtocol};
@@ -163,13 +163,6 @@ impl Type {
         Self { id, span }
     }
 
-    pub fn new_dummy(id: TypeId, file_id: FileId) -> Self {
-        Self {
-            id,
-            span: SimpleSpan::dummy(file_id),
-        }
-    }
-
     pub fn get_id(&self) -> TypeId {
         self.id
     }
@@ -213,6 +206,21 @@ impl CompositeType {
         self.conformances
             .iter()
             .any(|&id| store.protocol(id).name.as_str() == "Drop")
+    }
+
+    pub fn field(&self, name: Symbol) -> Option<&(Symbol, Type, bool)> {
+        self.fields.iter().find(|(n, _, _)| *n == name)
+    }
+
+    pub fn field_type(&self, name: Symbol) -> Option<Type> {
+        self.field(name).map(|(_, ty, _)| *ty)
+    }
+
+    pub fn method(&self, name: Symbol) -> Option<&Rc<FunctionType>> {
+        self.methods
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| f)
     }
 }
 

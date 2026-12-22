@@ -35,12 +35,9 @@ fn eliminate_same_block_checks(func: &mut Function) -> bool {
                     checked_pairs.insert((*idx, *len));
                 }
             }
-            if let Some(dst) = inst.dst() {
-                checked_pairs.retain(|&(i, l)| i != dst && l != dst);
-            }
-            inst.for_each_place(|place, is_mut| {
-                if is_mut && let PlaceRoot::Local(id) = place.root {
-                    checked_pairs.retain(|&(i, l)| i != id && l != id);
+            inst.for_each_mutated_root(|root| {
+                if let PlaceRoot::Local(id) = root {
+                    checked_pairs.retain(|&(i, l)| i != *id && l != *id);
                 }
             });
         }
@@ -229,12 +226,9 @@ fn find_header_lt(insts: &[Inst], cond_id: LocalId) -> Option<(LocalId, LimitSou
 }
 
 fn inst_mutates(inst: &Inst, target: LocalId) -> bool {
-    if inst.dst() == Some(target) {
-        return true;
-    }
     let mut mutated = false;
-    inst.for_each_place(|place, is_mut| {
-        if is_mut && matches!(place.root, PlaceRoot::Local(id) if id == target) {
+    inst.for_each_mutated_root(|root| {
+        if matches!(root, PlaceRoot::Local(id) if *id == target) {
             mutated = true;
         }
     });

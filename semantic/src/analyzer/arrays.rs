@@ -8,7 +8,6 @@ impl Analyzer {
         items: &mut [Expr],
         expected: Type,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<Type, Diagnostic> {
         let mut visited = false;
         let element = if let TypeKind::Composite(cid) = expected.get_kind(&self.type_store)
@@ -24,13 +23,13 @@ impl Analyzer {
                     "Cannot infer type for empty array element",
                 ));
             };
-            self.analyze_defaulted(first, resolving);
+            self.analyze_defaulted(first);
             visited = true;
             first.ty
         };
         for (index, item) in items.iter_mut().enumerate() {
             if index != 0 || !visited {
-                self.check_expected(item, element, resolving);
+                self.check_expected(item, element);
             } else {
                 self.coerce_expr_error(item, &element);
             }
@@ -44,7 +43,6 @@ impl Analyzer {
         &mut self,
         call: &mut CallExpr,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
     ) -> Option<Result<Type, Diagnostic>> {
         let ExprKind::Access(base, op) = &call.callee.kind else {
             return None;
@@ -76,7 +74,7 @@ impl Analyzer {
         let Some([element]) = call.generic_args.as_deref() else {
             return invalid("Expected one element type");
         };
-        self.resolve_type(element, None, resolving);
+        self.resolve_type(element, None);
         let value = *element;
         let ptr = Type::new(
             self.type_store
@@ -102,7 +100,7 @@ impl Analyzer {
             return invalid("Invalid buffer operation arity");
         }
         for (arg, target) in call.args.iter_mut().zip(&params) {
-            self.check_expected(arg, *target, resolving);
+            self.check_expected(arg, *target);
         }
         let symbol = Symbol::intern(&format!("@{name}"));
         let signature = FunctionType {

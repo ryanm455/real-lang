@@ -2,14 +2,6 @@
 use super::*;
 
 impl FunctionTranslator<'_> {
-    fn emit_ptr_int(&mut self, value: Value) -> Value {
-        if self.ptr_type == types::I64 {
-            value
-        } else {
-            self.builder.ins().ireduce(self.ptr_type, value)
-        }
-    }
-
     fn emit_i64(&mut self, value: Value) -> Value {
         if self.ptr_type == types::I64 {
             value

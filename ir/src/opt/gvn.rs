@@ -164,10 +164,10 @@ struct GvnCtx<'a> {
 impl GvnCtx<'_> {
     fn visit_block(&mut self, bb: usize, mut block_table: HashMap<ExprKey, LocalId>) {
         let mut added_immutable: Vec<ExprKey> = Vec::new();
-        let locals = self.func.locals.clone();
+        let locals = &self.func.locals;
 
         for inst in &mut self.func.blocks[bb].insts {
-            if let Some((dst, key)) = ExprKey::from_inst(inst, &locals, self.store) {
+            if let Some((dst, key)) = ExprKey::from_inst(inst, locals, self.store) {
                 if let Some(&prev) = self
                     .immutable_table
                     .get(&key)
@@ -202,22 +202,15 @@ impl GvnCtx<'_> {
             }
 
             // Non-GVN instruction: invalidate mutable entries affected by its writes/effects.
-            if let Some(dst) = inst.dst() {
-                block_table.retain(|k, v| *v != dst && !k.mentions_local(dst));
-            }
-            inst.for_each_place(|place, is_mut| {
-                if is_mut {
-                    match place.root {
-                        PlaceRoot::Local(id) => {
-                            block_table.retain(|k, v| *v != id && !k.mentions_local(id));
-                        }
-                        PlaceRoot::Global(..) => {
-                            block_table.retain(|k, _| !k.reads_global());
-                        }
-                    }
+            inst.for_each_mutated_root(|root| match root {
+                PlaceRoot::Local(id) => {
+                    block_table.retain(|k, v| *v != *id && !k.mentions_local(*id));
+                }
+                PlaceRoot::Global(..) => {
+                    block_table.retain(|k, _| !k.reads_global());
                 }
             });
-            if matches!(inst, Inst::Call { .. } | Inst::CallIndirect { .. }) {
+            if inst.is_call() {
                 block_table.retain(|k, _| !k.reads_global());
             }
         }

@@ -206,6 +206,16 @@ pub enum ParamMode {
     Consume,
 }
 
+impl ParamMode {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Borrow => "",
+            Self::Mutate => "mut ",
+            Self::Consume => "consuming ",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Param {
     pub name: Symbol,
@@ -376,8 +386,9 @@ fn fmt_generic_args(f: &mut fmt::Formatter<'_>, args: Option<&[Type]>) -> fmt::R
 }
 
 fn fmt_indented(f: &mut fmt::Formatter<'_>, stmts: &[Stmt], prefix: &str) -> fmt::Result {
+    let cont = format!("\n{prefix}");
     for stmt in stmts {
-        writeln!(f, "{prefix}{}", stmt.to_string().replace('\n', "\n\t"))?;
+        writeln!(f, "{prefix}{}", stmt.to_string().replace('\n', &cont))?;
     }
     Ok(())
 }
@@ -506,12 +517,7 @@ impl fmt::Display for Prototype {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "fn {} (", self.name)?;
         fmt_joined(f, &self.params, |f, p| {
-            let prefix = match p.mode {
-                ParamMode::Borrow => "",
-                ParamMode::Mutate => "mut ",
-                ParamMode::Consume => "consuming ",
-            };
-            write!(f, "{prefix}{}: {}", p.name, p.ty)
+            write!(f, "{}{}: {}", p.mode.prefix(), p.name, p.ty)
         })?;
         write!(f, ") -> {}", self.ty)
     }
@@ -569,7 +575,7 @@ impl fmt::Display for StmtKind {
                 }
                 writeln!(f, "struct {} {{", struct_ty.name)?;
                 fmt_indented(f, &struct_ty.body, "")?;
-                f.write_str("\n}")
+                f.write_str("}")
             }
             StmtKind::Type(..) => f.write_str("Type"),
             StmtKind::GlobalDecl((name, ty)) => write!(f, "let {name}: {ty}"),
@@ -581,6 +587,10 @@ impl fmt::Display for StmtKind {
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, span: SimpleSpan) -> Self {
         Self { kind, ty, span }
+    }
+
+    pub fn take_kind(&mut self) -> ExprKind {
+        std::mem::replace(&mut self.kind, ExprKind::Literal(Literal::Nil))
     }
 
     pub(crate) fn untyped(kind: ExprKind, span: SimpleSpan, store: &mut TypeStorage) -> Self {

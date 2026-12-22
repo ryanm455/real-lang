@@ -106,7 +106,7 @@ fn load_program(
 
     let mut user = modules::load(
         &absolute,
-        file.as_str(),
+        file,
         type_store,
         sources_map,
         verbose,

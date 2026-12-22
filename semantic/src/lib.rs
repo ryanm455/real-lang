@@ -35,10 +35,9 @@ pub(crate) fn call_unary_method(
     let def = store.composite(id);
     let name = Symbol::intern(&format!("{}_{method}", def.name));
     let func = def
-        .methods
-        .iter()
-        .find(|(n, f)| n.as_str() == method && f.params.len() == 1)
-        .map(|(_, f)| f.clone())
+        .method(Symbol::intern(method))
+        .filter(|f| f.params.len() == 1)
+        .cloned()
         .ok_or_else(|| missing(def.name, span))?;
     let ty = result_ty.unwrap_or(func.return_type);
     let callee_ty = Type::new(store.add(TypeKind::Function(func)), span);
@@ -60,7 +59,7 @@ pub fn semantic_processing(
     analyze_only: bool,
 ) -> Result<TypeStorage, Vec<Diagnostic>> {
     let type_store = analyzer::analysis(ast, file_id, type_store)?;
-    let mut type_store = desugar::desugar(ast, file_id, type_store).map_err(|e| vec![e])?;
+    let mut type_store = desugar::desugar(ast, type_store).map_err(|e| vec![e])?;
     ownership::lower(ast, &mut type_store).map_err(|e| vec![e])?;
 
     if analyze_only {

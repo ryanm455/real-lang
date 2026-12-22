@@ -303,9 +303,7 @@ impl Compiler {
             }
             let layout = self.layouts.value(&param.ty, store)?;
             let abi = if param.mode == ast::ParamMode::Mutate {
-                if internal
-                    .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(i, _)| i == index))
-                {
+                if internal.is_some_and(|abi| abi.is_scalar_mut(index)) {
                     layout.scalar.unwrap()
                 } else {
                     ptr
@@ -330,18 +328,11 @@ fn collect_address_taken(program: &ir::Program) -> HashSet<Symbol> {
     for func in &program.functions {
         for bb in &func.blocks {
             for inst in &bb.insts {
-                match inst {
-                    ir::Inst::MakeFnVal { func, .. } => {
-                        taken.insert(*func);
+                inst.for_each_fn_ref(|sym, addr_taken| {
+                    if addr_taken {
+                        taken.insert(sym);
                     }
-                    ir::Inst::MakeClosure {
-                        func, destructor, ..
-                    } => {
-                        taken.insert(*func);
-                        taken.insert(*destructor);
-                    }
-                    _ => {}
-                }
+                });
             }
         }
     }

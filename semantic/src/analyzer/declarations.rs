@@ -133,12 +133,7 @@ impl Analyzer {
         }
     }
 
-    pub(super) fn resolve_signature(
-        &mut self,
-        prototype: &Prototype,
-        owner: Option<CompositeId>,
-        resolving: &mut HashSet<Symbol>,
-    ) {
+    pub(super) fn resolve_signature(&mut self, prototype: &Prototype, owner: Option<CompositeId>) {
         if prototype.is_extern && prototype.params.iter().any(|p| p.mode != ParamMode::Borrow) {
             self.errors.push(Diagnostic::error(
                 prototype.ty.span,
@@ -146,7 +141,7 @@ impl Analyzer {
             ));
         }
         for param in &prototype.params {
-            self.resolve_type(&param.ty, owner, resolving);
+            self.resolve_type(&param.ty, owner);
         }
         if let Some(cp) = owner
             && let Some(first) = prototype.params.first()
@@ -158,7 +153,7 @@ impl Analyzer {
                 first.ty.span,
             );
         }
-        self.resolve_type(&prototype.ty, owner, resolving);
+        self.resolve_type(&prototype.ty, owner);
     }
 
     pub(super) fn register_struct_types(&mut self, stmt: &Stmt) {
@@ -216,11 +211,10 @@ impl Analyzer {
     pub(super) fn populate_declarations(
         &mut self,
         statements: &[Stmt],
-        resolving: &mut HashSet<Symbol>,
     ) -> Result<(), Vec<Diagnostic>> {
         self.deferred_copy_checks = Some(Vec::new());
         for stmt in statements {
-            self.populate_members(stmt, resolving);
+            self.populate_members(stmt);
         }
         for (parameter, arg, span) in self.deferred_copy_checks.take().unwrap() {
             self.check_copy_bound(parameter, arg, span)
@@ -229,10 +223,10 @@ impl Analyzer {
         Ok(())
     }
 
-    pub(super) fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
+    pub(super) fn populate_members(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Fn(f) => self.resolve_signature(&f.prototype, None, resolving),
-            StmtKind::Prototype(p) => self.resolve_signature(p, None, resolving),
+            StmtKind::Fn(f) => self.resolve_signature(&f.prototype, None),
+            StmtKind::Prototype(p) => self.resolve_signature(p, None),
             StmtKind::Struct(uncomp_ty) => {
                 let Some(cp) = self.lookup_struct_def(uncomp_ty.name) else {
                     self.errors.push(Diagnostic::error(
@@ -246,7 +240,7 @@ impl Analyzer {
                 for stmt in &uncomp_ty.body {
                     match &stmt.kind {
                         StmtKind::VarDecl(field_name, is_mut, field_ty, _) => {
-                            self.resolve_type(field_ty, owner, resolving);
+                            self.resolve_type(field_ty, owner);
                             if !uncomp_ty.cases.is_empty()
                                 && matches!(field_ty.get_kind(&self.type_store), TypeKind::Nil)
                             {
@@ -262,7 +256,7 @@ impl Analyzer {
                             ));
                         }
                         StmtKind::Fn(method) => {
-                            self.resolve_signature(&method.prototype, owner, resolving);
+                            self.resolve_signature(&method.prototype, owner);
                             let fn_ty = Rc::new(method.prototype.function_type(owner));
                             self.type_store
                                 .composite_mut(cp)
@@ -271,7 +265,7 @@ impl Analyzer {
                         }
                         StmtKind::Type(_, (name, _), params) => {
                             if params.is_empty() {
-                                self.resolve_member_type(cp, *name, resolving);
+                                self.resolve_member_type(cp, *name);
                             }
                         }
                         i => unreachable!("{i}"),

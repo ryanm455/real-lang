@@ -2,7 +2,7 @@
 use std::{collections::BTreeMap, fmt::Write};
 
 use syntax::{
-    ast::{GenericBounds, GenericParameter, ParamMode, Prototype, Stmt, StmtKind},
+    ast::{GenericBounds, GenericParameter, Prototype, Stmt, StmtKind},
     modules::declaration,
     ty::{TypeId, TypeKind},
     type_provider::TypeStorage,
@@ -125,12 +125,12 @@ fn signature(proto: &Prototype, types: &TypeStorage) -> String {
         }
     }
     let args = proto.params.iter().map(|p| {
-        let mode = match p.mode {
-            ParamMode::Borrow => "",
-            ParamMode::Mutate => "mut ",
-            ParamMode::Consume => "consuming ",
-        };
-        format!("{mode}{}: {}", p.name, type_text(types, p.ty.get_id()))
+        format!(
+            "{}{}: {}",
+            p.mode.prefix(),
+            p.name,
+            type_text(types, p.ty.get_id())
+        )
     });
     let _ = write!(
         text,
@@ -159,13 +159,11 @@ fn alias(
     format!("pub type {name}{params} = {};", type_text(types, ty))
 }
 
-fn write_pub_methods(text: &mut String, methods: &[Stmt], indent: &str, types: &TypeStorage) {
-    for method in methods {
-        if let StmtKind::Fn(f) = &method.kind
-            && f.prototype.is_pub
-        {
-            let _ = writeln!(text, "{indent}{};", signature(&f.prototype, types));
-        }
+fn write_pub_method(text: &mut String, method: &Stmt, indent: &str, types: &TypeStorage) {
+    if let StmtKind::Fn(f) = &method.kind
+        && f.prototype.is_pub
+    {
+        let _ = writeln!(text, "{indent}{};", signature(&f.prototype, types));
     }
 }
 
@@ -212,9 +210,7 @@ fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
             text.push_str(" {\n");
             for member in &composite.body {
                 match &member.kind {
-                    StmtKind::Fn(_) => {
-                        write_pub_methods(&mut text, std::slice::from_ref(member), "    ", types);
-                    }
+                    StmtKind::Fn(_) => write_pub_method(&mut text, member, "    ", types),
                     StmtKind::Type(true, (name, ty), params) => {
                         let _ = writeln!(text, "    {}", alias(name, ty.get_id(), params, types));
                     }
@@ -237,7 +233,9 @@ fn declaration_text(stmt: &Stmt, types: &TypeStorage) -> String {
                     condition.parameter,
                     bounds_text(&condition.bounds, types)
                 );
-                write_pub_methods(&mut text, &condition.methods, "        ", types);
+                for method in &condition.methods {
+                    write_pub_method(&mut text, method, "        ", types);
+                }
                 text.push_str("    }\n");
             }
             text.push('}');

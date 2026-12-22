@@ -59,7 +59,6 @@ mod tests {
         let mut store = TypeStorage::new();
         let i64_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
         let bool_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
-        let nil_ty = store.nil(span);
 
         let func = Function {
             prototype: make_proto("main", vec![], i64_ty),
@@ -113,7 +112,6 @@ mod tests {
             ],
             is_stdlib: false,
         };
-        let _ = nil_ty;
         let mut program = Program {
             globals: vec![],
             prototypes: vec![],

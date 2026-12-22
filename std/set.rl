@@ -12,9 +12,9 @@ struct Set<T: Equatable + Hashable + Copyable>: Iterable {
 
     // Return true only when the set gains an element.
     pub fn insert(mut self: Self, item: T) -> Bool {
-        if self.contains(item) { ret false; }
-        self.Builtin_dictionary.insert(item, true);
-        ret true;
+        ret match self.Builtin_dictionary.insert(item, true) {
+            some(previous) => false, none => true
+        };
     }
 
     // Return true only when an element was present.

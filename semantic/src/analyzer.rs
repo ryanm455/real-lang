@@ -42,6 +42,7 @@ pub struct Analyzer {
     return_type: Option<Type>,
     aliases: HashMap<TypeId, aliases::Alias>,
     active_aliases: HashSet<SimpleSpan>,
+    resolving: HashSet<Symbol>,
 }
 
 impl Analyzer {
@@ -89,24 +90,23 @@ impl Analyzer {
             TypeKind::Composite(cid) => self
                 .type_store
                 .composite(*cid)
-                .methods
-                .iter()
-                .find(|(name, f)| *name == symbol && !f.is_static && f.params.len() == 2)
-                .map(|(_, f)| f.clone()),
+                .method(symbol)
+                .filter(|f| !f.is_static && f.params.len() == 2)
+                .cloned(),
             _ => None,
         }
         .ok_or_else(|| {
             let message = match kind {
-                TypeKind::Composite(cid)
-                    if self
-                        .type_store
-                        .abstract_parameters
-                        .contains_key(&self.type_store.composite(*cid).name) =>
-                {
-                    format!(
-                        "Type parameter {} has no declared requirement for `{symbol}`",
-                        self.type_store.composite(*cid).name
-                    )
+                TypeKind::Composite(cid) => {
+                    let name = self.type_store.composite(*cid).name;
+                    if self.type_store.abstract_parameters.contains_key(&name) {
+                        format!("Type parameter {name} has no declared requirement for `{symbol}`")
+                    } else {
+                        format!(
+                            "Method not found in struct {}: {symbol}",
+                            self.type_store.describe(kind)
+                        )
+                    }
                 }
                 _ => format!(
                     "Method not found in struct {}: {symbol}",
@@ -137,6 +137,7 @@ impl Analyzer {
             return_type: None,
             aliases: HashMap::new(),
             active_aliases: HashSet::new(),
+            resolving: HashSet::new(),
         }
     }
 
@@ -198,7 +199,7 @@ impl Analyzer {
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, builtin);
         let raw_pointer = self.add_builtin_type("RawPointer", BuiltinType::RawPointer, builtin);
         let void = self.add_builtin_type("Void", BuiltinType::Void, builtin);
-        self.add_io_builtins(raw_pointer, int64_ty, byte, bool_ty, builtin);
+        self.add_io_builtins(raw_pointer, int64_ty, bool_ty, builtin);
 
         for (name, params, result) in [
             ("byte_to_int", vec![("byte", byte)], int64_ty),
@@ -281,15 +282,14 @@ impl Analyzer {
         self.symbol_table.enter_scope();
         self.add_standard_library_builtins();
 
-        let mut resolving_set = HashSet::new();
-        self.do_analysis(ast, &mut resolving_set)?;
+        self.do_analysis(ast)?;
 
         self.symbol_table.exit_scope();
 
         if self.errors.is_empty() {
             Ok(())
         } else {
-            Err(self.errors.clone())
+            Err(std::mem::take(&mut self.errors))
         }
     }
 
@@ -322,13 +322,13 @@ impl Analyzer {
         (*name == origin).then(|| args.clone())
     }
 
-    fn check_expected(&mut self, expr: &mut Expr, target: Type, resolving: &mut HashSet<Symbol>) {
-        self.analyze_expected(expr, target, resolving);
+    fn check_expected(&mut self, expr: &mut Expr, target: Type) {
+        self.analyze_expected(expr, target);
         self.coerce_expr_error(expr, &target);
     }
 
-    fn analyze_defaulted(&mut self, expr: &mut Expr, resolving: &mut HashSet<Symbol>) {
-        self.analyze_expr(expr, resolving);
+    fn analyze_defaulted(&mut self, expr: &mut Expr) {
+        self.analyze_expr(expr);
         self.default_unresolved_in_expr(expr);
     }
 
@@ -411,7 +411,6 @@ impl Analyzer {
     fn analyze_block(
         &mut self,
         ast: &mut Vec<Stmt>,
-        resolving: &mut HashSet<Symbol>,
         prototype: Option<&Prototype>,
     ) -> Result<Option<Type>, Vec<Diagnostic>> {
         self.symbol_table.enter_scope();
@@ -419,7 +418,7 @@ impl Analyzer {
         self.analysis_depth += 1;
         let result = (|| {
             let expected_ret = if let Some(proto) = prototype {
-                self.resolve_signature(proto, None, resolving);
+                self.resolve_signature(proto, None);
                 self.register_prototype_args(proto);
                 self.return_type = Some(proto.ty);
                 Some(proto.ty)
@@ -433,9 +432,9 @@ impl Analyzer {
             for stmt in ast.iter() {
                 self.register_struct_types(stmt);
             }
-            self.populate_declarations(ast, resolving)?;
+            self.populate_declarations(ast)?;
             for stmt in ast.iter_mut() {
-                self.analyze_stmt(stmt, resolving)?;
+                self.analyze_stmt(stmt)?;
             }
             if self.analysis_depth == 1 {
                 if self.errors.is_empty()
@@ -457,7 +456,7 @@ impl Analyzer {
                         if let (StmtKind::Struct(def), Some(ty)) = (&stmt.kind, binding) {
                             self.symbol_table.add_symbol(def.name, Binding::Type(ty));
                         }
-                        self.analyze_stmt(&mut stmt, resolving)?;
+                        self.analyze_stmt(&mut stmt)?;
                         ast.push(stmt);
                     }
                 }
@@ -473,21 +472,13 @@ impl Analyzer {
         result
     }
 
-    fn do_analysis(
-        &mut self,
-        ast: &mut Vec<Stmt>,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Vec<Diagnostic>> {
-        self.analyze_block(ast, resolving, None).map(|_| ())
+    fn do_analysis(&mut self, ast: &mut Vec<Stmt>) -> Result<(), Vec<Diagnostic>> {
+        self.analyze_block(ast, None).map(|_| ())
     }
 
-    fn analyze_fn(
-        &mut self,
-        func: &mut Function,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Vec<Diagnostic>> {
+    fn analyze_fn(&mut self, func: &mut Function) -> Result<(), Vec<Diagnostic>> {
         let inferred = self
-            .analyze_block(&mut func.body, resolving, Some(&func.prototype))?
+            .analyze_block(&mut func.body, Some(&func.prototype))?
             .unwrap();
         if matches!(
             func.prototype.ty.get_kind(&self.type_store),
@@ -505,26 +496,18 @@ impl Analyzer {
 
     // Resolving Self redirects a type ID. Never redirect the shared
     // protocol declaration to its first conforming type.
-    fn requirement_type(
-        &mut self,
-        ty: Type,
-        cp: CompositeId,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Type {
+    fn requirement_type(&mut self, ty: Type, cp: CompositeId) -> Type {
         // Nested tuple and generic arguments also have mutable occurrence IDs.
         let local = self.substitute_type(&ty, &HashMap::new());
-        self.resolve_type(&local, Some(cp), resolving);
+        self.resolve_type(&local, Some(cp));
         local
     }
 
-    fn check_conformance(
-        &mut self,
-        cp: CompositeId,
-        resolving: &mut HashSet<Symbol>,
-        span: SimpleSpan,
-    ) -> Result<(), Vec<Diagnostic>> {
-        let cp_name = self.type_store.composite(cp).name;
-        let protocols = self.type_store.composite(cp).conformances.clone();
+    fn check_conformance(&mut self, cp: CompositeId, span: SimpleSpan) {
+        let (cp_name, protocols) = {
+            let def = self.type_store.composite(cp);
+            (def.name, def.conformances.clone())
+        };
 
         for pid in protocols {
             let (proto_name, associated_types, req_methods) = {
@@ -550,10 +533,8 @@ impl Analyzer {
                 let provided_method = self
                     .type_store
                     .composite(cp)
-                    .methods
-                    .iter()
-                    .find(|(name, _)| name.as_str() == required_method.name.as_str())
-                    .map(|(_, method)| method.clone());
+                    .method(required_method.name)
+                    .cloned();
                 let Some(provided_method) = provided_method else {
                     self.errors.push(Diagnostic::error(
                         span,
@@ -596,7 +577,7 @@ impl Analyzer {
                     .zip(provided_method.params.iter().map(|p| p.ty))
                     .chain([(required_method.return_type, provided_method.return_type)])
                 {
-                    let required = self.requirement_type(required, cp, resolving);
+                    let required = self.requirement_type(required, cp);
                     if !self.type_store.equivalent(
                         required.get_kind(&self.type_store),
                         provided.get_kind(&self.type_store),
@@ -615,7 +596,6 @@ impl Analyzer {
                 }
             }
         }
-        Ok(())
     }
 
     fn coerce_expr(&mut self, expr: &mut Expr, to_ty: &Type) -> bool {
@@ -682,10 +662,9 @@ impl Analyzer {
             return false;
         }
         let Some(inner_ty) = def
-            .methods
-            .iter()
-            .find(|(name, f)| name.as_str() == "init" && f.params.len() == 1)
-            .map(|(_, f)| f.params[0].ty)
+            .method(Symbol::intern("init"))
+            .filter(|f| f.params.len() == 1)
+            .map(|f| f.params[0].ty)
         else {
             return false;
         };
@@ -712,31 +691,26 @@ impl Analyzer {
         }
     }
 
-    fn convert_condition<'e>(&mut self, cond: &'e mut Expr) -> &'e mut Expr {
+    fn convert_condition(&mut self, cond: &mut Expr) {
         let target_ty = self.lookup_type(&Symbol::intern("Bool")).unwrap();
         self.coerce_expr_error(cond, &target_ty);
-        cond
     }
 
-    fn analyze_stmt(
-        &mut self,
-        stmt: &mut Stmt,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), Vec<Diagnostic>> {
+    fn analyze_stmt(&mut self, stmt: &mut Stmt) -> Result<(), Vec<Diagnostic>> {
         match &mut stmt.kind {
-            StmtKind::Block(body) => self.do_analysis(body, resolving)?,
+            StmtKind::Block(body) => self.do_analysis(body)?,
             StmtKind::If { cond, body, r#else } => {
-                self.analyze_expr(cond, resolving);
+                self.analyze_expr(cond);
                 self.convert_condition(cond);
-                self.do_analysis(body, resolving)?;
+                self.do_analysis(body)?;
                 if !r#else.is_empty() {
-                    self.do_analysis(r#else, resolving)?;
+                    self.do_analysis(r#else)?;
                 }
             }
             StmtKind::While(cond, body) => {
-                self.analyze_expr(cond, resolving);
+                self.analyze_expr(cond);
                 self.convert_condition(cond);
-                self.do_analysis(body, resolving)?;
+                self.do_analysis(body)?;
             }
             StmtKind::For {
                 init,
@@ -746,13 +720,13 @@ impl Analyzer {
             } => {
                 self.symbol_table.enter_scope();
                 self.register_names(init);
-                self.populate_members(init, resolving);
+                self.populate_members(init);
                 let result: Result<(), Vec<Diagnostic>> = (|| {
-                    self.analyze_stmt(init, resolving)?;
-                    self.analyze_expr(cond, resolving);
-                    self.analyze_expr(inc, resolving);
+                    self.analyze_stmt(init)?;
+                    self.analyze_expr(cond);
+                    self.analyze_expr(inc);
                     self.convert_condition(cond);
-                    self.do_analysis(body, resolving)
+                    self.do_analysis(body)
                 })();
                 self.symbol_table.exit_scope();
                 result?;
@@ -768,7 +742,7 @@ impl Analyzer {
                     // An anonymous closure without a contextual result learns
                     // it from its first return, then checks later returns normally.
                     let inferred = if let Some(expr) = value {
-                        self.analyze_defaulted(expr, resolving);
+                        self.analyze_defaulted(expr);
                         expr.ty
                     } else {
                         self.type_store.nil(stmt.span)
@@ -777,7 +751,7 @@ impl Analyzer {
                     return Ok(());
                 }
                 let mismatch = if let Some(expr) = value {
-                    self.analyze_expected(expr, target, resolving);
+                    self.analyze_expected(expr, target);
                     if matches!(expr.ty.get_kind(&self.type_store), TypeKind::Invalid)
                         || self.coerce_expr(expr, &target)
                     {
@@ -808,17 +782,17 @@ impl Analyzer {
                     if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
                         // An unannotated binding has no expected type. Resolve its
                         // literals now so later reads see a concrete value.
-                        self.analyze_defaulted(expr, resolving);
+                        self.analyze_defaulted(expr);
                         self.type_store.set(ty.get_id(), expr.ty.get_id());
                     } else {
                         // An explicit type was provided. Check if the initializer can be coerced.
-                        self.resolve_type(ty, None, resolving);
-                        self.check_expected(expr, *ty, resolving);
+                        self.resolve_type(ty, None);
+                        self.check_expected(expr, *ty);
                         self.default_unresolved_in_expr(expr);
                     }
                 } else {
                     // A declaration without an initializer must have an explicit type.
-                    self.resolve_type(ty, None, resolving);
+                    self.resolve_type(ty, None);
                     if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
                         self.errors.push(Diagnostic::error(
                             ty.span,
@@ -828,7 +802,7 @@ impl Analyzer {
                 }
                 self.symbol_table.add_symbol(*name, Binding::Value(*ty));
             }
-            StmtKind::Fn(f) => self.analyze_fn(f, resolving)?,
+            StmtKind::Fn(f) => self.analyze_fn(f)?,
             StmtKind::Struct(uncomp_composite_ty) => {
                 let Some(owner) = self.lookup_type(&uncomp_composite_ty.name) else {
                     return Err(vec![Diagnostic::error(
@@ -858,26 +832,26 @@ impl Analyzer {
                 let result: Result<(), Vec<Diagnostic>> = (|| {
                     for member in &mut uncomp_composite_ty.body {
                         if !matches!(member.kind, StmtKind::Type(..)) {
-                            self.analyze_stmt(member, resolving)?;
+                            self.analyze_stmt(member)?;
                         }
                     }
                     Ok(())
                 })();
                 self.symbol_table.exit_scope();
                 result?;
-                self.check_conformance(cp, resolving, stmt.span)?;
+                self.check_conformance(cp, stmt.span);
             }
             StmtKind::Expr(expr) => {
-                self.analyze_expr(expr, resolving);
+                self.analyze_expr(expr);
             }
             StmtKind::Prototype(proto) => {
-                self.resolve_signature(proto, None, resolving);
+                self.resolve_signature(proto, None);
             }
             StmtKind::Type(_, (name, _), params) => {
                 if params.is_empty()
                     && let Some(binding) = self.lookup_type(name)
                 {
-                    self.resolve_alias(binding, &[], stmt.span, resolving);
+                    self.resolve_alias(binding, &[], stmt.span);
                 }
             }
             _ => (),
@@ -898,7 +872,7 @@ impl Analyzer {
         self.type_store.set(expr.ty.get_id(), invalid_id);
     }
 
-    fn analyze_callee(&mut self, callee: &mut Expr, resolving: &mut HashSet<Symbol>) {
+    fn analyze_callee(&mut self, callee: &mut Expr) {
         // A direct call names a declaration; using that same name as an
         // ordinary expression materializes a checked function address.
         if let ExprKind::Variable(name) = callee.kind
@@ -908,36 +882,33 @@ impl Analyzer {
         {
             self.type_store.set(callee.ty.get_id(), ty.get_id());
         } else {
-            self.analyze_expr(callee, resolving);
+            self.analyze_expr(callee);
         }
     }
 
-    fn analyze_variable(
-        &mut self,
-        expr: &mut Expr,
-        name: Symbol,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Result<(), String> {
+    fn analyze_variable(&mut self, expr: &mut Expr, name: Symbol) -> Result<(), String> {
         let Some(&binding) = self.symbol_table.lookup(&name) else {
             return Err(format!("Undeclared variable: {name}"));
         };
-        match binding {
+        let resolve = |this: &mut Self, ty: Type| {
+            if matches!(ty.get_kind(&this.type_store), TypeKind::Named(_)) {
+                *this.resolve_type(&ty, None)
+            } else {
+                ty
+            }
+        };
+        let id = match binding {
             Binding::Type(ty) => {
                 if self.aliases.contains_key(&ty.get_id()) {
                     return Err(format!(
                         "Invalid operation: Type alias {name} is not a value"
                     ));
                 }
-                let ty = if matches!(ty.get_kind(&self.type_store), TypeKind::Named(_)) {
-                    *self.resolve_type(&ty, None, resolving)
-                } else {
-                    ty
-                };
+                let ty = resolve(self, ty);
                 if let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store) {
-                    let id = self.type_store.add(TypeKind::TypeValue(cid));
-                    self.type_store.set(expr.ty.get_id(), id);
+                    self.type_store.add(TypeKind::TypeValue(cid))
                 } else {
-                    self.type_store.set(expr.ty.get_id(), ty.get_id());
+                    ty.get_id()
                 }
             }
             Binding::Value(ty) => {
@@ -946,11 +917,7 @@ impl Analyzer {
                         "Invalid operation: Generic function {name} requires a direct call"
                     ));
                 }
-                let ty = if matches!(ty.get_kind(&self.type_store), TypeKind::Named(_)) {
-                    *self.resolve_type(&ty, None, resolving)
-                } else {
-                    ty
-                };
+                let ty = resolve(self, ty);
                 if let TypeKind::Function(decl) = ty.get_kind(&self.type_store) {
                     if decl.borrows_result
                         || decl.buffer_op.is_some()
@@ -962,24 +929,20 @@ impl Analyzer {
                         decl.params.iter().map(|p| p.ty.get_id()).collect(),
                         decl.return_type.get_id(),
                     );
-                    let id = self.type_store.add(kind);
                     expr.kind = ExprKind::FunctionValue(name);
-                    self.type_store.set(expr.ty.get_id(), id);
-                    return Ok(());
+                    self.type_store.add(kind)
+                } else {
+                    ty.get_id()
                 }
-                self.type_store.set(expr.ty.get_id(), ty.get_id());
             }
-        }
+        };
+        self.type_store.set(expr.ty.get_id(), id);
         Ok(())
     }
 
-    fn analyze_expr<'a>(
-        &mut self,
-        expr: &'a mut Expr,
-        resolving: &mut HashSet<Symbol>,
-    ) -> &'a Type {
+    fn analyze_expr<'a>(&mut self, expr: &'a mut Expr) -> &'a Type {
         if let Some((name, case)) = self.enum_call(expr) {
-            if let Err(error) = self.construct_case(expr, name, case, resolving) {
+            if let Err(error) = self.construct_case(expr, name, case) {
                 self.report_error_and_set_invalid(error.message, expr);
             }
             return &expr.ty;
@@ -998,7 +961,7 @@ impl Analyzer {
                     );
                     return &expr.ty;
                 }
-                if let Err(errors) = self.analyze_fn(function, resolving) {
+                if let Err(errors) = self.analyze_fn(function) {
                     self.errors.extend(errors);
                     let invalid = self.type_store.add(TypeKind::Invalid);
                     self.type_store.set(expr.ty.get_id(), invalid);
@@ -1015,15 +978,14 @@ impl Analyzer {
                 ));
                 self.type_store.set(expr.ty.get_id(), id);
             }
-            ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span, resolving) {
+            ExprKind::Match(m) => match self.check_match(m, expr.ty, expr.span) {
                 Ok(ty) => expr.ty = ty,
                 Err(err) => self.report_error_and_set_invalid(err.message, expr),
             },
             ExprKind::Literal(syntax::ast::Literal::Str(text)) => {
                 if let Some(ty) = self.lookup_type(&Symbol::intern("String"))
                     && let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store)
-                    && let Some(storage) =
-                        self.resolve_member_type(cid, Symbol::intern("Storage"), resolving)
+                    && let Some(storage) = self.resolve_member_type(cid, Symbol::intern("Storage"))
                 {
                     let bytes = Expr {
                         kind: ExprKind::Literal(syntax::ast::Literal::Str(std::mem::take(text))),
@@ -1038,41 +1000,39 @@ impl Analyzer {
             }
             ExprKind::Literal(lit) => {
                 let literal_type = lit.literal_type(expr.span, &mut self.type_store);
-                self.resolve_type(&literal_type, None, resolving);
+                self.resolve_type(&literal_type, None);
                 self.type_store.set(expr.ty.get_id(), literal_type.get_id());
             }
             ExprKind::Variable(name) => {
                 let name = *name;
-                if let Err(msg) = self.analyze_variable(expr, name, resolving) {
+                if let Err(msg) = self.analyze_variable(expr, name) {
                     self.report_error_and_set_invalid(msg, expr);
                 }
             }
             ExprKind::BinOp(op)
                 if matches!(op.op, BinOp::Assign) && matches!(op.lhs.kind, ExprKind::Index(..)) =>
             {
-                let ExprKind::BinOp(op) =
-                    std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil))
-                else {
+                let ExprKind::BinOp(op) = expr.take_kind() else {
                     unreachable!()
                 };
                 let ExprKind::Index(receiver, index) = op.lhs.kind else {
                     unreachable!()
                 };
                 expr.kind = self.subscript(receiver, *index, Some(*op.rhs));
-                return self.analyze_expr(expr, resolving);
+                return self.analyze_expr(expr);
             }
             ExprKind::BinOp(op) => {
-                self.analyze_expr(&mut op.lhs, resolving);
+                self.analyze_expr(&mut op.lhs);
                 if matches!(op.op, BinOp::Assign) {
-                    self.check_expected(&mut op.rhs, op.lhs.ty, resolving);
+                    self.check_expected(&mut op.rhs, op.lhs.ty);
                     self.type_store.set(expr.ty.get_id(), op.lhs.ty.get_id());
                 } else if matches!(op.op, BinOp::And | BinOp::Or) {
                     self.convert_condition(&mut op.lhs);
-                    self.analyze_expr(&mut op.rhs, resolving);
+                    self.analyze_expr(&mut op.rhs);
                     self.convert_condition(&mut op.rhs);
                     self.type_store.set(expr.ty.get_id(), op.lhs.ty.get_id());
                 } else {
-                    self.analyze_expr(&mut op.rhs, resolving);
+                    self.analyze_expr(&mut op.rhs);
                     let method = match self.operator(op, expr.span) {
                         Ok(method) => method,
                         Err(err) => {
@@ -1084,10 +1044,7 @@ impl Analyzer {
                     let name = method.name;
                     let callee_ty =
                         Type::new(self.type_store.add(TypeKind::Function(method)), expr.span);
-                    let ExprKind::BinOp(op) = std::mem::replace(
-                        &mut expr.kind,
-                        ExprKind::Literal(syntax::ast::Literal::Nil),
-                    ) else {
+                    let ExprKind::BinOp(op) = expr.take_kind() else {
                         unreachable!()
                     };
                     expr.kind = ExprKind::Call(CallExpr {
@@ -1103,7 +1060,7 @@ impl Analyzer {
                 }
             }
             ExprKind::UnaryOp(op) => {
-                self.analyze_expr(&mut op.rhs, resolving);
+                self.analyze_expr(&mut op.rhs);
                 let name = match op.op {
                     syntax::ast::UnaryOp::Not => "Bool",
                     syntax::ast::UnaryOp::Neg | syntax::ast::UnaryOp::Pos => {
@@ -1125,15 +1082,14 @@ impl Analyzer {
                 }
             }
             ExprKind::Call(call_expr) => {
-                if let Some(result) = self.buffer_call(call_expr, expr.span, resolving) {
+                if let Some(result) = self.buffer_call(call_expr, expr.span) {
                     match result {
                         Ok(ty) => expr.ty = ty,
                         Err(error) => self.report_error_and_set_invalid(error.message, expr),
                     }
                     return &expr.ty;
                 }
-                let analyzed = match self.specialize_call(call_expr, expr.ty, expr.span, resolving)
-                {
+                let analyzed = match self.specialize_call(call_expr, expr.ty, expr.span) {
                     Ok(analyzed) => analyzed,
                     Err(error) => {
                         self.errors.push(error);
@@ -1197,7 +1153,7 @@ impl Analyzer {
                 }
                 for (index, (arg, param)) in call_expr.args.iter_mut().zip(params).enumerate() {
                     if !analyzed.contains(&index) {
-                        self.check_expected(arg, param.ty, resolving);
+                        self.check_expected(arg, param.ty);
                     } else {
                         self.coerce_expr_error(arg, &param.ty);
                     }
@@ -1207,52 +1163,46 @@ impl Analyzer {
             }
             ExprKind::Index(..) => {
                 // Subscripts use the same receiver, visibility and argument checks as methods.
-                let ExprKind::Index(receiver, index) =
-                    std::mem::replace(&mut expr.kind, ExprKind::Literal(syntax::ast::Literal::Nil))
-                else {
+                let ExprKind::Index(receiver, index) = expr.take_kind() else {
                     unreachable!()
                 };
                 expr.kind = self.subscript(receiver, *index, None);
-                return self.analyze_expr(expr, resolving);
+                return self.analyze_expr(expr);
             }
             ExprKind::Ternary { cond, then, r#else } => {
-                self.analyze_expr(cond, resolving);
+                self.analyze_expr(cond);
                 self.convert_condition(cond);
                 let expected = expr.ty;
                 if matches!(expected.get_kind(&self.type_store), TypeKind::Unknown) {
-                    self.analyze_defaulted(then, resolving);
-                    self.check_expected(r#else, then.ty, resolving);
+                    self.analyze_defaulted(then);
+                    self.check_expected(r#else, then.ty);
                     self.type_store.set(expr.ty.get_id(), then.ty.get_id());
                 } else {
-                    self.check_expected(then, expected, resolving);
-                    self.check_expected(r#else, expected, resolving);
+                    self.check_expected(then, expected);
+                    self.check_expected(r#else, expected);
                 }
             }
-            ExprKind::Array(items) => {
-                match self.array_literal(items, expr.ty, expr.span, resolving) {
-                    Ok(ty) => expr.ty = ty,
-                    Err(error) => self.report_error_and_set_invalid(error.message, expr),
-                }
-            }
+            ExprKind::Array(items) => match self.array_literal(items, expr.ty, expr.span) {
+                Ok(ty) => expr.ty = ty,
+                Err(error) => self.report_error_and_set_invalid(error.message, expr),
+            },
             ExprKind::Tuple(exprs) => {
                 let mut types = Vec::new();
                 for expr in exprs {
-                    types.push(*self.analyze_expr(expr, resolving));
+                    types.push(*self.analyze_expr(expr));
                 }
                 let tuple_type = self.type_store.add(TypeKind::Tuple(
                     types.into_iter().map(|t| t.get_id()).collect(),
                 ));
                 self.type_store.set(expr.ty.get_id(), tuple_type);
             }
-            ExprKind::StructInstantiation(inst) => {
-                match self.constructor(inst, expr.span, resolving, None) {
-                    Ok(ty) => expr.ty = ty,
-                    Err(err) => self.report_error_and_set_invalid(err.message, expr),
-                }
-            }
+            ExprKind::StructInstantiation(inst) => match self.constructor(inst, expr.span, None) {
+                Ok(ty) => expr.ty = ty,
+                Err(err) => self.report_error_and_set_invalid(err.message, expr),
+            },
             ExprKind::Access(lhs, _) => {
-                self.analyze_expr(lhs, resolving);
-                self.resolve_access(expr, resolving);
+                self.analyze_expr(lhs);
+                self.resolve_access(expr);
             }
             _ => {
                 let nil = self.type_store.add(TypeKind::Nil);
@@ -1318,7 +1268,7 @@ impl Analyzer {
         }
     }
 
-    fn resolve_access(&mut self, expr: &mut Expr, resolving: &mut HashSet<Symbol>) {
+    fn resolve_access(&mut self, expr: &mut Expr) {
         let ExprKind::Access(lhs, field_name) = &mut expr.kind else {
             unreachable!()
         };
@@ -1347,15 +1297,11 @@ impl Analyzer {
                     self.report_error_and_set_invalid(msg, expr);
                     return;
                 }
+                let def = self.type_store.composite(cid);
                 if let Some(element) = array_element
                     && member == "[]"
                     && self.type_store.requires_drop(element)
-                    && let Some((_, method)) = self
-                        .type_store
-                        .composite(cid)
-                        .methods
-                        .iter()
-                        .find(|(n, _)| n == field_name)
+                    && let Some(method) = def.method(*field_name)
                 {
                     let mut getter = (**method).clone();
                     getter.borrows_result = true;
@@ -1365,24 +1311,10 @@ impl Analyzer {
                     );
                     return;
                 }
-                if let Some(field_ty) = self
-                    .type_store
-                    .composite(cid)
-                    .fields
-                    .iter()
-                    .find(|(n, _, _)| n == field_name)
-                    .map(|(_, ty, _)| *ty)
-                {
-                    self.resolve_type(&field_ty, None, resolving);
+                if let Some(field_ty) = def.field_type(*field_name) {
+                    self.resolve_type(&field_ty, None);
                     self.type_store.set(expr.ty.get_id(), field_ty.get_id());
-                } else if let Some(method_ty) = self
-                    .type_store
-                    .composite(cid)
-                    .methods
-                    .iter()
-                    .find(|f| f.0 == *field_name)
-                    .map(|(_, m)| m.clone())
-                {
+                } else if let Some(method_ty) = def.method(*field_name).cloned() {
                     if !method_ty.is_pub {
                         self.report_error_and_set_invalid(
                             "Invalid access expression: Cannot access a non public field",
@@ -1409,17 +1341,12 @@ impl Analyzer {
                         "Invalid access expression: Use match to access an enum payload",
                         expr,
                     );
-                } else if def.fields.iter().any(|f| f.0 == *field_name) {
+                } else if def.field(*field_name).is_some() {
                     self.report_error_and_set_invalid(
                         "Invalid access expression: Cannot access a non static field",
                         expr,
                     );
-                } else if let Some(method_ty) = def
-                    .methods
-                    .iter()
-                    .find(|f| f.0 == *field_name)
-                    .map(|(_, m)| m.clone())
-                {
+                } else if let Some(method_ty) = def.method(*field_name).cloned() {
                     if !method_ty.is_static {
                         self.report_error_and_set_invalid(
                             "Invalid access expression: Cannot access a non static field",
@@ -1429,7 +1356,7 @@ impl Analyzer {
                         let fn_ty = self.type_store.add(TypeKind::Function(method_ty));
                         self.type_store.set(expr.ty.get_id(), fn_ty);
                     }
-                } else if let Some(ty) = self.resolve_member_type(cid, *field_name, resolving) {
+                } else if let Some(ty) = self.resolve_member_type(cid, *field_name) {
                     self.type_store.set(expr.ty.get_id(), ty.get_id());
                 } else {
                     self.report_error_and_set_invalid(
@@ -1467,7 +1394,7 @@ impl Analyzer {
         }
     }
 
-    fn analyze_expected(&mut self, expr: &mut Expr, target: Type, resolving: &mut HashSet<Symbol>) {
+    fn analyze_expected(&mut self, expr: &mut Expr, target: Type) {
         if let ExprKind::Closure(f) = &mut expr.kind
             && let TypeKind::Callable(params, ret) = target.get_kind(&self.type_store).clone()
         {
@@ -1475,7 +1402,7 @@ impl Analyzer {
         }
 
         self.provide_context(expr, target);
-        self.analyze_expr(expr, resolving);
+        self.analyze_expr(expr);
     }
 
     // Supply generic arguments before the initializer's literals default.
@@ -1510,7 +1437,6 @@ impl Analyzer {
         &mut self,
         inst: &mut StructInstantiationExpr,
         span: SimpleSpan,
-        resolving: &mut HashSet<Symbol>,
         case: Option<Symbol>,
     ) -> Result<Type, Diagnostic> {
         let missing = || Diagnostic::error(span, format!("Struct not found: {}", inst.name));
@@ -1532,20 +1458,14 @@ impl Analyzer {
             .get_kind(&self.type_store)
             .composite()
             .ok_or_else(missing)?;
-        if self.type_store.composite(base_id).name.as_str() == "File"
-            && !self.can_access_file_storage(span)
-        {
+        let base_def = self.type_store.composite(base_id);
+        if base_def.name.as_str() == "File" && !self.can_access_file_storage(span) {
             return Err(crate::invalid(
                 span,
                 "Use File.openRead or File.openWrite to open a file",
             ));
         }
-        enums::check_constructor(
-            self.type_store.composite(base_id),
-            case,
-            inst.fields.len(),
-            span,
-        )?;
+        enums::check_constructor(base_def, case, inst.fields.len(), span)?;
         let mut analyzed = HashSet::new();
         let mut seen = HashSet::new();
         for (name, field) in &inst.fields {
@@ -1557,7 +1477,7 @@ impl Analyzer {
             }
         }
         if inst.generic_args.is_none()
-            && let Some(template) = self.type_store.composite(base_id).template.clone()
+            && let Some(template) = base_def.template.clone()
         {
             let params = template.generic_params.as_deref().unwrap_or_default();
             let field_types: HashMap<Symbol, Type> = template
@@ -1577,14 +1497,7 @@ impl Analyzer {
                 }
             }
             let mut analyzed_indices = HashSet::new();
-            let args = self.infer_generic_args(
-                params,
-                items,
-                None,
-                &mut analyzed_indices,
-                span,
-                resolving,
-            )?;
+            let args = self.infer_generic_args(params, items, None, &mut analyzed_indices, span)?;
             for idx in analyzed_indices {
                 analyzed.insert(item_names[idx]);
             }
@@ -1597,8 +1510,9 @@ impl Analyzer {
             .get_kind(&self.type_store)
             .composite()
             .ok_or_else(missing)?;
-        inst.name = self.type_store.composite(cid).name;
-        let fields = self.type_store.composite(cid).fields.clone();
+        let def = self.type_store.composite(cid);
+        inst.name = def.name;
+        let fields = def.fields.clone();
         for (name, field) in &mut inst.fields {
             let Some((_, ty, _)) = fields.iter().find(|(key, _, _)| key == name) else {
                 return Err(Diagnostic::error(
@@ -1607,7 +1521,7 @@ impl Analyzer {
                 ));
             };
             if !analyzed.contains(name) {
-                self.check_expected(field, *ty, resolving);
+                self.check_expected(field, *ty);
             } else {
                 self.coerce_expr_error(field, ty);
             }
@@ -1702,7 +1616,7 @@ impl Analyzer {
         self.instantiation_cache
             .insert((name, keys), concrete.get_id());
         self.register_struct_types(&new_struct_stmt);
-        self.populate_members(&new_struct_stmt, &mut HashSet::new());
+        self.populate_members(&new_struct_stmt);
         (concrete, new_struct_stmt)
     }
 
@@ -1815,26 +1729,16 @@ impl Analyzer {
         cloned
     }
 
-    fn resolve_member_type(
-        &mut self,
-        owner: CompositeId,
-        name: Symbol,
-        resolving: &mut HashSet<Symbol>,
-    ) -> Option<Type> {
+    fn resolve_member_type(&mut self, owner: CompositeId, name: Symbol) -> Option<Type> {
         let ty = self.type_store.composite(owner).types.get(&name).copied()?;
         if self.aliases.contains_key(&ty.get_id()) {
-            return Some(self.resolve_alias(ty, &[], ty.span, resolving));
+            return Some(self.resolve_alias(ty, &[], ty.span));
         }
-        self.resolve_type(&ty, Some(owner), resolving);
+        self.resolve_type(&ty, Some(owner));
         Some(ty)
     }
 
-    fn resolve_type<'a>(
-        &mut self,
-        ty: &'a Type,
-        self_struct_def: Option<CompositeId>,
-        resolving: &mut HashSet<Symbol>,
-    ) -> &'a Type {
+    fn resolve_type<'a>(&mut self, ty: &'a Type, self_struct_def: Option<CompositeId>) -> &'a Type {
         let current_type_kind = self.type_store.get(ty.get_id()).clone();
         match current_type_kind {
             TypeKind::Named(name) => {
@@ -1853,20 +1757,17 @@ impl Analyzer {
                 } else if let Some(owner) = self_struct_def
                     && let Some(member) = self.type_store.composite(owner).types.get(&name).copied()
                 {
-                    self.resolve_alias(member, &[], ty.span, resolving).get_id()
-                } else if resolving.contains(&name) {
+                    self.resolve_alias(member, &[], ty.span).get_id()
+                } else if self.resolving.contains(&name) {
                     self.fail_type(format!("Cyclic type definition: {name}"), ty.span)
                         .get_id()
                 } else if let Some(resolved_ty) = self.lookup_type(&name) {
                     if self.aliases.contains_key(&resolved_ty.get_id()) {
-                        self.resolve_alias(resolved_ty, &[], ty.span, resolving)
-                            .get_id()
+                        self.resolve_alias(resolved_ty, &[], ty.span).get_id()
                     } else {
-                        resolving.insert(name);
-                        let id = self
-                            .resolve_type(&resolved_ty, self_struct_def, resolving)
-                            .get_id();
-                        resolving.remove(&name);
+                        self.resolving.insert(name);
+                        let id = self.resolve_type(&resolved_ty, self_struct_def).get_id();
+                        self.resolving.remove(&name);
                         id
                     }
                 } else {
@@ -1882,23 +1783,21 @@ impl Analyzer {
                     .map(|id| Type::new(*id, ty.span))
                     .collect();
                 for arg in &arg_types {
-                    self.resolve_type(arg, self_struct_def, resolving);
+                    self.resolve_type(arg, self_struct_def);
                 }
-                let applied =
-                    self.apply_type(base_type, &arg_types, ty.span, self_struct_def, resolving);
+                let applied = self.apply_type(base_type, &arg_types, ty.span, self_struct_def);
                 self.type_store.set(ty.get_id(), applied.get_id());
             }
             TypeKind::Callable(..) | TypeKind::Tuple(..) => {
                 current_type_kind.for_each_child(|id| {
-                    self.resolve_type(&Type::new(id, ty.span), self_struct_def, resolving);
+                    self.resolve_type(&Type::new(id, ty.span), self_struct_def);
                 });
             }
             TypeKind::Access(obj_id, field) => {
-                let result =
-                    match self.member_binding(obj_id, field, ty.span, self_struct_def, resolving) {
-                        Some(binding) => self.resolve_alias(binding, &[], ty.span, resolving),
-                        None => self.invalid_type(ty.span),
-                    };
+                let result = match self.member_binding(obj_id, field, ty.span, self_struct_def) {
+                    Some(binding) => self.resolve_alias(binding, &[], ty.span),
+                    None => self.invalid_type(ty.span),
+                };
                 self.type_store.set(ty.get_id(), result.get_id());
             }
             _ => (),

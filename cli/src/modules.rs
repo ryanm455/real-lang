@@ -6,7 +6,7 @@ use std::{
 };
 
 use ariadne::Label;
-use errors::{FileId, SimpleSpan, error_report};
+use errors::{Diagnostic, FileId, SimpleSpan, error_report};
 use symbols::interner::Symbol;
 use syntax::{
     SourceOrigin,
@@ -22,7 +22,28 @@ use crate::{
     packages::{self, Project},
 };
 
-type ImportError = Box<ReportTy>;
+enum ImportError {
+    Diagnostic(Diagnostic),
+    Import(SimpleSpan, String),
+}
+
+impl ImportError {
+    fn into_report(self) -> ReportTy {
+        match self {
+            Self::Diagnostic(err) => err.to_report(),
+            Self::Import(span, message) => {
+                let builder = error_report(span).with_message(&message);
+                let builder = if span.start == span.end {
+                    builder
+                } else {
+                    builder.with_label(Label::new(span).with_message(message))
+                };
+                builder.finish()
+            }
+        }
+    }
+}
+
 type Exports = HashMap<Symbol, (Symbol, bool)>;
 
 struct ModuleFile {
@@ -40,7 +61,7 @@ pub(super) struct ParsedProgram {
 
 pub(super) fn load(
     path: &Path,
-    display: &'static str,
+    file: FileId,
     types: TypeStorage,
     sources: SourceMap,
     verbose: bool,
@@ -58,8 +79,8 @@ pub(super) fn load(
         project,
         documentation: document.then(ApiDocs::default),
     };
-    if let Err(report) = loader.entry(path, display) {
-        return Err((vec![*report], loader.sources));
+    if let Err(report) = loader.entry(path, file) {
+        return Err((vec![report.into_report()], loader.sources));
     }
     Ok(ParsedProgram {
         statements: loader.statements,
@@ -82,14 +103,7 @@ struct Loader<'project> {
 }
 
 fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
-    let message = message.into();
-    let builder = error_report(span).with_message(&message);
-    let builder = if span.start == span.end {
-        builder
-    } else {
-        builder.with_label(Label::new(span).with_message(message))
-    };
-    Box::new(builder.finish())
+    ImportError::Import(span, message.into())
 }
 
 impl Loader<'_> {
@@ -106,9 +120,10 @@ impl Loader<'_> {
     fn read_file(
         &mut self,
         path: &Path,
-        display: &'static str,
+        file: FileId,
         origin: SimpleSpan,
     ) -> Result<SourceUnit, ImportError> {
+        let display = file.as_str();
         let source = fs::read_to_string(path).map_err(|err| {
             self.sources.entry(display).or_insert(Cow::Borrowed(""));
             report(origin, format!("Cannot read {display}: {err}"))
@@ -119,20 +134,20 @@ impl Loader<'_> {
         self.sources.insert(display, Cow::Owned(source.clone()));
         let types = std::mem::take(&mut self.types);
         let (unit, types) = parse_unit(display, &source, types, SourceOrigin::User)
-            .map_err(|err| Box::new(err.to_report()))?;
+            .map_err(ImportError::Diagnostic)?;
         self.types = types;
         Ok(unit)
     }
 
-    fn entry(&mut self, path: &Path, display: &'static str) -> Result<(), ImportError> {
-        let span = SimpleSpan::dummy(FileId::new(display));
-        let mut unit = self.read_file(path, display, span)?;
+    fn entry(&mut self, path: &Path, file: FileId) -> Result<(), ImportError> {
+        let span = SimpleSpan::dummy(file);
+        let mut unit = self.read_file(path, file, span)?;
         let package = self.project.map(|project| project.root_name.as_str());
         self.document(None, package, &unit);
         if !unit.imports.is_empty() {
             let canonical = path
                 .canonicalize()
-                .map_err(|err| report(span, format!("Cannot resolve {display}: {err}")))?;
+                .map_err(|err| report(span, format!("Cannot resolve {}: {err}", file.as_str())))?;
             // The project root is the real entry file's containing directory,
             // not the working directory or each importing file's directory.
             self.root = canonical.parent().unwrap().to_path_buf();
@@ -265,19 +280,18 @@ impl Loader<'_> {
         if self.loaded.contains_key(path) {
             return Ok(());
         }
-        let display = FileId::intern(&path.display().to_string()).as_str();
+        let file = FileId::intern(&path.display().to_string());
         self.stack.push(path.to_path_buf());
-        let mut unit = self.read_file(path, display, imported_at)?;
+        let mut unit = self.read_file(path, file, imported_at)?;
         self.document(Some(module), package, &unit);
         let mut local = Names::new();
         let mut exports = Exports::new();
         let canonical_module = package.map(|pkg| {
-            let rel = self
-                .project
-                .and_then(|p| path.strip_prefix(p.root_dir()).ok())
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            let rel = packages::portable_path(
+                self.project
+                    .and_then(|p| path.strip_prefix(p.root_dir()).ok())
+                    .unwrap_or(path),
+            );
             format!("{pkg}::{rel}")
         });
         for statement in &unit.statements {

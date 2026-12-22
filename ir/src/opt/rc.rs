@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use symbols::interner::Symbol;
 use syntax::{
     ast::{Literal, ParamMode},
-    ty::{BufferOp, Type, TypeKind},
+    ty::{BufferOp, TypeKind},
     type_provider::TypeStorage,
 };
 
@@ -34,25 +34,38 @@ pub fn run(program: &mut Program, level: OptLevel) -> bool {
     changed
 }
 
-fn is_array_type(ty: Type, store: &TypeStorage) -> bool {
+fn is_rc_barrier(inst: &Inst) -> bool {
     matches!(
-        ty.get_kind(store),
-        TypeKind::Composite(id) if {
-            let d = store.composite(*id);
-            d.cases.is_empty() && d.name.as_str().starts_with("Array<")
-        }
+        inst,
+        Inst::Call { .. }
+            | Inst::CallIndirect { .. }
+            | Inst::CopyValue { .. }
+            | Inst::MakeClosure { .. }
+            | Inst::DropClosure { .. }
+            | Inst::BufferOp {
+                op: BufferOp::IsUnique | BufferOp::Retain | BufferOp::Release | BufferOp::Free,
+                ..
+            }
     )
 }
 
-fn is_array_or_string(ty: Type, store: &TypeStorage) -> bool {
-    matches!(
-        ty.get_kind(store),
-        TypeKind::Composite(id) if {
-            let d = store.composite(*id);
-            d.cases.is_empty()
-                && (d.name.as_str().starts_with("Array<") || d.name.as_str() == "String")
+fn apply_inst_edits(
+    insts: &mut Vec<Inst>,
+    to_remove: &HashSet<usize>,
+    to_replace: &mut HashMap<usize, Inst>,
+) -> bool {
+    if to_remove.is_empty() && to_replace.is_empty() {
+        return false;
+    }
+    let mut new_insts = Vec::with_capacity(insts.len());
+    for (idx, inst) in insts.drain(..).enumerate() {
+        if to_remove.contains(&idx) {
+            continue;
         }
-    )
+        new_insts.push(to_replace.remove(&idx).unwrap_or(inst));
+    }
+    *insts = new_insts;
+    true
 }
 
 /// Convert `CopyValue(dst, x)` followed in the same block by a drop of `x` (when `x` is dead after)
@@ -93,14 +106,24 @@ fn elide_last_use_copies(
             }
 
             let is_closure = matches!(ty.get_kind(store), TypeKind::Callable(..));
-            let is_arr = is_array_type(ty, store);
-            let is_arr_or_str = is_arr || is_array_or_string(ty, store);
+            let (is_arr, is_arr_or_str) = match ty.get_kind(store) {
+                TypeKind::Composite(id) => {
+                    let d = store.composite(*id);
+                    if d.cases.is_empty() {
+                        let arr = d.name.as_str().starts_with("Array<");
+                        (arr, arr || d.name.as_str() == "String")
+                    } else {
+                        (false, false)
+                    }
+                }
+                _ => (false, false),
+            };
             if !is_closure && !is_arr_or_str {
                 continue;
             }
 
             // Track an inlined `s = x.storage` read for `Array<T>` inlined drops.
-            let mut storage_local: Option<(usize, LocalId)> = None;
+            let mut storage_local: Option<LocalId> = None;
             let mut matched_drop: Option<(usize, Option<Inst>)> = None;
 
             for (j, inst) in bb.insts.iter().enumerate().skip(i + 1) {
@@ -140,11 +163,11 @@ fn elide_last_use_copies(
                     && src.fields.len() == 1
                     && src.fields[0].0 == storage_sym
                 {
-                    storage_local = Some((j, *s));
+                    storage_local = Some(*s);
                     continue;
                 }
                 // Pattern 3b: inlined `freed = Release(s)`
-                if let Some((_, s)) = storage_local
+                if let Some(s) = storage_local
                     && let Inst::BufferOp {
                         dst: rel_dst,
                         op: BufferOp::Release,
@@ -165,29 +188,7 @@ fn elide_last_use_copies(
                 }
 
                 // Abort if `x` is used/mutated, or if any intervening call/RC op could observe refcount.
-                let mut touches_x = inst.dst() == Some(x);
-                inst.for_each_local_use(|u| {
-                    if u == x {
-                        touches_x = true;
-                    }
-                });
-                if touches_x
-                    || matches!(
-                        inst,
-                        Inst::Call { .. }
-                            | Inst::CallIndirect { .. }
-                            | Inst::CopyValue { .. }
-                            | Inst::MakeClosure { .. }
-                            | Inst::DropClosure { .. }
-                            | Inst::BufferOp {
-                                op: BufferOp::IsUnique
-                                    | BufferOp::Retain
-                                    | BufferOp::Release
-                                    | BufferOp::Free,
-                                ..
-                            }
-                    )
-                {
+                if inst.dst() == Some(x) || inst.uses_local(x) || is_rc_barrier(inst) {
                     break;
                 }
             }
@@ -211,21 +212,7 @@ fn elide_last_use_copies(
             }
         }
 
-        if !to_remove.is_empty() || !to_replace.is_empty() {
-            let mut new_insts = Vec::with_capacity(bb.insts.len());
-            for (idx, inst) in bb.insts.drain(..).enumerate() {
-                if to_remove.contains(&idx) {
-                    continue;
-                }
-                if let Some(rep) = to_replace.remove(&idx) {
-                    new_insts.push(rep);
-                } else {
-                    new_insts.push(inst);
-                }
-            }
-            bb.insts = new_insts;
-            changed = true;
-        }
+        changed |= apply_inst_edits(&mut bb.insts, &to_remove, &mut to_replace);
     }
 
     changed
@@ -241,32 +228,14 @@ fn local_is_dead_after(
     live_out: &HashSet<LocalId>,
 ) -> bool {
     for inst in insts.iter().skip(after_idx + 1) {
-        let mut used = false;
-        inst.for_each_local_use(|u| {
-            if u == local {
-                used = true;
-            }
-        });
-        if used {
+        if inst.uses_local(local) {
             return false;
         }
-        if inst.dst() == Some(local) {
-            return true;
-        }
-        if let Inst::WritePlace { dst, .. } = inst
-            && dst.fields.is_empty()
-            && matches!(dst.root, PlaceRoot::Local(id) if id == local)
-        {
+        if inst.is_full_local_write(local) {
             return true;
         }
     }
-    let mut term_uses = false;
-    term.for_each_local_use(|u| {
-        if u == local {
-            term_uses = true;
-        }
-    });
-    !term_uses && !live_out.contains(&local)
+    !term.uses_local(local) && !live_out.contains(&local)
 }
 
 fn optimize_uniqueness_and_pairs(func: &mut Function) -> bool {
@@ -485,15 +454,7 @@ fn cancel_retain_release_pairs(insts: &mut Vec<Inst>, locals: &[LocalDecl]) -> b
                     }
                     break;
                 }
-                Inst::Call { .. }
-                | Inst::CallIndirect { .. }
-                | Inst::CopyValue { .. }
-                | Inst::MakeClosure { .. }
-                | Inst::DropClosure { .. }
-                | Inst::BufferOp {
-                    op: BufferOp::IsUnique | BufferOp::Retain | BufferOp::Release | BufferOp::Free,
-                    ..
-                } => break,
+                other if is_rc_barrier(other) => break,
                 other if other.dst() == Some(ptr) => break,
                 Inst::WritePlace { dst, .. } if matches!(dst.root, PlaceRoot::Local(id) if id == ptr) =>
                 {
@@ -504,21 +465,5 @@ fn cancel_retain_release_pairs(insts: &mut Vec<Inst>, locals: &[LocalDecl]) -> b
         }
     }
 
-    if to_remove.is_empty() && to_replace.is_empty() {
-        return false;
-    }
-
-    let mut new_insts = Vec::with_capacity(insts.len());
-    for (idx, inst) in insts.drain(..).enumerate() {
-        if to_remove.contains(&idx) {
-            continue;
-        }
-        if let Some(rep) = to_replace.remove(&idx) {
-            new_insts.push(rep);
-        } else {
-            new_insts.push(inst);
-        }
-    }
-    *insts = new_insts;
-    true
+    apply_inst_edits(insts, &to_remove, &mut to_replace)
 }

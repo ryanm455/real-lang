@@ -122,8 +122,8 @@ impl<'a> FunctionTranslator<'a> {
         self.slots = vec![None; func.locals.len()];
         let mut group_addrs: Vec<Option<Value>> = vec![None; slot_groups.num_groups];
 
-        for (i, layout) in self.local_layouts.clone().iter().enumerate() {
-            if let Some(layout) = layout {
+        for i in 0..func.locals.len() {
+            if let Some(layout) = self.local_layouts[i].clone() {
                 let var = Variable::new(i);
                 let cl_ty = layout.scalar.unwrap_or(self.ptr_type);
                 self.builder.declare_var(var, cl_ty);
@@ -136,7 +136,7 @@ impl<'a> FunctionTranslator<'a> {
                     let addr = match group_addrs[group] {
                         Some(a) => a,
                         None => {
-                            let a = self.allocate(layout);
+                            let a = self.allocate(&layout);
                             group_addrs[group] = Some(a);
                             a
                         }
@@ -171,10 +171,7 @@ impl<'a> FunctionTranslator<'a> {
             let input = inputs[index];
             index += 1;
             let value = if param.mode == ast::ParamMode::Mutate && !layout.indirect() {
-                if internal
-                    .as_ref()
-                    .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(idx, _)| idx == i))
-                {
+                if internal.as_ref().is_some_and(|abi| abi.is_scalar_mut(i)) {
                     self.mut_return_vars.push(var);
                     input
                 } else {
@@ -260,6 +257,10 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
+    fn eval_operands(&mut self, ops: &[Operand]) -> Result<Vec<Value>, Diagnostic> {
+        ops.iter().map(|op| self.eval_operand(op)).collect()
+    }
+
     /// Resolve a `Place` into either a memory address or a scalar SSA local variable.
     fn resolve_place(
         &mut self,
@@ -268,46 +269,40 @@ impl<'a> FunctionTranslator<'a> {
     ) -> Result<ResolvedPlace, Diagnostic> {
         let root_ty = place.root_ty(locals);
         let mut layout = self.layouts.value(&root_ty, self.store)?;
-        match place.root {
+        let mut addr = match place.root {
             PlaceRoot::Local(id) if layout.scalar.is_some() => {
                 let leaf = self.layouts.value(&place.ty, self.store)?;
-                Ok(ResolvedPlace::ScalarVar(id, leaf))
+                return Ok(ResolvedPlace::ScalarVar(id, leaf));
             }
-            PlaceRoot::Local(id) => {
-                let mut addr = self.builder.use_var(self.var(id));
-                for (field, _) in &place.fields {
-                    if layout.scalar.is_some() {
-                        break;
-                    }
-                    let (offset, child) = layout.field(field, place.span)?;
-                    addr = self.field_addr(addr, offset);
-                    layout = child.clone();
-                }
-                Ok(ResolvedPlace::Memory(addr, layout))
+            PlaceRoot::Local(id) => self.builder.use_var(self.var(id)),
+            PlaceRoot::Global(name, _) => self.global_ptr(name, place.span)?,
+        };
+        for (field, _) in &place.fields {
+            if layout.scalar.is_some() {
+                break;
             }
-            PlaceRoot::Global(name, _) => {
-                let mut addr = self.global_ptr(name, place.span)?;
-                for (field, _) in &place.fields {
-                    if layout.scalar.is_some() {
-                        break;
-                    }
-                    let (offset, child) = layout.field(field, place.span)?;
-                    addr = self.field_addr(addr, offset);
-                    layout = child.clone();
-                }
-                Ok(ResolvedPlace::Memory(addr, layout))
-            }
+            let (offset, child) = layout.field(field, place.span)?;
+            addr = self.field_addr(addr, offset);
+            layout = child.clone();
         }
+        Ok(ResolvedPlace::Memory(addr, layout))
     }
 
-    fn store_result(&mut self, dst: LocalId, val: Value, layout: &Layout) {
+    fn store_or_snapshot(&mut self, dst: LocalId, val: Value, layout: &Layout, snapshot: bool) {
         if let Some(slot_addr) = self.slots[dst.index()] {
             if val != slot_addr {
                 self.write_at(slot_addr, val, layout);
             }
+        } else if snapshot && layout.indirect() {
+            let copy = self.snapshot(val, layout);
+            self.builder.def_var(self.var(dst), copy);
         } else if let Some(var) = self.vars[dst.index()] {
             self.builder.def_var(var, val);
         }
+    }
+
+    fn store_result(&mut self, dst: LocalId, val: Value, layout: &Layout) {
+        self.store_or_snapshot(dst, val, layout, false);
     }
 
     fn translate_inst(&mut self, inst: &Inst, locals: &[ir::LocalDecl]) -> Result<(), Diagnostic> {
@@ -317,16 +312,7 @@ impl<'a> FunctionTranslator<'a> {
                     return Ok(());
                 };
                 let val = self.eval_operand(src)?;
-                if let Some(slot_addr) = self.slots[dst.index()] {
-                    if val != slot_addr {
-                        self.write_at(slot_addr, val, &layout);
-                    }
-                } else if *snapshot && layout.indirect() {
-                    let copy = self.snapshot(val, &layout);
-                    self.builder.def_var(self.var(*dst), copy);
-                } else {
-                    self.builder.def_var(self.var(*dst), val);
-                }
+                self.store_or_snapshot(*dst, val, &layout, *snapshot);
             }
             Inst::ReadPlace { dst, src, snapshot } => {
                 let Some(layout) = self.local_layouts[dst.index()].clone() else {
@@ -336,16 +322,7 @@ impl<'a> FunctionTranslator<'a> {
                     ResolvedPlace::Memory(addr, leaf) => self.read_at(addr, &leaf),
                     ResolvedPlace::ScalarVar(id, _) => self.builder.use_var(self.var(id)),
                 };
-                if let Some(slot_addr) = self.slots[dst.index()] {
-                    if val != slot_addr {
-                        self.write_at(slot_addr, val, &layout);
-                    }
-                } else if *snapshot && layout.indirect() {
-                    let copy = self.snapshot(val, &layout);
-                    self.builder.def_var(self.var(*dst), copy);
-                } else {
-                    self.builder.def_var(self.var(*dst), val);
-                }
+                self.store_or_snapshot(*dst, val, &layout, *snapshot);
             }
             Inst::WritePlace { dst, src } => {
                 let val = self.eval_operand(src)?;
@@ -443,10 +420,7 @@ impl<'a> FunctionTranslator<'a> {
                 span,
             } => {
                 let layout = self.layouts.value(ty, self.store)?;
-                let item_vals = items
-                    .iter()
-                    .map(|op| self.eval_operand(op))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let item_vals = self.eval_operands(items)?;
                 let dest = self.slots[dst.index()];
                 let storage = self.array_literal(elem_ty, &layout, &item_vals, *span, dest)?;
                 self.store_result(*dst, storage, &layout);
@@ -484,10 +458,7 @@ impl<'a> FunctionTranslator<'a> {
                 span,
             } => {
                 let layout = self.layouts.value(ty, self.store)?;
-                let cap_vals = captures
-                    .iter()
-                    .map(|op| self.eval_operand(op))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let cap_vals = self.eval_operands(captures)?;
                 let dest = self.slots[dst.index()];
                 let env_slot = stack_env.and_then(|id| self.slots[id.index()]);
                 let storage = self.make_closure_value(
@@ -513,10 +484,7 @@ impl<'a> FunctionTranslator<'a> {
                 ret_ty,
                 span,
             } => {
-                let arg_vals = args
-                    .iter()
-                    .map(|op| self.eval_operand(op))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let arg_vals = self.eval_operands(args)?;
                 let val = self.translate_intrinsic(*op, &arg_vals, *span)?;
                 if let Some(id) = dst {
                     let layout = self.layouts.get(ret_ty, self.store)?;
@@ -533,10 +501,7 @@ impl<'a> FunctionTranslator<'a> {
                 checked,
                 span,
             } => {
-                let arg_vals = args
-                    .iter()
-                    .map(|op| self.eval_operand(op))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let arg_vals = self.eval_operands(args)?;
                 let dest = dst.and_then(|id| self.slots[id.index()]);
                 let val = self.buffer_call(*op, elem_ty, &arg_vals, *checked, *span, dest)?;
                 if let Some(id) = dst
@@ -698,7 +663,7 @@ impl<'a> FunctionTranslator<'a> {
                 CallArg::Mut(place) => {
                     let is_reg_mut = internal
                         .as_ref()
-                        .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(i, _)| i == index));
+                        .is_some_and(|abi| abi.is_scalar_mut(index));
                     match self.resolve_place(place, locals)? {
                         ResolvedPlace::Memory(addr, layout) if is_reg_mut => {
                             let val = self.read_at(addr, &layout);
@@ -955,6 +920,14 @@ impl<'a> FunctionTranslator<'a> {
     fn trap_if_imm(&mut self, value: Value, cc: IntCC, imm: i64, code: TrapCode) {
         let bad = self.builder.ins().icmp_imm(cc, value, imm);
         self.builder.ins().trapnz(bad, code);
+    }
+
+    fn emit_ptr_int(&mut self, value: Value) -> Value {
+        if self.ptr_type == types::I64 {
+            value
+        } else {
+            self.builder.ins().ireduce(self.ptr_type, value)
+        }
     }
 
     fn null(&mut self) -> Value {

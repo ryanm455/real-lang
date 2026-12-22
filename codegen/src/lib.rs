@@ -26,6 +26,12 @@ pub(crate) struct InternalAbi {
     pub(crate) scalar_mut_params: Vec<(usize, Type)>,
 }
 
+impl InternalAbi {
+    pub(crate) fn is_scalar_mut(&self, index: usize) -> bool {
+        self.scalar_mut_params.iter().any(|&(i, _)| i == index)
+    }
+}
+
 #[derive(Default)]
 struct FuncEnv {
     ids: HashMap<Symbol, FuncId>,
