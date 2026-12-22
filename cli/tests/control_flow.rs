@@ -106,6 +106,7 @@ fn consume(consuming value: Unique) -> Bool { ret true; }
 fn demo(flag: Bool) {
     let item = new Unique {};
     let result = flag && consume(item);
+    consume(item);
 }
 "#,
         "moved on only some paths",

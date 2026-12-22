@@ -399,7 +399,15 @@ let length = names[1].len();
 let saved = names[1];
 ```
 
-A plain parameter borrows for reading. A `mut` parameter requires exclusive access to a mutable binding or writable field for the call. A `consuming` parameter accepts ownership. These modifiers appear on the declaration. The compiler rejects passing the same binding to two mutable parameters or borrowing an element alongside a mutable borrow of its array. A nested read such as `xs.append(xs[0])` for integers finishes before the append starts.
+A plain parameter borrows for reading. A `mut` parameter requires exclusive access to a mutable binding or writable field for the call. A `consuming` parameter accepts ownership. These modifiers are on the declaration; there is no additional marker at the call. Different fixed fields may be borrowed independently. A whole record overlaps every field it holds, and a borrowed array element overlaps the containing array, whose contents or storage may change during mutation. A nested read such as `xs.append(xs[0])` for integers finishes before the append starts. A temporary borrowed by a call lives through that call; a borrowed result still requires a named owner.
+
+A move-only local may be transferred on one branch without transferring it
+on the other. After the branches join you must assign a new value before
+using a binding that may have moved. Cleanup on exit drops the old value
+only if it is still owned. A `break` contributes to the exit like another
+branch; a `continue` or ordinary repeat must preserve or restore the ownership
+state expected at the loop header. The compiler does not reason about
+correlations between later conditions and prior moves.
 
 ### Copy-on-write storage
 

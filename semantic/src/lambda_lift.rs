@@ -170,6 +170,13 @@ impl LambdaLifter {
             ExprKind::Temporary(value, name, cleanup) => {
                 ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
             }
+            ExprKind::Sequence(effects, value) => ExprKind::Sequence(
+                effects
+                    .into_iter()
+                    .map(|e| self.lift_expr(e))
+                    .collect::<Result<_, _>>()?,
+                Box::new(self.lift_expr(*value)?),
+            ),
             ExprKind::Match(m) => ExprKind::Match(m.map_exprs(|e| self.lift_expr(e))?),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.lift_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
@@ -368,6 +375,12 @@ impl LambdaLifter {
         defined_vars: &mut HashSet<Symbol>,
     ) {
         match &expr.kind {
+            ExprKind::Sequence(effects, value) => {
+                for effect in effects {
+                    self.find_free_variables_in_expr(effect, free_vars, defined_vars);
+                }
+                self.find_free_variables_in_expr(value, free_vars, defined_vars);
+            }
             ExprKind::Temporary(value, ..) | ExprKind::Copy(value) => {
                 self.find_free_variables_in_expr(value, free_vars, defined_vars)
             }
@@ -618,6 +631,13 @@ impl LambdaLifter {
                     .into_iter()
                     .map(|e| self.replace_expr(e))
                     .collect::<Result<_, _>>()?,
+            ),
+            ExprKind::Sequence(effects, value) => ExprKind::Sequence(
+                effects
+                    .into_iter()
+                    .map(|e| self.replace_expr(e))
+                    .collect::<Result<_, _>>()?,
+                Box::new(self.replace_expr(*value)?),
             ),
             ExprKind::Match(m) => ExprKind::Match(m.map_exprs(|e| self.replace_expr(e))?),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.replace_expr(*value)?)),

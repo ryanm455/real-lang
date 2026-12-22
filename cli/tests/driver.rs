@@ -310,3 +310,68 @@ counts(2, 2);
 "#,
     );
 }
+
+#[test]
+fn returning_a_shared_local_elides_its_retain_and_release_but_not_a_borrowed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("ownership.rl");
+    fs::write(
+        &input,
+        r#"
+fn makeFresh() -> Array<Int> {
+    let returnOnly = [7, 8];
+    ret returnOnly;
+}
+fn makeBorrowed(borrowedOriginal: Array<Int>) -> Array<Int> { ret borrowedOriginal; }
+let owned = makeFresh();
+let borrowed = makeBorrowed(owned);
+print(borrowed[0]);
+"#,
+    )
+    .unwrap();
+    let lowered = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args(["--analyze-only"])
+        .arg(input)
+        .output()
+        .unwrap();
+    assert!(
+        lowered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    let text = String::from_utf8(lowered.stdout).unwrap();
+    let local = text
+        .split("fn makeFresh ")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    assert!(local.contains("ret returnOnly"), "{local}");
+    assert!(
+        !local.contains("copy(") && !local.contains("_drop("),
+        "{local}"
+    );
+    assert!(text.contains("ret copy(borrowedOriginal)"), "{text}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn shared_return_transfers_storage_without_allocating_or_leaking() {
+    check_allocations(
+        r#"
+fn make() -> Array<Int> {
+    let result = [1, 2];
+    ret result;
+}
+fn alias(borrowed: Array<Int>) -> Array<Int> { ret borrowed; }
+fn test() {
+    let a = make();
+    let b = alias(a);
+    counts(1, 0);
+}
+test();
+counts(1, 1);
+"#,
+    );
+}

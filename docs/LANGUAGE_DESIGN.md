@@ -78,7 +78,7 @@ Use Swift-style value semantics for everyday code. Borrow Rust's distinction bet
 | Transfer a unique resource | The previous owner cannot use it again | Move ownership and suppress cleanup at the old location |
 | Leave a scope or return early | Release each remaining owned resource exactly once | Insert cleanup on each exit and transfer returned values to the caller |
 
-The compiler checks exclusivity at the binding level for call arguments. Two fields of the same binding currently count as overlapping. Borrowed array elements cannot escape the expression. If a function needs to keep a value after returning, it must acquire ownership through a copy, retain or transfer. The exact rules for noncopyable resources such as file handles are still open.
+The compiler checks exclusivity by fixed field path for call arguments. Different fields of a record are independent, but a record overlaps all of its descendants. An element loan covers its containing array rather than an index; it cannot escape the expression. If a function needs to keep a value after returning, it must acquire ownership through a copy, retain or transfer. The exact rules for noncopyable resources such as file handles are still open.
 
 ### The array test
 
@@ -109,20 +109,20 @@ The [ownership tests](../cli/tests/ownership.rs) use a single-field resource who
 
 ### Current implementation
 
-The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explicit conformance to `Drop` marks a unique resource for now. A method named `drop` alone does not opt in. Plain parameters borrow resources. A `mut` parameter borrows exclusively and a `consuming` parameter takes ownership. Initializing another binding or returning a unique resource transfers ownership. A shared value acquires another reference instead.
+The [ownership pass](../semantic/src/ownership.rs) runs after desugaring. Explicit conformance to `Drop` marks a unique resource for now. A method named `drop` alone does not opt in. Plain parameters borrow resources. A `mut` parameter borrows exclusively and a `consuming` parameter takes ownership. Initializing another binding or returning a unique resource transfers ownership. A shared value normally acquires another reference. Returning a named shared local is an exception: the return transfers the reference already held by that local. A borrowed or captured value cannot transfer the caller’s reference.
 
 Normal scope exit releases remaining owners in reverse declaration order. A return evaluates its result before cleanup. Reassignment evaluates the replacement before releasing the previous value. A moved mutable binding can be initialized again. The compiler reports both the move and the later use when a moved value is read.
 
-The pass rejects moves on only some paths reaching a join, resource captures and partial moves out of aggregates. A call can borrow a temporary through its return, after which the caller releases it. A call that returns a borrow still requires a named owner. These restrictions keep cleanup predictable while conditional destruction and longer-lived borrows remain open.
+A move on only some paths is allowed, but the joined binding cannot be read, borrowed or transferred until it is reinitialized. A generated live flag guards cleanup if ownership differs across incoming paths, including loop breaks, short-circuit operators and match arms. Loop back edges (normal fallthrough and `continue`) must restore the ownership state expected at the loop header. The compiler does not correlate later predicates with earlier moves. Implicit resource captures and partial moves out of aggregates remain rejected. A call can borrow a temporary through its return, after which the caller releases it. A call that returns a borrow still requires a named owner.
 
 Run `cargo test -p cli --test ownership` from the repository root. On Linux this includes native execution tests for the cases above.
 
 ## Decisions to make before expanding the standard library
 
 1. Decide whether conditional implementations need conditions on multiple parameters or deeper associated paths.
-2. Decide whether free function calls should mark mutable arguments explicitly. Today the declaration carries `mut` and callers pass a writable binding.
+2. Keep `mut` on parameter declarations, rather than adding a second call-site marker for now. Callers pass a writable place and the compiler checks overlapping access.
 3. Extend [aggregate layout and calling conventions](https://github.com/ryanm455/real-lang/issues/3) to foreign functions. Internal calls already use caller-owned storage for aggregate returns.
-4. Use the [allocation tests](../cli/tests/driver.rs) as a baseline when optimizing away redundant retain and release pairs.
+4. The [allocation tests](../cli/tests/driver.rs) still see one allocation and one final free for an array returned from a local and copied from a borrow. The matching lowered-IR fixture records the distinction: the local return no longer emits one retain and one release, while returning the borrowed parameter still retains. Non-terminal shared uses remain copies.
 5. Decide which [generic constraints](https://github.com/ryanm455/real-lang/issues/4) the library actually needs. Keep decisions about classes, dynamic dispatch, public lifetime syntax and general reference counting open until there is a motivating example.
 
 For every proposed feature, write a small program that benefits from it, a misuse the compiler should reject, and an explanation of what happens at runtime. If a library can provide the same behavior with clear diagnostics, prefer the library.
