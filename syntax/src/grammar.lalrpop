@@ -530,7 +530,29 @@ MatchArm: MatchArm = {
         MatchArm { case, binding, value, cleanup: vec![] },
 };
 
+ClosureParam: TypedIdentifier = {
+    <start:@L> <name:Ident> <ty:(":" <Type>)?> <end:@R> => (
+        name, ty.unwrap_or_else(|| Type::new(type_store.add(TypeKind::Unknown), SimpleSpan::new(start, end, file_id)))
+    ),
+};
+
 PrimaryExpr: Expr = {
+    <start:@L> "fn" "(" <args:Comma<ClosureParam>> ")" <ret:("->" <Type>)?>
+        "{" <body:Stmt*> "}" <end:@R> => {
+        let span = SimpleSpan::new(start, end, file_id);
+        let unknown = Type::new(type_store.add(TypeKind::Unknown), span);
+        let prototype = Prototype {
+            modes: vec![ParamMode::Borrow; args.len()],
+            name: Symbol::intern("closure").fresh(),
+            generic_params: None,
+            args, ty: ret.unwrap_or(unknown),
+            is_pub: false, is_extern: false, is_static: false,
+        };
+        // Also give the expression a separate occurrence from the return type.
+        Expr::new(ExprKind::Closure(Rc::new(RefCell::new(Function { prototype, body }))),
+            Type::new(type_store.add(TypeKind::Unknown), span), span)
+    },
+
     <start:@L> "if" <cond:Expr> "{" <then:Expr> "}" "else" "{" <other:Expr> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Expr::new(ExprKind::Ternary {

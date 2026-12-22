@@ -497,6 +497,50 @@ The first line of output is `Hello, Zoë! Next year you'll be 30.` The second is
 
 A borrowed argument such as `"a" + "b"` in `print("a" + "b")` stays alive until the call returns. The compiler then releases temporary arguments in reverse order. If the call lends part of the argument back to you, give the owner a name first, as in `let items = ["a"]; let first = items[0];`.
 
+## Dictionaries and sets
+
+```real-lang
+let mut ages = dictionary::<String, Int>();
+ages.insert("Zoë", 29);
+ages.insert("Ada", 36);
+let previous = ages.insert("Zoë", 30); // Optional.some(29)
+let unknown = ages.get("Lin");         // Optional.none()
+for entry in ages {
+    print("\(entry.key): \(entry.value)");
+}
+
+let mut names = set::<String>();
+names.insert("Zoë"); // true
+names.insert("Zoë"); // false
+names.remove("Ada"); // false
+```
+
+Keys need `Equatable`, `Hashable` and `Copyable`. `Int`, `Bool` and
+`String` implement `hash() -> Int`. Equal keys must produce the same hash,
+and neither hashing nor equality may change while the key is stored. Unequal
+keys may collide; equality decides whether they are the same entry. String
+hashing uses the same UTF-8 bytes that string equality compares. These are
+non-cryptographic collection hashes.
+
+- A dictionary's `insert(key, value)` consumes the value and returns
+  the previous owned value, or `Optional.none()` for a new key.
+  `remove(key)` similarly transfers ownership of the value, or returns
+  none for an absent key. A replacement keeps the original key and position.
+- `containsKey(key)`, `len()` and `keys()` work with move-only values.
+  `get(key)` and direct `for entry in dictionary` require copyable values
+  because they yield owned copies. Use the `keys()` snapshot to traverse
+  keys without copying unique values.
+- Set `insert(item)` and `remove(item)` return whether the membership
+  changed. `contains(item)` tests membership; `len()` counts the unique
+  elements.
+- Enumeration follows insertion order. Removing and reinserting a key
+  or element puts it at the end. Copies and iterators snapshot storage
+  using copy-on-write; mutations do not change existing copies or
+  snapshot iterators.
+- The bucket table uses linear probing and grows as it fills. Removal
+  shifts the dense entries and rebuilds the bucket table to preserve
+  order and keep colliding keys reachable.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.
@@ -570,3 +614,21 @@ print("\(apply(transform, 5))");
 Capturing local functions are currently callable by name only. This initial
 callable ABI does not erase mutable or consuming argument modes into a
 borrowed-parameter type.
+
+An anonymous closure uses the same callable type. When the expected type is
+known, the compiler supplies omitted parameter and result annotations.
+
+```real-lang
+fn incrementBy(amount: Int) -> fn(Int) -> Int {
+    ret fn(value) { ret value + amount; };
+}
+let plusTwo = incrementBy(2);
+print(plusTwo(4));
+```
+
+Closures capture local values by immutable snapshot. A capture must be
+`Copyable`: an escaping closure owns its own copy, which may share a
+reference-counted buffer, and never retains a borrow of a move-only resource.
+Reassigning the original local does not change the capture. Named nested
+functions can still borrow through direct calls. Capture records are released
+with their final function value, including when a scope returns early.

@@ -67,3 +67,20 @@ fn filter_requires_copyable_retained_elements() {
         "Copyable",
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn captured_callbacks_work_through_all_three_higher_order_operations() {
+    common::assert_stdout(
+        r#"
+        fn run(multiplier: Int) -> Int {
+            let numbers = [1, 2, 3];
+            let weighted = map(numbers, fn(value: Int) -> Int { ret value * multiplier; });
+            let selected = filter(weighted, fn(value: Int) -> Bool { ret value > multiplier; });
+            ret reduce(selected, 0, fn(acc: Int, value: Int) -> Int { ret acc + value; });
+        }
+        print(run(4));
+        "#,
+        "20\n",
+    );
+}
