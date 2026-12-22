@@ -83,7 +83,7 @@ impl Compiler {
         ObjectModule::new(builder)
     }
 
-    fn register_global(&mut self, (name, ty): &ast::GlobalDecl) -> Result<(), Diagnostic> {
+    fn register_global(&mut self, (name, ty): &(Symbol, ty::Type)) -> Result<(), Diagnostic> {
         if self.global_vars.contains_key(name) {
             return Err(unsupported(
                 ty.span,
@@ -112,34 +112,30 @@ impl Compiler {
         Ok(())
     }
 
-    pub fn compile(&mut self, ast: Vec<ast::Stmt>) -> Result<(), Diagnostic> {
-        let mut funcs = Vec::new();
-        for stmt in ast {
-            match stmt.kind {
-                ast::StmtKind::Prototype(proto) => {
-                    let linkage = if proto.is_extern {
-                        Linkage::Import
-                    } else {
-                        Linkage::Local
-                    };
-                    self.declare_function(&proto, linkage)?;
-                }
-                ast::StmtKind::GlobalDecl(global) => self.register_global(&global)?,
-                ast::StmtKind::Fn(func) => {
-                    let linkage = if func.prototype.is_extern {
-                        Linkage::Export
-                    } else {
-                        Linkage::Local
-                    };
-                    let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
-                    funcs.push((*func, func_id, sig));
-                }
-                _ => unreachable!(),
-            }
+    pub fn compile_ir(&mut self, program: &ir::Program) -> Result<(), Diagnostic> {
+        for proto in &program.prototypes {
+            let linkage = if proto.is_extern {
+                Linkage::Import
+            } else {
+                Linkage::Local
+            };
+            self.declare_function(proto, linkage)?;
         }
-
+        for global in &program.globals {
+            self.register_global(global)?;
+        }
+        let mut funcs = Vec::with_capacity(program.functions.len());
+        for func in &program.functions {
+            let linkage = if func.prototype.is_extern {
+                Linkage::Export
+            } else {
+                Linkage::Local
+            };
+            let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
+            funcs.push((func, func_id, sig));
+        }
         for (func, func_id, sig) in funcs {
-            self.define_function(&func, func_id, sig)?;
+            self.define_function(func, func_id, sig)?;
         }
         Ok(())
     }
@@ -180,7 +176,7 @@ impl Compiler {
 
     fn define_function(
         &mut self,
-        func: &ast::Function,
+        func: &ir::Function,
         func_id: FuncId,
         sig: Signature,
     ) -> Result<(), Diagnostic> {

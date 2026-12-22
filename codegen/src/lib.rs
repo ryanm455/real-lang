@@ -3,14 +3,12 @@ use cranelift_module::{DataId, FuncId};
 use errors::{Diagnostic, SimpleSpan};
 use std::collections::HashMap;
 use symbols::interner::Symbol;
-use symbols::table::SymbolTable;
 use syntax::ty;
 
 pub mod compiler;
 mod ffi;
 mod func_translator;
 
-type ValueEnv = SymbolTable<Variable>;
 #[derive(Default)]
 struct FuncEnv {
     ids: HashMap<Symbol, FuncId>,

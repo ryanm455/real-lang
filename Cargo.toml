@@ -5,6 +5,7 @@ members = [
     "syntax",
     "cli",
     "codegen",
+    "ir",
     "semantic",
     "symbols",
     "compiler-tests",

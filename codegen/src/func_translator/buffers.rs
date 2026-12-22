@@ -69,15 +69,17 @@ impl FunctionTranslator<'_> {
         Ok(self.null())
     }
 
-    fn bytes(&mut self, count: Value, layout: &Layout) -> Value {
-        // An unsigned comparison rejects negative counts as well as overflow.
-        let max = (isize::MAX as i64 - i64::from(HEADER)) / i64::from(layout.size);
-        self.trap_if_imm(
-            count,
-            IntCC::UnsignedGreaterThan,
-            max,
-            TrapCode::IntegerOverflow,
-        );
+    fn bytes(&mut self, count: Value, layout: &Layout, checked: bool) -> Value {
+        if checked {
+            // An unsigned comparison rejects negative counts as well as overflow.
+            let max = (isize::MAX as i64 - i64::from(HEADER)) / i64::from(layout.size);
+            self.trap_if_imm(
+                count,
+                IntCC::UnsignedGreaterThan,
+                max,
+                TrapCode::IntegerOverflow,
+            );
+        }
         let bytes = self.builder.ins().imul_imm(count, i64::from(layout.size));
         if self.ptr_type == types::I64 {
             bytes
@@ -108,7 +110,7 @@ impl FunctionTranslator<'_> {
 
         self.builder.seal_block(alloc_bb);
         self.builder.switch_to_block(alloc_bb);
-        let bytes = self.bytes(count, layout);
+        let bytes = self.bytes(count, layout, true);
         let size = self.builder.ins().iadd_imm(bytes, i64::from(HEADER));
         let base = self.call_imported_val("malloc", &[size], self.ptr_type, span)?;
         self.builder.ins().trapz(base, TrapCode::User(1));
@@ -128,7 +130,7 @@ impl FunctionTranslator<'_> {
         copy
     }
 
-    fn retain_fields(&mut self, addr: Value, layout: &Layout) {
+    pub(super) fn retain_fields(&mut self, addr: Value, layout: &Layout) {
         if layout.callable {
             let ptr = self.load_ptr(addr, self.ptr_type.bytes() as i32);
             self.emit_if(ptr, |this| {
@@ -180,8 +182,8 @@ impl FunctionTranslator<'_> {
                     .ins()
                     .icmp_imm(IntCC::SignedGreaterThan, owners, 0);
                 self.emit_if(is_heap, |this| {
+                    // i64 owner count cannot physically overflow in addressable memory.
                     let next = this.builder.ins().iadd_imm(owners, 1);
-                    this.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
                     this.builder
                         .ins()
                         .store(MemFlags::trusted(), next, ptr, -HEADER);
@@ -204,7 +206,6 @@ impl FunctionTranslator<'_> {
                 self.builder.seal_block(heap_bb);
                 self.builder.switch_to_block(heap_bb);
                 let next = self.builder.ins().iadd_imm(owners, -1);
-                self.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
                 self.builder
                     .ins()
                     .store(MemFlags::trusted(), next, ptr, -HEADER);
@@ -240,15 +241,13 @@ impl FunctionTranslator<'_> {
         &mut self,
         op: BufferOp,
         element: &ty::Type,
-        args: &[ast::Expr],
+        values: &[Value],
+        checked: bool,
         span: SimpleSpan,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(element, self.store)?;
-        let values = args
-            .iter()
-            .map(|a| self.translate_expr(a))
-            .collect::<Result<Vec<_>, _>>()?;
-        match (op, values.as_slice()) {
+        match (op, values) {
             (BufferOp::Allocate, [count]) => self.buffer(*count, &layout, span),
             (BufferOp::Free, [ptr]) => self.free_buffer(*ptr, span),
             (BufferOp::Retain | BufferOp::Release | BufferOp::IsUnique, [ptr]) => {
@@ -262,13 +261,13 @@ impl FunctionTranslator<'_> {
                 .builder
                 .ins()
                 .iconst(types::I64, i64::from(layout.size))),
-            (BufferOp::Copy, [dest, dest_offset, src, src_offset, count]) => {
-                let dest_bytes = self.bytes(*dest_offset, &layout);
-                let src_bytes = self.bytes(*src_offset, &layout);
-                let bytes = self.bytes(*count, &layout);
+            (BufferOp::Copy, [dest_ptr, dest_offset, src, src_offset, count]) => {
+                let dest_bytes = self.bytes(*dest_offset, &layout, checked);
+                let src_bytes = self.bytes(*src_offset, &layout, checked);
+                let bytes = self.bytes(*count, &layout, checked);
                 let nonempty = self.builder.ins().icmp_imm(IntCC::NotEqual, *count, 0);
                 self.emit_if(nonempty, |this| {
-                    let dest_addr = this.builder.ins().iadd(*dest, dest_bytes);
+                    let dest_addr = this.builder.ins().iadd(*dest_ptr, dest_bytes);
                     let src_addr = this.builder.ins().iadd(*src, src_bytes);
                     this.builder.call_memcpy(
                         this.module.target_config(),
@@ -280,23 +279,22 @@ impl FunctionTranslator<'_> {
                 Ok(self.null())
             }
             (BufferOp::CheckRange, [start, end, limit]) => {
-                self.check_range(*start, *end, *limit);
+                if checked {
+                    self.check_range(*start, *end, *limit);
+                }
                 Ok(self.null())
             }
-            (BufferOp::MoveWithin, [ptr, source, dest, count, capacity]) => {
+            (BufferOp::MoveWithin, [ptr, source, dest_idx, count, capacity]) => {
                 let zero = self.builder.ins().iconst(types::I64, 0);
                 self.check_range(zero, *count, *capacity);
                 let last_start = self.builder.ins().isub(*capacity, *count);
                 self.check_range(zero, *source, last_start);
-                self.check_range(zero, *dest, last_start);
-                let source_offset = self.bytes(*source, &layout);
-                let dest_offset = self.bytes(*dest, &layout);
-                let bytes = self.bytes(*count, &layout);
+                self.check_range(zero, *dest_idx, last_start);
+                let source_offset = self.bytes(*source, &layout, false);
+                let dest_offset = self.bytes(*dest_idx, &layout, false);
+                let bytes = self.bytes(*count, &layout, false);
                 let source_addr = self.builder.ins().iadd(*ptr, source_offset);
                 let dest_addr = self.builder.ins().iadd(*ptr, dest_offset);
-                // The source and destination can overlap. This transfers raw
-                // ownership. The caller must have made the buffer unique,
-                // move only initialized slots, and adjust which slots are live.
                 self.builder.call_memmove(
                     self.module.target_config(),
                     dest_addr,
@@ -306,13 +304,15 @@ impl FunctionTranslator<'_> {
                 Ok(self.null())
             }
             (BufferOp::Load | BufferOp::Take | BufferOp::Store, [ptr, index, count, rest @ ..]) => {
-                self.trap_if(
-                    *index,
-                    IntCC::UnsignedGreaterThanOrEqual,
-                    *count,
-                    TrapCode::HeapOutOfBounds,
-                );
-                let offset = self.bytes(*index, &layout);
+                if checked {
+                    self.trap_if(
+                        *index,
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        *count,
+                        TrapCode::HeapOutOfBounds,
+                    );
+                }
+                let offset = self.bytes(*index, &layout, checked);
                 let addr = self.builder.ins().iadd(*ptr, offset);
                 if let [value] = rest {
                     self.write_at(addr, *value, &layout);
@@ -321,11 +321,13 @@ impl FunctionTranslator<'_> {
                     let value = self.read_at(addr, &layout);
                     // A taken aggregate must be independent before another
                     // element is shifted into its old slot. Do not retain.
-                    Ok(if op == BufferOp::Take {
-                        self.snapshot(value, &layout)
+                    if op == BufferOp::Take && layout.indirect() {
+                        let slot = self.alloc_or(dest, &layout);
+                        self.write_at(slot, value, &layout);
+                        Ok(slot)
                     } else {
-                        value
-                    })
+                        Ok(value)
+                    }
                 }
             }
             _ => Err(unsupported(
@@ -337,58 +339,47 @@ impl FunctionTranslator<'_> {
 
     pub(super) fn array_literal(
         &mut self,
-        expr: &ast::Expr,
-        items: &[ast::Expr],
+        elem_ty: &ty::Type,
+        layout: &Layout,
+        items: &[Value],
+        span: SimpleSpan,
         dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
-        let layout = self.layouts.value(&expr.ty, self.store)?;
-        let TypeKind::Composite(def) = expr.ty.get_kind(self.store) else {
-            unreachable!()
-        };
-        let element = def.borrow().types[&Symbol::intern("Element")];
-        let item = self.layouts.value(&element, self.store)?;
+        let item = self.layouts.value(elem_ty, self.store)?;
         let count = self.builder.ins().iconst(types::I64, items.len() as i64);
         let ptr = if items.is_empty() {
-            self.empty_buffer(expr.span)?
+            self.empty_buffer(span)?
         } else {
-            self.buffer(count, &item, expr.span)?
+            self.buffer(count, &item, span)?
         };
-        for (i, expr) in items.iter().enumerate() {
+        for (i, &value) in items.iter().enumerate() {
             let addr = self
                 .builder
                 .ins()
                 .iadd_imm(ptr, i as i64 * i64::from(item.size));
-            if item.indirect() {
-                let value = self.translate_expr_into(expr, Some(addr))?;
-                if value != addr {
-                    self.write_at(addr, value, &item);
-                }
-            } else {
-                let value = self.translate_expr_into(expr, None)?;
-                self.write_at(addr, value, &item);
-            }
+            self.write_at(addr, value, &item);
         }
-        self.finish_array(expr, &layout, ptr, count, dest)
+        self.finish_array(layout, ptr, count, span, dest)
     }
 
     pub(super) fn string_bytes(
         &mut self,
-        expr: &ast::Expr,
+        layout: &Layout,
         bytes: &[u8],
+        span: SimpleSpan,
         dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
-        let layout = self.layouts.value(&expr.ty, self.store)?;
         let count = self.builder.ins().iconst(types::I64, bytes.len() as i64);
-        let ptr = self.immortal_buffer(bytes, expr.span)?;
-        self.finish_array(expr, &layout, ptr, count, dest)
+        let ptr = self.immortal_buffer(bytes, span)?;
+        self.finish_array(layout, ptr, count, span, dest)
     }
 
     fn finish_array(
         &mut self,
-        expr: &ast::Expr,
         layout: &Layout,
         ptr: Value,
         count: Value,
+        span: SimpleSpan,
         dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let result = self.alloc_or(dest, layout);
@@ -397,10 +388,7 @@ impl FunctionTranslator<'_> {
                 "count" | "reserved" => count,
                 "storage" => ptr,
                 _ => {
-                    return Err(unsupported(
-                        expr.span,
-                        format!("Unknown array field {name}"),
-                    ));
+                    return Err(unsupported(span, format!("Unknown array field {name}")));
                 }
             };
             self.builder

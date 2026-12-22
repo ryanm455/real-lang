@@ -136,12 +136,6 @@ macro_rules! define_walkers {
                         v.visit_expr(e)$($q)*;
                     }
                 }
-                ExprKind::Bind(bindings, body) => {
-                    for (_, init) in bindings {
-                        v.visit_expr(init)$($q)*;
-                    }
-                    v.visit_expr(body)$($q)*;
-                }
                 ExprKind::Closure(func) => {
                     for s in &$($mut)* func.body {
                         v.visit_stmt(s)$($q)*;

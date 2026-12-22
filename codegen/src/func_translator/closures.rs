@@ -10,64 +10,82 @@ impl FunctionTranslator<'_> {
 
     fn write_callable(
         &mut self,
-        expr: &ast::Expr,
+        layout: &Layout,
         code: Value,
         environment: Value,
         destructor: Value,
         dest: Option<Value>,
-    ) -> Result<Value, Diagnostic> {
-        let layout = self.layouts.value(&expr.ty, self.store)?;
-        let addr = self.alloc_or(dest, &layout);
+    ) -> Value {
+        let addr = self.alloc_or(dest, layout);
         for ((_, offset, _), value) in layout.fields.iter().zip([code, environment, destructor]) {
             self.builder
                 .ins()
                 .store(MemFlags::trusted(), value, addr, *offset as i32);
         }
-        Ok(addr)
+        addr
     }
 
     pub(super) fn make_function_value(
         &mut self,
         name: Symbol,
-        expr: &ast::Expr,
+        layout: &Layout,
+        span: SimpleSpan,
         dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         if self.fn_env.foreign.contains_key(&name) {
             return Err(unsupported(
-                expr.span,
+                span,
                 "C aggregate functions must be called by name or through an ordinary Real wrapper",
             ));
         }
-        let code = self.function_address(name, expr.span)?;
+        let code = self.function_address(name, span)?;
         let nil = self.null();
-        self.write_callable(expr, code, nil, nil, dest)
+        Ok(self.write_callable(layout, code, nil, nil, dest))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn make_closure_value(
         &mut self,
         name: Symbol,
-        captures: &[ast::Expr],
+        captures: &[Value],
         environment: ty::Type,
         destructor: Symbol,
-        expr: &ast::Expr,
+        callable_layout: &Layout,
+        span: SimpleSpan,
         dest: Option<Value>,
+        stack_env: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&environment, self.store)?;
-        let one = self.builder.ins().iconst(types::I64, 1);
-        let addr = self.buffer(one, &layout, expr.span)?;
-        for (capture, (_, offset, field)) in captures.iter().zip(&layout.fields) {
-            let value = self.translate_expr(capture)?;
-            let value = self.copy_value(value, field);
+        let addr = if let Some(slot) = stack_env {
+            // Non-escaping closure promoted to stack storage: no malloc, no refcount header.
+            slot
+        } else {
+            let one = self.builder.ins().iconst(types::I64, 1);
+            self.buffer(one, &layout, span)?
+        };
+        for (&capture, (_, offset, field)) in captures.iter().zip(&layout.fields) {
+            let value = if stack_env.is_some() {
+                capture
+            } else {
+                self.copy_value(capture, field)
+            };
             let destination = self.field_addr(addr, *offset);
             self.write_at(destination, value, field);
         }
-        let code = self.function_address(name, expr.span)?;
-        let destructor = self.function_address(destructor, expr.span)?;
-        self.write_callable(expr, code, addr, destructor, dest)
+        let code = self.function_address(name, span)?;
+        let dtor = if stack_env.is_some() {
+            self.null()
+        } else {
+            self.function_address(destructor, span)?
+        };
+        Ok(self.write_callable(callable_layout, code, addr, dtor, dest))
     }
 
-    pub(super) fn release_closure(&mut self, value: &ast::Expr) -> Result<Value, Diagnostic> {
-        let addr = self.translate_expr(value)?;
+    pub(super) fn release_closure(
+        &mut self,
+        addr: Value,
+        span: SimpleSpan,
+    ) -> Result<(), Diagnostic> {
         let width = self.ptr_type.bytes() as i32;
         let environment = self.load_ptr(addr, width);
         self.try_emit_if(environment, |this| {
@@ -75,11 +93,10 @@ impl FunctionTranslator<'_> {
             this.try_emit_if(last, |this| {
                 let destructor = this.load_ptr(addr, 2 * width);
                 this.call_callable_address(destructor, &[environment], None);
-                this.free_buffer(environment, value.span)?;
+                this.free_buffer(environment, span)?;
                 Ok(())
             })
-        })?;
-        Ok(self.null())
+        })
     }
 
     fn call_callable_address(
