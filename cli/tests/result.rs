@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn result_example_handles_success_and_both_recoverable_failures() {
     assert_stdout(
         include_str!("../../examples/result.rl"),
@@ -11,7 +11,7 @@ fn result_example_handles_success_and_both_recoverable_failures() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn nested_results_transfer_and_drop_only_the_active_payload() {
     assert_stdout(
         include_str!("fixtures/result_moves.rl"),
@@ -63,7 +63,7 @@ fn unique_result_payload_cannot_escape_a_borrow() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn runtime_traps_do_not_become_result_errors() {
     assert_trap(
         r#"

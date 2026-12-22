@@ -1,6 +1,6 @@
 mod common;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn aliases_forward_through_generic_signatures_and_specialize_once() {
     common::assert_stdout(
@@ -24,7 +24,7 @@ fn aliases_forward_through_generic_signatures_and_specialize_once() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn nested_generic_aliases_honor_shadowing_and_owner_parameters() {
     common::assert_stdout(

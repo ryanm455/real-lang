@@ -34,7 +34,7 @@ fn rejects_mismatched_generic_field() {
     assert!(error.contains("Type mismatch"), "{error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn specializes_and_runs_two_box_types() {
     let dir = tempfile::tempdir().unwrap();

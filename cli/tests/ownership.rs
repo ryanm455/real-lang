@@ -37,7 +37,7 @@ fn check(source: &str, expected: &str, run: bool) {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn final_use_and_final_declaration() {
     check(
         r#"
@@ -57,7 +57,7 @@ create();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn transfer_and_early_return() {
     check(
         r#"
@@ -83,7 +83,7 @@ demo();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn shadow_move_borrow_and_replace() {
     check(
         r#"
@@ -113,7 +113,7 @@ fn use_after_move() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn return_expression_precedes_cleanup_on_both_paths() {
     check(
         r#"
@@ -131,7 +131,7 @@ observe(choose(false));
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn branch_local_shadow_and_reinitialization() {
     check(
         r#"
@@ -181,7 +181,7 @@ fn a_maybe_moved_resource_cannot_be_used_until_reinitialized() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn independent_destructors_and_discarded_results() {
     check(
         r#"
@@ -203,7 +203,7 @@ demo();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn reassignment_evaluates_rhs_before_destruction() {
     check(
         r#"
@@ -225,7 +225,7 @@ demo();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn loop_return_exits_both_scopes() {
     check(
         r#"
@@ -273,7 +273,7 @@ fn rejects_resource_capture() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn shadowed_globals_keep_separate_cleanup() {
     check(
         "let x = new Resource { id: 1 }; observe(x.id); let x = new Resource { id: 2 }; observe(x.id);",
@@ -283,7 +283,7 @@ fn shadowed_globals_keep_separate_cleanup() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn returned_multi_field_resource_is_dropped_once() {
     check(
         r#"
@@ -310,7 +310,7 @@ run();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn nested_owners_move_and_drop_in_reverse_order() {
     check(
         r#"
@@ -333,7 +333,7 @@ make();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn arrays_consume_and_destroy_owned_elements_in_reverse_order() {
     check(
         r#"
@@ -364,7 +364,7 @@ fn arrays_reject_implicit_resource_copies() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn element_borrows_relocation_and_replacement_preserve_single_ownership() {
     check(
         r#"
@@ -435,7 +435,7 @@ fn element_borrows_cannot_escape_or_overlap_mutation() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn unconsumed_parameters_are_released_on_fallthrough_and_explicit_return() {
     check(
         r#"
@@ -453,7 +453,7 @@ finish(new Resource { id: 2 }, false);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn aggregate_copy_evaluates_the_source_once_and_ignores_custom_clone() {
     check(
         r#"
@@ -518,7 +518,7 @@ observe(a.text.len());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn replacement_releases_the_previous_field_and_preserves_the_rest() {
     check(
         r#"
@@ -551,7 +551,7 @@ fn copyable_bounds_reject_unique_values_and_forward_declared_wrappers() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn generic_transfer_does_not_require_copyability() {
     check(
         "fn pass<T>(consuming x:T)->T {ret x;} let r = pass(new Resource {id:7}); observe(r.id);",
@@ -570,7 +570,7 @@ fn associated_copy_bound_rejects_a_unique_array_element() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn disjoint_mutable_fields_can_be_passed_together_and_still_drop_once() {
     check(
         r#"
@@ -596,7 +596,7 @@ run();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn borrowing_an_array_element_does_not_block_a_sibling_array_mutation() {
     check(
         r#"
@@ -642,7 +642,7 @@ inspect(value.array, value.array[0]);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn conditional_move_joins_cleanup_in_reverse_declaration_order() {
     check(
         r#"
@@ -661,7 +661,7 @@ demo(false);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn reinitialization_and_return_drop_only_the_old_owner_if_live() {
     check(
         r#"
@@ -684,7 +684,7 @@ demo(false);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn loop_breaks_may_move_an_outer_owner_but_back_edges_restore_it() {
     check(
         r#"
@@ -716,7 +716,7 @@ again();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn conditional_argument_evaluation_and_match_payloads_drop_exactly_once() {
     check(
         r#"
@@ -750,7 +750,7 @@ payload(Optional.some(new Resource {id:3}), false);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn conditional_cleanup_runs_after_the_return_expression_and_works_at_top_level() {
     check(
         r#"
@@ -772,7 +772,7 @@ observe(9);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn borrowed_temporary_lasts_through_the_call_and_no_longer() {
     check(
         r#"

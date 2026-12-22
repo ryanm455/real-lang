@@ -2,7 +2,7 @@ mod common;
 use std::{fs, process::Command};
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn shadowed_globals_and_ir_inspection_preserve_behavior() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("shadow.rl");
@@ -54,7 +54,7 @@ check(before(), x);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn out_of_bounds_indices_trap() {
     for (items, index) in [("[]", "0"), ("[42]", "1"), ("[42]", "-1")] {
         for op in ["let n = a[i];", "a[i] = 43;"] {
@@ -203,7 +203,7 @@ counts(3, 3);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn invalid_array_operation_indices_trap_even_with_reserved_space() {
     for op in [
         "a.insert(-1, 3);",

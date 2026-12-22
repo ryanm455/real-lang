@@ -1,6 +1,6 @@
 mod common;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn map_filter_and_reduce_preserve_order_and_do_not_visit_empty_arrays() {
     common::assert_stdout(
@@ -25,7 +25,7 @@ fn map_filter_and_reduce_preserve_order_and_do_not_visit_empty_arrays() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn map_and_reduce_borrow_move_only_input_and_clean_up_across_early_returns() {
     common::assert_stdout(
@@ -66,7 +66,7 @@ fn filter_requires_copyable_retained_elements() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn captured_callbacks_work_through_all_three_higher_order_operations() {
     common::assert_stdout(
@@ -83,7 +83,7 @@ fn captured_callbacks_work_through_all_three_higher_order_operations() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn map_infers_a_different_result_and_honours_expected_and_explicit_types() {
     common::assert_stdout(

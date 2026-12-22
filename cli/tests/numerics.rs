@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn binary64_arithmetic_comparison_and_math() {
     assert_stdout(
         r#"
@@ -32,7 +32,7 @@ print((-5.0).abs() == 5.0 && (9.0).sqrt() == 3.0 && (-1.0).sqrt().isNaN());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn integer_and_checked_conversion_boundaries() {
     assert_stdout(
         r#"
@@ -71,7 +71,7 @@ print(isExact((9007199254740992).toFloatExact()) && !isExact((9007199254740993).
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn invalid_integer_division_and_shift_trap_at_runtime() {
     for expression in [
         "10 / 0",

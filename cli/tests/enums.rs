@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn generic_enum_and_optional_greeting() {
     assert_stdout(
         include_str!("../../examples/enums.rl"),
@@ -11,7 +11,7 @@ fn generic_enum_and_optional_greeting() {
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(unix, target_pointer_width = "64"))]
 fn native_tag_alignment_and_shared_active_payloads() {
     assert_stdout(
         include_str!("fixtures/enum_layout.rl"),
@@ -20,7 +20,7 @@ fn native_tag_alignment_and_shared_active_payloads() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn active_unique_payload_drops_exactly_once() {
     assert_stdout(
         include_str!("fixtures/enum_moves.rl"),

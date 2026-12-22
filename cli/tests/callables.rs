@@ -1,6 +1,6 @@
 mod common;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn named_functions_can_be_passed_selected_and_returned() {
     common::assert_stdout(
@@ -29,7 +29,7 @@ fn named_functions_can_be_passed_selected_and_returned() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn indirect_invocation_matches_the_real_aggregate_abi() {
     common::assert_stdout(

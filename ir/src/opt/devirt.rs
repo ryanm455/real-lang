@@ -18,8 +18,6 @@ pub fn run(program: &mut Program) -> bool {
 enum KnownCallable {
     Fn(Symbol),
     Closure {
-        def_bb: usize,
-        def_inst: usize,
         func: Symbol,
         env_ty: Type,
         destructor: Symbol,
@@ -60,8 +58,8 @@ fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
     let mut parent_alias: HashMap<LocalId, LocalId> = HashMap::new();
     let mut copied_via_rc: HashSet<LocalId> = HashSet::new();
 
-    for (bb_idx, bb) in func.blocks.iter().enumerate() {
-        for (inst_idx, inst) in bb.insts.iter().enumerate() {
+    for bb in &func.blocks {
+        for inst in &bb.insts {
             match inst {
                 Inst::MakeFnVal {
                     dst, func: callee, ..
@@ -79,8 +77,6 @@ fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
                     origins.insert(
                         *dst,
                         KnownCallable::Closure {
-                            def_bb: bb_idx,
-                            def_inst: inst_idx,
                             func: *callee,
                             env_ty: *env_ty,
                             destructor: *destructor,
@@ -170,8 +166,6 @@ fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
 
     for root in closure_roots {
         let KnownCallable::Closure {
-            def_bb,
-            def_inst,
             func: closure_fn,
             env_ty,
             destructor,
@@ -248,9 +242,18 @@ fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
             param_mode: None,
         });
 
-        if let Inst::MakeClosure { stack_env, .. } = &mut func.blocks[def_bb].insts[def_inst] {
-            *stack_env = Some(env_local);
+        let mut patched = false;
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                if let Inst::MakeClosure { dst, stack_env, .. } = inst
+                    && *dst == root
+                {
+                    *stack_env = Some(env_local);
+                    patched = true;
+                }
+            }
         }
+        debug_assert!(patched, "MakeClosure for {root} must exist");
 
         let needs_drop = store.requires_drop(env_ty);
 

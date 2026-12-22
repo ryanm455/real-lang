@@ -64,14 +64,14 @@ pub fn assert_compile_error(source: &str, expected: &str) -> String {
     errors
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn build_and_run_in(dir: &Path, args: &[&str], exe: &Path) -> Output {
     let build = run_cli(dir, args);
     assert!(
@@ -85,7 +85,7 @@ pub fn build_and_run_in(dir: &Path, args: &[&str], exe: &Path) -> Output {
     run
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn assert_stdout(source: &str, expected: &str) {
     let (dir, _) = project(&[("main.rl", source)]);
     let run = build_and_run_in(
@@ -96,7 +96,7 @@ pub fn assert_stdout(source: &str, expected: &str) {
     assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn assert_trap(source: &str) {
     use std::os::unix::process::ExitStatusExt;
     let (dir, _) = project(&[("main.rl", source)]);

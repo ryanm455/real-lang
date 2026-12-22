@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn arrays_ranges_nesting_and_snapshot_mutation() {
     assert_stdout(
         r#"
@@ -27,7 +27,7 @@ print(words.len());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn custom_iterator_source_is_evaluated_once() {
     assert_stdout(
         r#"
@@ -75,7 +75,7 @@ fn rejects_non_iterable_sources_and_out_of_scope_bindings() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn return_break_and_continue_drop_move_only_elements_and_nested_locals() {
     assert_stdout(
         r#"

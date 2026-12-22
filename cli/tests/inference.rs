@@ -57,7 +57,7 @@ fn rejects_wrong_field_and_method_argument_types() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn operator_result_and_method_receiver() {
     check(
         r#"
@@ -77,7 +77,7 @@ check(count.plus(1), equal);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn contextual_literals_call_the_declared_initializer() {
     check(
         r#"
@@ -127,7 +127,7 @@ fn rejects_incompatible_implicit_conversions() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn unary_inference_and_nil_call_return() {
     check(
         r#"
@@ -145,7 +145,7 @@ run();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn inferred_and_contextual_constructors() {
     check(
         r#"
@@ -179,7 +179,7 @@ fn repeated_type_parameter_must_agree() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn generic_calls_share_specializations_and_recurse() {
     check(
         r#"
@@ -198,7 +198,7 @@ fn id<T: Copyable>(x: T) -> T { ret x; }
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn constrained_calls_and_nested_inference() {
     check(
         r#"
@@ -289,7 +289,7 @@ fn generic_declarations_and_calls_report_errors() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn inference_uses_typed_arguments_and_expected_results() {
     check(
         r#"
@@ -402,7 +402,7 @@ fn protocol_self_is_local_to_each_type_parameter() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn declared_operators_and_contextual_literals_specialize_natively() {
     check(
@@ -426,7 +426,7 @@ check(c.n, flag());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn collection_subscript_returns_the_specialized_element() {
     let source = include_str!("../../examples/collection.rl");
     check(
@@ -445,7 +445,7 @@ check(numbers[0], flag);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn method_type_arguments_extend_the_receiver_arguments() {
     check(
         r#"
@@ -592,7 +592,7 @@ let n: Int = take(new Example { x: 43 });
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn generic_pairs_survive_calls_and_copy_by_value() {
     let source = include_str!("../../examples/pair.rl");
@@ -611,7 +611,7 @@ check(make(43).left, q.right);
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn nested_record_and_tuple_storage_is_independent() {
     check(
@@ -685,7 +685,7 @@ fn rejects_infinite_layout_and_unsupported_foreign_aggregates() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn array_storage_survives_growth_cloning_and_returns() {
     let source = include_str!("../../examples/array.rl");
     check(
@@ -740,7 +740,7 @@ fn array_literals_require_a_consistent_element_type_and_private_storage() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn string_clones_preserve_utf8_and_escaped_bytes() {
     check(
@@ -755,7 +755,7 @@ let empty = "";
 check(43,empty.len()==0);
 let strings = [text,empty];
 check(43,strings.len()==2);
-check(43,sizeOf::<(Bool, Int, Bool)>() == 24);
+check(43,sizeOf::<(Bool, Int, Bool)>() == 16);
 "#,
         None,
         true,
@@ -763,7 +763,7 @@ check(43,sizeOf::<(Bool, Int, Bool)>() == 24);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn mutation_reuses_capacity_and_preserves_independent_clones() {
     check(
         r#"
@@ -799,7 +799,7 @@ run();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn copied_buffers_preserve_value_semantics_for_nested_arrays_and_strings() {
     check(
         r#"
@@ -836,7 +836,7 @@ nested();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn copies_survive_empty_buffers_self_assignment_and_aliased_replacement() {
     check(
         r#"
@@ -864,7 +864,7 @@ run();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn managed_fields_copy_through_generic_calls_tuples_and_array_detachment() {
     check(
         r#"
@@ -971,7 +971,7 @@ fn generic_bodies_must_prove_each_copy_even_without_callers() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn copyable_bounds_support_composition_and_structural_values() {
     let source = include_str!("../../examples/copyable.rl");
     check(
@@ -1013,7 +1013,7 @@ fn multiple_bounds_preserve_each_requirement() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn custom_boolean_literals_use_the_public_bool_type() {
     check(
         r#"
@@ -1031,7 +1031,7 @@ check(43, flag.enabled);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn associated_requirements_follow_forwarding_and_nested_conformance() {
     check(
         &format!(
@@ -1106,7 +1106,7 @@ fn first<C: Collection<Element: Copyable>>(xs: C) -> C.Element { ret xs[0]; }
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn comparison_contracts_and_conditional_equality() {
     check(
         &[

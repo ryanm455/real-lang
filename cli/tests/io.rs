@@ -1,6 +1,6 @@
 mod common;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::{
     fs,
     io::Write,
@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_in(dir: &Path, source: &str, stdin: &[u8]) -> Output {
     fs::write(dir.join("main.rl"), source).unwrap();
     let build = Command::new(env!("CARGO_BIN_EXE_cli"))
@@ -36,7 +36,7 @@ fn run_in(dir: &Path, source: &str, stdin: &[u8]) -> Output {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn input_distinguishes_blank_lines_invalid_utf8_final_line_and_eof() {
     let dir = tempfile::tempdir().unwrap();
     let source = include_str!("../../examples/io.rl").replace(
@@ -59,7 +59,7 @@ fn input_distinguishes_blank_lines_invalid_utf8_final_line_and_eof() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn file_errors_and_early_return_cleanup_are_observable_without_a_c_fixture() {
     let dir = tempfile::tempdir().unwrap();
     // Verify openWrite truncates, and that Drop flushes before the program rereads.

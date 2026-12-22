@@ -1,6 +1,6 @@
 mod common;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn closures_capture_owned_snapshots_and_infer_from_context() {
     common::assert_stdout(
@@ -26,7 +26,7 @@ fn closures_capture_owned_snapshots_and_infer_from_context() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn nested_closures_and_aggregate_indirect_results_keep_capture_storage_alive() {
     common::assert_stdout(
@@ -48,7 +48,7 @@ fn nested_closures_and_aggregate_indirect_results_keep_capture_storage_alive() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn separate_generic_instantiations_keep_distinct_capture_layouts() {
     common::assert_stdout(
@@ -147,7 +147,7 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn captures_used_only_in_else_and_local_helpers_are_preserved() {
     common::assert_stdout(
@@ -173,7 +173,7 @@ fn captures_used_only_in_else_and_local_helpers_are_preserved() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn returned_closures_can_capture_their_match_arm_payload() {
     common::assert_stdout(

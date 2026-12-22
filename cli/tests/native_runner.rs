@@ -1,15 +1,15 @@
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod common;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use common::write_file as write;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::{
     fs,
     path::Path,
     process::{Command, Output},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn test(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cli"))
         .arg("test")
@@ -21,7 +21,7 @@ fn test(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn discovers_nested_tests_in_stable_order_and_filters_names() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -61,7 +61,7 @@ fn discovers_nested_tests_in_stable_order_and_filters_names() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn reports_failed_builds_and_assertions_but_runs_remaining_tests() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
@@ -100,7 +100,7 @@ fn reports_failed_builds_and_assertions_but_runs_remaining_tests() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn manifest_tests_use_the_application_module_graph_and_verify_existing_locks() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

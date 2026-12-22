@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn array_search_and_mutations_preserve_order_and_aliases() {
     assert_stdout(
         r#"
@@ -30,7 +30,7 @@ print(match empty.pop() { some(value) => value, none => -1 });
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn copyable_slice_outlives_source_and_has_independent_mutation() {
     assert_stdout(
         r#"
@@ -53,7 +53,7 @@ print(result.slice(2, 2).len());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn mutating_array_operations_transfer_unique_resources_without_copying() {
     assert_stdout(
         r#"
@@ -98,7 +98,7 @@ fn search_requires_equality_and_slice_requires_copyability() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn removing_and_popping_from_shared_storage_preserves_all_references() {
     assert_stdout(
         r#"

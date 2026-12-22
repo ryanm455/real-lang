@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn collisions_resize_replacements_and_missing_keys() {
     assert_stdout(
         r#"
@@ -36,7 +36,7 @@ print(total);
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn copied_dictionary_and_iteration_snapshot_are_independent() {
     assert_stdout(
         r#"
@@ -66,7 +66,7 @@ print(truth.len());
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn dictionary_transfers_unique_values_and_drops_each_exactly_once() {
     assert_stdout(
         r#"
@@ -97,7 +97,7 @@ exercise();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn sets_deduplicate_preserve_order_and_copy_independence() {
     assert_stdout(
         r#"
@@ -130,7 +130,7 @@ fn collection_bounds_reject_unhashable_and_move_only_get() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn integer_sets_resize_and_accept_the_minimum_signed_key() {
     assert_stdout(
         r#"

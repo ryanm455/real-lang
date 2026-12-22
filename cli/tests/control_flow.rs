@@ -2,7 +2,7 @@ mod common;
 use common::*;
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn loop_jumps_clean_exited_scopes_and_continue_runs_the_for_increment() {
     assert_stdout(
         r#"
@@ -55,7 +55,7 @@ demo();
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn logical_operators_and_conditional_values_evaluate_only_the_selected_branch() {
     assert_stdout(
         r#"

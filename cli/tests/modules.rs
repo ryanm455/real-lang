@@ -22,7 +22,7 @@ fn rejects(files: &[(&str, &str)], message: &str, file: &str) {
     assert!(stderr.contains(file), "{stderr}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn native_generic_imports_are_deterministic_and_private_names_do_not_collide() {
     let (dir, main) = project(&[
@@ -279,7 +279,7 @@ fn an_imported_alias_cannot_name_string_storage() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn imported_functions_support_callable_signatures_using_module_types() {
     let (dir, _) = project(&[
@@ -304,7 +304,7 @@ fn imported_functions_support_callable_signatures_using_module_types() {
     assert_eq!(run.stdout, b"8\n");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn imported_closure_can_capture_module_data_and_qualify_parameter_types() {
     let (dir, _) = project(&[

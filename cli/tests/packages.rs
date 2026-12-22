@@ -98,7 +98,7 @@ fn local_packages() -> (tempfile::TempDir, PathBuf) {
     (tmp, project)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn repeat_native_locked_builds_resolve_local_and_transitive_dependencies() {
     let (_tmp, root) = local_packages();
