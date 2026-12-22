@@ -667,10 +667,18 @@ fn rejects_infinite_layout_and_unsupported_foreign_aggregates() {
             "infinite size",
         ),
         (
-            "struct R { let x: Int; let y: Bool; } extern fn f(x:R);",
+            "struct R { let x: Int; let y: Int; let z: Int; } extern fn f(x: R);",
             "extern signatures",
         ),
-        ("extern fn f() -> (Int, Bool);", "extern signatures"),
+        (
+            "extern fn f() -> (Int, String);",
+            "ownership or destructors",
+        ),
+        ("extern fn f(x: Optional<Int>);", "tagged enum layout"),
+        (
+            "extern fn f(a:Int,b:Int,c:Int,d:Int,e:Int,g:Int,x:(Int,Int));",
+            "extern signatures",
+        ),
     ] {
         check(program, Some(error), true);
     }

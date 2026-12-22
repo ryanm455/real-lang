@@ -1,5 +1,8 @@
 mod buffers;
+mod closures;
 mod enums;
+mod ffi;
+mod io;
 mod numeric;
 use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
@@ -27,6 +30,7 @@ pub(crate) struct FunctionTranslator<'a> {
     store: &'a TypeStorage,
     layouts: &'a mut Layouts,
     return_slot: Option<Value>,
+    foreign_result: Option<crate::ffi::RegisterAggregate>,
     writebacks: Vec<(Variable, Value)>,
     ptr_type: Type,
     variable_id: usize,
@@ -55,6 +59,7 @@ impl<'a> FunctionTranslator<'a> {
             ptr_type,
             layouts,
             return_slot: None,
+            foreign_result: None,
             writebacks: vec![],
             variable_id: 0,
             file_id,
@@ -69,15 +74,27 @@ impl<'a> FunctionTranslator<'a> {
             .append_block_params_for_function_params(func_entry);
         self.builder.seal_block(func_entry);
         self.builder.switch_to_block(func_entry);
-        let indirect = self.layouts.get(&func.prototype.ty, self.store)?.indirect();
+        let foreign = self.fn_env.foreign.get(&func.prototype.name);
+        self.foreign_result = foreign.and_then(|abi| abi.result.clone());
+        let indirect = self.layouts.get(&func.prototype.ty, self.store)?.indirect()
+            && self.foreign_result.is_none();
+        let inputs = self.builder.block_params(func_entry).to_vec();
         if indirect {
-            self.return_slot = Some(self.builder.block_params(func_entry)[0]);
+            self.return_slot = Some(inputs[0]);
         }
+        let mut index = usize::from(indirect);
         for (i, arg) in func.prototype.args.iter().enumerate() {
-            let index = i + usize::from(indirect);
-            let input = self.builder.block_params(func_entry)[index];
             let layout = self.layouts.value(&arg.1, self.store)?;
             let var = self.new_variable(arg.0, layout.scalar.unwrap_or(self.ptr_type));
+            if let Some(aggregate) = foreign.and_then(|abi| abi.params[i].as_ref()) {
+                let end = index + aggregate.lanes.len();
+                let value = self.unpack_foreign(&inputs[index..end], &layout, aggregate);
+                self.builder.def_var(var, value);
+                index = end;
+                continue;
+            }
+            let input = inputs[index];
+            index += 1;
             let value = if func.prototype.modes[i] == ast::ParamMode::Mutate && !layout.indirect() {
                 self.writebacks.push((var, input));
                 self.read_at(input, &layout)
@@ -188,18 +205,14 @@ impl<'a> FunctionTranslator<'a> {
                 self.translate_record(&expr.ty, fields.iter().map(|(_, field)| field))
             }
             ast::ExprKind::Tuple(items) => self.translate_record(&expr.ty, items.iter()),
-            ast::ExprKind::FunctionValue(name) => {
-                let id = self.fn_env.get(name).ok_or_else(|| {
-                    Located::new(
-                        CodegenError::UndefinedFunction {
-                            name: name.to_string(),
-                        },
-                        expr.span,
-                    )
-                })?;
-                let reference = self.module.declare_func_in_func(*id, self.builder.func);
-                Ok(self.builder.ins().func_addr(self.ptr_type, reference))
-            }
+            ast::ExprKind::FunctionValue(name) => self.make_function_value(*name, expr),
+            ast::ExprKind::ClosureValue {
+                function,
+                captures,
+                environment,
+                destructor,
+            } => self.make_closure_value(*function, captures, *environment, *destructor, expr),
+            ast::ExprKind::DropClosure(value) => self.release_closure(value),
             ast::ExprKind::Variable(var) => {
                 if self.value_env.lookup(var).is_none() && self.global_vars.contains_key(var) {
                     let value = self.get_global_value_ptr(var)?;
@@ -335,10 +348,34 @@ impl<'a> FunctionTranslator<'a> {
         args: &[ast::Expr],
         result_ty: &ty::Type,
     ) -> Result<Value, Located<CodegenError>> {
+        let is_indirect = matches!(callee.ty.get_kind(self.store), TypeKind::Callable(..));
+        let func_name = if is_indirect {
+            None
+        } else if let ast::ExprKind::Variable(name) = &callee.kind {
+            Some(name)
+        } else {
+            return Err(Located::new(
+                CodegenError::UnsupportedOperation {
+                    message: format!("Unsupported callee: {:?}", callee.kind),
+                },
+                callee.span,
+            ));
+        };
+        let foreign = func_name.and_then(|name| self.fn_env.foreign.get(name).cloned());
+        let foreign_result = foreign.as_ref().and_then(|abi| abi.result.as_ref());
         let result = self.layouts.get(result_ty, self.store)?;
-        let destination = result.indirect().then(|| self.allocate(&result));
-        let indirect_target = if matches!(callee.ty.get_kind(self.store), TypeKind::Callable(..)) {
-            Some(self.translate_expr(callee)?)
+        let destination =
+            (result.indirect() && foreign_result.is_none()).then(|| self.allocate(&result));
+        let indirect_target = if is_indirect {
+            let value = if let ast::ExprKind::Temporary(inner, name, _) = &callee.kind {
+                let value = self.translate_expr(inner)?;
+                let local = self.new_variable(*name, self.builder.func.dfg.value_type(value));
+                self.builder.def_var(local, value);
+                value
+            } else {
+                self.translate_expr(callee)?
+            };
+            Some(value)
         } else {
             None
         };
@@ -362,6 +399,10 @@ impl<'a> FunctionTranslator<'a> {
                 self.translate_expr(arg)?
             };
             let layout = self.layouts.value(&arg.ty, self.store)?;
+            if let Some(aggregate) = foreign.as_ref().and_then(|abi| abi.params[index].as_ref()) {
+                arg_values.extend(self.pack_foreign(value, &layout, aggregate));
+                continue;
+            }
             let mode = index
                 .checked_sub(captures)
                 .and_then(|i| signature.modes.get(i));
@@ -378,33 +419,13 @@ impl<'a> FunctionTranslator<'a> {
             arg_values.push(value);
         }
 
-        let inst = if let Some(target) = indirect_target {
-            let mut sig = self.module.make_signature();
-            sig.params.extend(
-                arg_values
-                    .iter()
-                    .map(|arg| AbiParam::new(self.builder.func.dfg.value_type(*arg))),
-            );
-            if let Some(scalar) = result.scalar {
-                sig.returns.push(AbiParam::new(scalar));
-            }
-            let signature = self.builder.import_signature(sig);
-            self.builder
-                .ins()
-                .call_indirect(signature, target, &arg_values)
+        let returned = if let Some(target) = indirect_target {
+            self.invoke_function_value(target, &arg_values, destination.is_some(), result.scalar)
         } else {
-            let func_name = match &callee.kind {
-                ast::ExprKind::Variable(v) => v,
-                i => {
-                    return Err(Located::new(
-                        CodegenError::UnsupportedOperation {
-                            message: format!("Unsupported callee: {:?}", i),
-                        },
-                        SimpleSpan::new(0, 0, self.file_id),
-                    ));
-                }
-            };
-
+            let func_name = func_name.expect("direct callee checked above");
+            if func_name.as_str().starts_with("Builtin_io_") {
+                return self.io_builtin(func_name.as_str(), &arg_values, callee.span);
+            }
             if let Some(value) = self.translate_numeric_builtin(func_name.as_str(), &arg_values) {
                 return Ok(value);
             }
@@ -429,7 +450,26 @@ impl<'a> FunctionTranslator<'a> {
                 self.builder.ins().call(output, &[arg]);
                 return Ok(self.null());
             }
-            let func_id = self.fn_env.get(func_name).ok_or_else(|| {
+            if let ("Builtin_test_fail", []) = (func_name.as_str(), arg_values.as_slice()) {
+                let mut sig = self.module.make_signature();
+                sig.params.push(AbiParam::new(types::I32));
+                let id = self
+                    .module
+                    .declare_function("exit", Linkage::Import, &sig)
+                    .map_err(|error| {
+                        Located::new(
+                            CodegenError::UnsupportedOperation {
+                                message: error.to_string(),
+                            },
+                            callee.span,
+                        )
+                    })?;
+                let exit = self.module.declare_func_in_func(id, self.builder.func);
+                let code = self.builder.ins().iconst(types::I32, 1);
+                self.builder.ins().call(exit, &[code]);
+                return Ok(self.null());
+            }
+            let func_id = self.fn_env.ids.get(func_name).ok_or_else(|| {
                 Located::new(
                     CodegenError::UndefinedFunction {
                         name: func_name.to_string(),
@@ -440,7 +480,13 @@ impl<'a> FunctionTranslator<'a> {
             let func_ref = self
                 .module
                 .declare_func_in_func(*func_id, self.builder.func);
-            self.builder.ins().call(func_ref, &arg_values)
+            let inst = self.builder.ins().call(func_ref, &arg_values);
+            if let Some(aggregate) = foreign_result {
+                let lanes = self.builder.inst_results(inst).to_vec();
+                Some(self.unpack_foreign(&lanes, &result, aggregate))
+            } else {
+                self.builder.inst_results(inst).first().copied()
+            }
         };
         for (arg, addr, layout) in writebacks {
             let value = self.read_at(addr, &layout);
@@ -453,13 +499,12 @@ impl<'a> FunctionTranslator<'a> {
                 }
             }
         }
-        if let Some(destination) = destination {
-            Ok(destination)
-        } else if self.builder.inst_results(inst).is_empty() {
-            Ok(self.null())
-        } else {
-            Ok(self.builder.inst_results(inst)[0])
+        if let ast::ExprKind::Temporary(_, _, cleanup) = &callee.kind {
+            for destructor in cleanup {
+                self.translate_expr(destructor)?;
+            }
         }
+        Ok(destination.or(returned).unwrap_or_else(|| self.null()))
     }
 
     fn allocate(&mut self, layout: &Layout) -> Value {
@@ -924,7 +969,10 @@ impl<'a> FunctionTranslator<'a> {
     fn translate_return(&mut self, expr: &Option<ast::Expr>) -> Result<(), Located<CodegenError>> {
         let value = if let Some(expr) = expr {
             let value = self.translate_expr(expr)?;
-            if let Some(destination) = self.return_slot {
+            if let Some(aggregate) = self.foreign_result.clone() {
+                let layout = self.layouts.value(&expr.ty, self.store)?;
+                self.pack_foreign(value, &layout, &aggregate)
+            } else if let Some(destination) = self.return_slot {
                 let layout = self.layouts.value(&expr.ty, self.store)?;
                 self.write_at(destination, value, &layout);
                 vec![]

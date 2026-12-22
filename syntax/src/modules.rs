@@ -295,6 +295,19 @@ impl ModuleNames<'_> {
         self.ty(expr.ty);
         match &mut expr.kind {
             ExprKind::Variable(name) | ExprKind::FunctionValue(name) => *name = self.rename(*name),
+            ExprKind::Closure(function) => {
+                let mut function = function.borrow_mut();
+                self.push();
+                self.signature(&function.prototype);
+                for (arg, _) in &function.prototype.args {
+                    self.bind(*arg);
+                }
+                self.block(&mut function.body);
+                self.pop();
+            }
+            ExprKind::ClosureValue { .. } | ExprKind::DropClosure(_) => {
+                unreachable!("module resolution precedes closure lowering")
+            }
             ExprKind::Literal(_) => {}
             ExprKind::Copy(inner) | ExprKind::Access(inner, _) => self.expression(inner),
             ExprKind::Temporary(inner, _, cleanup) => {
