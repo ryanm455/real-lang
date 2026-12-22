@@ -48,6 +48,8 @@ let reading = c_make_reading(3.5);
 print(!reading.flags.first && reading.flags.second && reading.value == 3.5);
 print(c_check_reading(reading));
 print(c_spill_scalars(reading, 1, 2, 3, 4, 5, 6, 7));
-let answer = c_shift_pair((2.25, -4.5));
+fn shift_pair(value: (Float, Float)) -> (Float, Float) { ret c_shift_pair(value); }
+let wrapped: fn((Float, Float)) -> (Float, Float) = shift_pair;
+let answer = wrapped((2.25, -4.5));
 print(answer.0 == -3.5 && answer.1 == 1.25);
 print(c_test_real_exports());

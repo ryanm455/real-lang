@@ -105,6 +105,12 @@ fn classify_value(
     if !layout.cases.is_empty() {
         return Err(unsupported(ty.span, "tagged enum layout is not a C record"));
     }
+    if contains_callable(ty.get_id(), store) {
+        return Err(unsupported(
+            ty.span,
+            "Real function values cannot cross the C ABI",
+        ));
+    }
     // A user record can flatten internally to a primitive while remaining a
     // C aggregate. In particular, other targets need not pass a one-double
     // record in the same register class as a bare double.
@@ -164,6 +170,20 @@ fn classify_value(
         });
     }
     Ok(Some(RegisterAggregate { lanes }))
+}
+
+// A pointer-sized Real callable does not describe a C callable ABI.
+fn contains_callable(id: ty::TypeId, store: &TypeStorage) -> bool {
+    match store.get(id) {
+        TypeKind::Callable(..) | TypeKind::Function(..) => true,
+        TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => def
+            .borrow()
+            .fields
+            .iter()
+            .any(|(_, ty, _)| contains_callable(ty.get_id(), store)),
+        TypeKind::Tuple(items) => items.iter().any(|id| contains_callable(*id, store)),
+        _ => false,
+    }
 }
 
 fn collect_fields(layout: &Layout, offset: u32, out: &mut Vec<Field>) -> bool {

@@ -52,6 +52,11 @@ protocol Equatable {
     fn !=(self: Self, other: Self) -> Bool;
 }
 
+// Equal keys must have equal hashes; collisions are allowed.
+protocol Hashable {
+    fn hash(self: Self) -> Int;
+}
+
 protocol Comparable {
     fn <(self: Self, other: Self) -> Bool;
     fn <=(self: Self, other: Self) -> Bool;

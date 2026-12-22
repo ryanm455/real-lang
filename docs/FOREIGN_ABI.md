@@ -25,8 +25,9 @@ aggregate fallback.
 Managed and destructible values, tagged enums, empty aggregates,
 aggregates larger than 16 bytes, aggregate mutation across the boundary
 and aggregate calls on other targets are diagnosed rather than
-silently using the internal ABI. This does not expose `Builtin` types,
-raw pointers, C variadics or platform-specific struct extensions.
+silently using the internal ABI. This does not expose `Builtin` types, raw pointers, C variadics, platform-specific
+struct extensions or Real function values. Call a C aggregate function directly
+by name, or pass an ordinary Real wrapper that makes the named C call.
 
 See the [System V AMD64 specification, parameter passing](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex)
 and the [two-way C test fixture](../cli/tests/fixtures/ffi.c).
