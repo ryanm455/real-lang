@@ -150,6 +150,7 @@ impl TypeStorage {
                 return Trivial;
             }
             match store.get(id) {
+                TypeKind::Callable(..) => Shared,
                 TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
                     let def = def.borrow();
                     // The library can share the buffer only if detachment can

@@ -323,3 +323,39 @@ fn imported_functions_support_callable_signatures_using_module_types() {
     assert_eq!(output.stdout, b"8\n");
     assert!(output.stderr.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn imported_closure_can_capture_module_data_and_qualify_parameter_types() {
+    let (dir, main) = project(&[
+        (
+            "main.rl",
+            "import {Item, with_offset} from helper;
+             let f = with_offset(4);
+             print(f(new Item { value: 8 }));",
+        ),
+        (
+            "helper.rl",
+            "pub struct Item { let value: Int; }
+             pub fn with_offset(offset: Int) -> fn(Item) -> Int {
+                 ret fn(item: Item) { ret item.value + offset; };
+             }",
+        ),
+    ]);
+    let executable = dir.path().join("program");
+    let build = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .arg(main)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(executable).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"12\n");
+    assert!(output.stderr.is_empty());
+}
