@@ -93,6 +93,10 @@ fn package_file(
     };
 
     command.args(includes);
+    if cfg!(not(target_os = "windows")) {
+        // Cranelift can lower rounding to libm calls on baseline CPUs.
+        command.arg("-lm");
+    }
     let output = command.output()?;
 
     if output.status.success() {

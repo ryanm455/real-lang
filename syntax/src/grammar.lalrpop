@@ -726,6 +726,7 @@ MultiplicativeOp: BinOp = {
 };
 
 UnaryOp: UnaryOp = {
+    "+" => UnaryOp::Pos,
     "-" => UnaryOp::Neg,
     "!" => UnaryOp::Not,
 };
