@@ -9,7 +9,7 @@ use crate::mir::*;
 pub fn run(program: &mut Program) -> bool {
     let mut changed = false;
     for func in &mut program.functions {
-        changed |= optimize_function(func, &program.store);
+        changed |= optimize_function(func, &mut program.store);
     }
     changed
 }
@@ -27,7 +27,7 @@ enum KnownCallable {
     },
 }
 
-fn optimize_function(func: &mut Function, store: &TypeStorage) -> bool {
+fn optimize_function(func: &mut Function, store: &mut TypeStorage) -> bool {
     // Count writes per local to identify single-def SSA locals safely.
     let mut writes = vec![0u32; func.locals.len()];
     for &p in &func.params {
@@ -253,12 +253,6 @@ fn optimize_function(func: &mut Function, store: &TypeStorage) -> bool {
         }
 
         let needs_drop = store.requires_drop(env_ty);
-        let nil_ty = Type::new(
-            // Reuse span from env_ty; Nil return is ignored (dst: None).
-            env_ty.get_id(),
-            env_ty.span,
-        );
-        let _ = nil_ty;
 
         // Devirtualize all CallIndirects and replace DropClosure.
         for bb in &mut func.blocks {
@@ -299,7 +293,7 @@ fn optimize_function(func: &mut Function, store: &TypeStorage) -> bool {
                                     op: Operand::Local(env_local),
                                     snapshot: false,
                                 }],
-                                ret_ty: func.prototype.ty,
+                                ret_ty: store.nil(span),
                                 span,
                             });
                         }

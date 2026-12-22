@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use cranelift_codegen::Context;
@@ -113,13 +114,17 @@ impl Compiler {
     }
 
     pub fn compile_ir(&mut self, program: &ir::Program) -> Result<(), Diagnostic> {
+        // Functions whose address is taken (callable handles / closure bodies / destructors)
+        // must use the uniform indirect ABI so `call_indirect` always agrees.
+        let address_taken = collect_address_taken(program);
+
         for proto in &program.prototypes {
             let linkage = if proto.is_extern {
                 Linkage::Import
             } else {
                 Linkage::Local
             };
-            self.declare_function(proto, linkage)?;
+            self.declare_function(proto, linkage, false)?;
         }
         for global in &program.globals {
             self.register_global(global)?;
@@ -131,7 +136,11 @@ impl Compiler {
             } else {
                 Linkage::Local
             };
-            let (func_id, sig) = self.declare_function(&func.prototype, linkage)?;
+            let allow_internal_abi = !func.prototype.is_extern
+                && func.prototype.name.as_str() != "main"
+                && !address_taken.contains(&func.prototype.name);
+            let (func_id, sig) =
+                self.declare_function(&func.prototype, linkage, allow_internal_abi)?;
             funcs.push((func, func_id, sig));
         }
         for (func, func_id, sig) in funcs {
@@ -149,17 +158,54 @@ impl Compiler {
         })
     }
 
+    fn build_internal_abi(&mut self, proto: &ast::Prototype) -> Result<InternalAbi, Diagnostic> {
+        let result_layout = self.layouts.get(&proto.ty, &self.store)?;
+        let result = small_aggregate_chunks(&result_layout);
+        let mut params = Vec::with_capacity(proto.params.len());
+        let mut scalar_mut_params = Vec::new();
+        for (index, param) in proto.params.iter().enumerate() {
+            let layout = self.layouts.value(&param.ty, &self.store)?;
+            if param.mode == ast::ParamMode::Mutate {
+                if let Some(ty) = layout.scalar {
+                    scalar_mut_params.push((index, ty));
+                }
+                params.push(None);
+            } else {
+                params.push(small_aggregate_chunks(&layout));
+            }
+        }
+        Ok(InternalAbi {
+            result,
+            params,
+            scalar_mut_params,
+        })
+    }
+
     fn declare_function(
         &mut self,
         prototype: &ast::Prototype,
         linkage: Linkage,
+        allow_internal_abi: bool,
     ) -> Result<(FuncId, Signature), Diagnostic> {
         let foreign = if prototype.is_extern {
             ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, &self.store)?
         } else {
             None
         };
-        let sig = self.translate_signature(prototype, foreign.as_ref())?;
+        let internal = if allow_internal_abi {
+            let abi = self.build_internal_abi(prototype)?;
+            if abi.result.is_some()
+                || abi.params.iter().any(Option::is_some)
+                || !abi.scalar_mut_params.is_empty()
+            {
+                Some(abi)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sig = self.translate_signature(prototype, foreign.as_ref(), internal.as_ref())?;
 
         let func_id = self
             .module
@@ -169,6 +215,9 @@ impl Compiler {
         self.fn_env.ids.insert(prototype.name, func_id);
         if let Some(foreign) = foreign {
             self.fn_env.foreign.insert(prototype.name, foreign);
+        }
+        if let Some(internal) = internal {
+            self.fn_env.internal.insert(prototype.name, internal);
         }
 
         Ok((func_id, sig))
@@ -209,33 +258,78 @@ impl Compiler {
         &mut self,
         proto: &ast::Prototype,
         foreign: Option<&ffi::ForeignAbi>,
+        internal: Option<&InternalAbi>,
     ) -> Result<Signature, Diagnostic> {
         let mut sig = self.module.make_signature();
         let ptr = self.module.target_config().pointer_type();
         let result = self.layouts.get(&proto.ty, &self.store)?;
-        // The caller owns the destination for an internal aggregate return.
+
         if let Some(aggregate) = foreign.and_then(|abi| abi.result.as_ref()) {
             sig.returns
                 .extend(aggregate.lanes.iter().map(|lane| AbiParam::new(lane.ty)));
+        } else if let Some(small) = internal.and_then(|abi| abi.result.as_ref()) {
+            sig.returns
+                .extend(small.chunks.iter().map(|&(_, ty)| AbiParam::new(ty)));
         } else if result.indirect() {
             sig.params.push(AbiParam::new(ptr));
         } else if let Some(ty) = result.scalar {
             sig.returns.push(AbiParam::new(ty));
         }
+
         for (index, param) in proto.params.iter().enumerate() {
             if let Some(aggregate) = foreign.and_then(|abi| abi.params[index].as_ref()) {
                 sig.params
                     .extend(aggregate.lanes.iter().map(|lane| AbiParam::new(lane.ty)));
                 continue;
             }
+            if let Some(small) = internal.and_then(|abi| abi.params[index].as_ref()) {
+                sig.params
+                    .extend(small.chunks.iter().map(|&(_, ty)| AbiParam::new(ty)));
+                continue;
+            }
             let layout = self.layouts.value(&param.ty, &self.store)?;
             let abi = if param.mode == ast::ParamMode::Mutate {
-                ptr
+                if internal
+                    .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(i, _)| i == index))
+                {
+                    layout.scalar.unwrap()
+                } else {
+                    ptr
+                }
             } else {
                 layout.scalar.unwrap_or(ptr)
             };
             sig.params.push(AbiParam::new(abi));
         }
+
+        if let Some(internal) = internal {
+            for &(_, ty) in &internal.scalar_mut_params {
+                sig.returns.push(AbiParam::new(ty));
+            }
+        }
         Ok(sig)
     }
+}
+
+fn collect_address_taken(program: &ir::Program) -> HashSet<Symbol> {
+    let mut taken = HashSet::new();
+    for func in &program.functions {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    ir::Inst::MakeFnVal { func, .. } => {
+                        taken.insert(*func);
+                    }
+                    ir::Inst::MakeClosure {
+                        func, destructor, ..
+                    } => {
+                        taken.insert(*func);
+                        taken.insert(*destructor);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    taken
 }

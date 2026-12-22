@@ -5,6 +5,7 @@ mod ffi;
 mod io;
 mod numeric;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cranelift::prelude::IntCC;
@@ -32,7 +33,11 @@ pub(crate) struct FunctionTranslator<'a> {
     layouts: &'a mut Layouts,
     return_slot: Option<Value>,
     foreign_result: Option<crate::ffi::RegisterAggregate>,
+    internal_result: Option<SmallAggregate>,
+    /// Pointer-based writebacks for scalar `mut` params on extern / address-taken functions.
     writebacks: Vec<(Variable, Value)>,
+    /// Register multi-return variables for scalar `mut` params on internal functions.
+    mut_return_vars: Vec<Variable>,
     ptr_type: Type,
     /// One Cranelift `Variable` per MIR `LocalId` (None for zero-sized `Nil`/`Void` locals).
     vars: Vec<Option<Variable>>,
@@ -64,7 +69,9 @@ impl<'a> FunctionTranslator<'a> {
             layouts,
             return_slot: None,
             foreign_result: None,
+            internal_result: None,
             writebacks: Vec::new(),
+            mut_return_vars: Vec::new(),
             vars: Vec::new(),
             local_layouts: Vec::new(),
             slots: Vec::new(),
@@ -81,8 +88,14 @@ impl<'a> FunctionTranslator<'a> {
         }
         self.local_layouts = local_layouts;
 
-        // Determine which indirect locals own independent stack storage.
-        let owns_slot = compute_owned_slots(func, &self.local_layouts);
+        let foreign = self.fn_env.foreign.get(&func.prototype.name).cloned();
+        let internal = self.fn_env.internal.get(&func.prototype.name).cloned();
+        self.foreign_result = foreign.as_ref().and_then(|abi| abi.result.clone());
+        self.internal_result = internal.as_ref().and_then(|abi| abi.result.clone());
+        let ret_layout = self.layouts.get(&func.prototype.ty, self.store)?;
+        let indirect_ret = ret_layout.indirect()
+            && self.foreign_result.is_none()
+            && self.internal_result.is_none();
 
         // Pre-create one Cranelift block per MIR block.
         self.blocks = (0..func.blocks.len())
@@ -92,17 +105,42 @@ impl<'a> FunctionTranslator<'a> {
         self.builder.append_block_params_for_function_params(entry);
         self.builder.switch_to_block(entry);
 
-        // Declare Cranelift variables for all non-zero-sized locals and allocate owned slots.
+        let inputs = self.builder.block_params(entry).to_vec();
+        if indirect_ret {
+            self.return_slot = Some(inputs[0]);
+        }
+
+        // Determine which indirect locals own storage and pack disjoint lifetimes onto shared slots.
+        let owns_slot = compute_owned_slots(func, &self.local_layouts);
+        let nrvo_local = self
+            .return_slot
+            .and_then(|_| find_nrvo_local(func, &owns_slot, &self.local_layouts, &ret_layout));
+        let slot_groups = assign_pooled_slots(func, &owns_slot, &self.local_layouts, nrvo_local);
+
+        // Declare Cranelift variables and materialize pooled stack slots in the entry block.
         self.vars = Vec::with_capacity(func.locals.len());
         self.slots = vec![None; func.locals.len()];
+        let mut group_addrs: Vec<Option<Value>> = vec![None; slot_groups.num_groups];
+
         for (i, layout) in self.local_layouts.clone().iter().enumerate() {
             if let Some(layout) = layout {
                 let var = Variable::new(i);
                 let cl_ty = layout.scalar.unwrap_or(self.ptr_type);
                 self.builder.declare_var(var, cl_ty);
                 self.vars.push(Some(var));
-                if owns_slot[i] {
-                    let addr = self.allocate(layout);
+                if nrvo_local == Some(LocalId(i as u32)) {
+                    let ret_addr = self.return_slot.expect("return_slot checked");
+                    self.slots[i] = Some(ret_addr);
+                    self.builder.def_var(var, ret_addr);
+                } else if let Some(group) = slot_groups.local_to_group[i] {
+                    let addr = match group_addrs[group] {
+                        Some(a) => a,
+                        None => {
+                            let a = self.allocate(layout);
+                            group_addrs[group] = Some(a);
+                            a
+                        }
+                    };
                     self.slots[i] = Some(addr);
                     self.builder.def_var(var, addr);
                 }
@@ -112,21 +150,20 @@ impl<'a> FunctionTranslator<'a> {
         }
 
         // Unpack function parameters.
-        let foreign = self.fn_env.foreign.get(&func.prototype.name);
-        self.foreign_result = foreign.and_then(|abi| abi.result.clone());
-        let indirect_ret = self.layouts.get(&func.prototype.ty, self.store)?.indirect()
-            && self.foreign_result.is_none();
-        let inputs = self.builder.block_params(entry).to_vec();
-        if indirect_ret {
-            self.return_slot = Some(inputs[0]);
-        }
         let mut index = usize::from(indirect_ret);
         for (i, (&param_id, param)) in func.params.iter().zip(&func.prototype.params).enumerate() {
             let layout = self.layouts.value(&param.ty, self.store)?;
             let var = self.var(param_id);
-            if let Some(aggregate) = foreign.and_then(|abi| abi.params[i].as_ref()) {
+            if let Some(aggregate) = foreign.as_ref().and_then(|abi| abi.params[i].as_ref()) {
                 let end = index + aggregate.lanes.len();
                 let value = self.unpack_foreign(&inputs[index..end], &layout, aggregate);
+                self.builder.def_var(var, value);
+                index = end;
+                continue;
+            }
+            if let Some(small) = internal.as_ref().and_then(|abi| abi.params[i].as_ref()) {
+                let end = index + small.chunks.len();
+                let value = self.unpack_small_aggregate(&inputs[index..end], &layout, small, None);
                 self.builder.def_var(var, value);
                 index = end;
                 continue;
@@ -134,8 +171,16 @@ impl<'a> FunctionTranslator<'a> {
             let input = inputs[index];
             index += 1;
             let value = if param.mode == ast::ParamMode::Mutate && !layout.indirect() {
-                self.writebacks.push((var, input));
-                self.read_at(input, &layout)
+                if internal
+                    .as_ref()
+                    .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(idx, _)| idx == i))
+                {
+                    self.mut_return_vars.push(var);
+                    input
+                } else {
+                    self.writebacks.push((var, input));
+                    self.read_at(input, &layout)
+                }
             } else {
                 input
             };
@@ -164,6 +209,34 @@ impl<'a> FunctionTranslator<'a> {
 
     fn block(&self, id: BlockId) -> Block {
         self.blocks[id.index()]
+    }
+
+    fn pack_small_aggregate(&mut self, addr: Value, small: &SmallAggregate) -> Vec<Value> {
+        small
+            .chunks
+            .iter()
+            .map(|&(offset, ty)| {
+                self.builder
+                    .ins()
+                    .load(ty, MemFlags::trusted(), addr, offset)
+            })
+            .collect()
+    }
+
+    fn unpack_small_aggregate(
+        &mut self,
+        values: &[Value],
+        layout: &Layout,
+        small: &SmallAggregate,
+        dest: Option<Value>,
+    ) -> Value {
+        let storage = self.alloc_or(dest, layout);
+        for (&(offset, _), &val) in small.chunks.iter().zip(values) {
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), val, storage, offset);
+        }
+        storage
     }
 
     fn eval_operand(&mut self, op: &Operand) -> Result<Value, Diagnostic> {
@@ -197,7 +270,6 @@ impl<'a> FunctionTranslator<'a> {
         let mut layout = self.layouts.value(&root_ty, self.store)?;
         match place.root {
             PlaceRoot::Local(id) if layout.scalar.is_some() => {
-                // Single-field scalar wrappers (Int.value, Bool.value, etc.) share the scalar var.
                 let leaf = self.layouts.value(&place.ty, self.store)?;
                 Ok(ResolvedPlace::ScalarVar(id, leaf))
             }
@@ -529,12 +601,14 @@ impl<'a> FunctionTranslator<'a> {
                 self.translate_switch(subj, &layout, arms, *span)?;
             }
             Terminator::Return(val) => {
-                let ret_vals = if let Some(op) = val {
+                let mut ret_vals = if let Some(op) = val {
                     let value = self.eval_operand(op)?;
                     let ty = op.ty(locals);
                     if let Some(aggregate) = self.foreign_result.clone() {
                         let layout = self.layouts.value(&ty, self.store)?;
                         self.pack_foreign(value, &layout, &aggregate)
+                    } else if let Some(small) = self.internal_result.clone() {
+                        self.pack_small_aggregate(value, &small)
                     } else if let Some(destination) = self.return_slot {
                         let layout = self.layouts.value(&ty, self.store)?;
                         if value != destination {
@@ -547,6 +621,9 @@ impl<'a> FunctionTranslator<'a> {
                 } else {
                     Vec::new()
                 };
+                for &var in &self.mut_return_vars {
+                    ret_vals.push(self.builder.use_var(var));
+                }
                 self.finish_return(&ret_vals);
             }
             Terminator::Unreachable => {
@@ -595,28 +672,59 @@ impl<'a> FunctionTranslator<'a> {
         locals: &[ir::LocalDecl],
     ) -> Result<(), Diagnostic> {
         let foreign = func_name.and_then(|name| self.fn_env.foreign.get(&name).cloned());
+        let internal = func_name.and_then(|name| self.fn_env.internal.get(&name).cloned());
         let foreign_result = foreign.as_ref().and_then(|abi| abi.result.as_ref());
+        let internal_result = internal.as_ref().and_then(|abi| abi.result.as_ref());
         let result = self.layouts.get(ret_ty, self.store)?;
-        let dst_slot = dst.and_then(|id| self.slots[id.index()]);
-        let destination = (result.indirect() && foreign_result.is_none())
-            .then(|| self.alloc_or(dst_slot, &result));
+        let dst_aliases_arg = dst.is_some_and(|id| {
+            args.iter().any(|a| match a {
+                CallArg::Val {
+                    op: Operand::Local(arg_id),
+                    ..
+                } => *arg_id == id,
+                CallArg::Mut(p) => matches!(p.root, PlaceRoot::Local(arg_id) if arg_id == id),
+                _ => false,
+            })
+        });
+        let dst_slot = dst
+            .filter(|_| !dst_aliases_arg)
+            .and_then(|id| self.slots[id.index()]);
+        let destination =
+            (result.indirect() && foreign_result.is_none() && internal_result.is_none())
+                .then(|| self.alloc_or(dst_slot, &result));
 
-        let mut arg_values = Vec::with_capacity(args.len() + 1);
+        let mut arg_values = Vec::with_capacity(args.len() + 2);
         arg_values.extend(destination);
         let mut scalar_writebacks: Vec<(LocalId, Value, Rc<Layout>)> = Vec::new();
+        let mut reg_mut_writebacks: Vec<ResolvedPlace> = Vec::new();
 
         for (index, arg) in args.iter().enumerate() {
             match arg {
-                CallArg::Mut(place) => match self.resolve_place(place, locals)? {
-                    ResolvedPlace::Memory(addr, _) => arg_values.push(addr),
-                    ResolvedPlace::ScalarVar(id, layout) => {
-                        let cur = self.builder.use_var(self.var(id));
-                        let slot = self.allocate(&layout);
-                        self.write_at(slot, cur, &layout);
-                        scalar_writebacks.push((id, slot, layout));
-                        arg_values.push(slot);
+                CallArg::Mut(place) => {
+                    let is_reg_mut = internal
+                        .as_ref()
+                        .is_some_and(|abi| abi.scalar_mut_params.iter().any(|&(i, _)| i == index));
+                    match self.resolve_place(place, locals)? {
+                        ResolvedPlace::Memory(addr, layout) if is_reg_mut => {
+                            let val = self.read_at(addr, &layout);
+                            arg_values.push(val);
+                            reg_mut_writebacks.push(ResolvedPlace::Memory(addr, layout));
+                        }
+                        ResolvedPlace::ScalarVar(id, layout) if is_reg_mut => {
+                            let cur = self.builder.use_var(self.var(id));
+                            arg_values.push(cur);
+                            reg_mut_writebacks.push(ResolvedPlace::ScalarVar(id, layout));
+                        }
+                        ResolvedPlace::Memory(addr, _) => arg_values.push(addr),
+                        ResolvedPlace::ScalarVar(id, layout) => {
+                            let cur = self.builder.use_var(self.var(id));
+                            let slot = self.allocate(&layout);
+                            self.write_at(slot, cur, &layout);
+                            scalar_writebacks.push((id, slot, layout));
+                            arg_values.push(slot);
+                        }
                     }
-                },
+                }
                 CallArg::Val { op, snapshot } => {
                     let val = self.eval_operand(op)?;
                     let ty = op.ty(locals);
@@ -625,6 +733,12 @@ impl<'a> FunctionTranslator<'a> {
                         foreign.as_ref().and_then(|abi| abi.params[index].as_ref())
                     {
                         arg_values.extend(self.pack_foreign(val, &layout, aggregate));
+                        continue;
+                    }
+                    if let Some(small) =
+                        internal.as_ref().and_then(|abi| abi.params[index].as_ref())
+                    {
+                        arg_values.extend(self.pack_small_aggregate(val, small));
                         continue;
                     }
                     let val = if *snapshot && layout.indirect() {
@@ -643,12 +757,32 @@ impl<'a> FunctionTranslator<'a> {
             let name = func_name.expect("direct callee");
             let func_ref = self.lookup_func(name, span)?;
             let inst = self.builder.ins().call(func_ref, &arg_values);
-            if let Some(aggregate) = foreign_result {
-                let lanes = self.builder.inst_results(inst).to_vec();
-                Some(self.unpack_foreign(&lanes, &result, aggregate))
+            let all_results = self.builder.inst_results(inst).to_vec();
+            let mut cursor = 0usize;
+            let primary = if let Some(aggregate) = foreign_result {
+                let end = aggregate.lanes.len();
+                cursor = end;
+                Some(self.unpack_foreign(&all_results[..end], &result, aggregate))
+            } else if let Some(small) = internal_result {
+                let end = small.chunks.len();
+                cursor = end;
+                Some(self.unpack_small_aggregate(&all_results[..end], &result, small, dst_slot))
+            } else if result.scalar.is_some() {
+                cursor = 1;
+                Some(all_results[0])
             } else {
-                self.builder.inst_results(inst).first().copied()
+                None
+            };
+            // Write back any register-returned scalar `mut` arguments.
+            for target_place in reg_mut_writebacks {
+                let updated = all_results[cursor];
+                cursor += 1;
+                match target_place {
+                    ResolvedPlace::Memory(addr, layout) => self.write_at(addr, updated, &layout),
+                    ResolvedPlace::ScalarVar(id, _) => self.builder.def_var(self.var(id), updated),
+                }
             }
+            primary
         };
 
         for (id, addr, layout) in scalar_writebacks {
@@ -887,4 +1021,284 @@ fn compute_owned_slots(func: &ir::Function, layouts: &[Option<Rc<Layout>>]) -> V
         }
     }
     owns
+}
+
+/// Find a single owned local returned by every `Return` in the function (safe NRVO into `return_slot`).
+fn find_nrvo_local(
+    func: &ir::Function,
+    owns_slot: &[bool],
+    layouts: &[Option<Rc<Layout>>],
+    ret_layout: &Layout,
+) -> Option<LocalId> {
+    let mut candidate: Option<LocalId> = None;
+    for bb in &func.blocks {
+        if let Terminator::Return(val) = &bb.term {
+            let Some(Operand::Local(id)) = val else {
+                return None;
+            };
+            if let Some(prev) = candidate {
+                if prev != *id {
+                    return None;
+                }
+            } else {
+                candidate = Some(*id);
+            }
+        }
+    }
+    let id = candidate?;
+    if !owns_slot[id.index()] {
+        return None;
+    }
+    let layout = layouts[id.index()].as_ref()?;
+    if layout.size != ret_layout.size || layout.align != ret_layout.align {
+        return None;
+    }
+    Some(id)
+}
+
+struct SlotGroups {
+    local_to_group: Vec<Option<usize>>,
+    num_groups: usize,
+}
+
+/// Color indirect locals with disjoint live intervals onto shared stack slots of matching `(size, align)`.
+fn assign_pooled_slots(
+    func: &ir::Function,
+    owns_slot: &[bool],
+    layouts: &[Option<Rc<Layout>>],
+    nrvo_local: Option<LocalId>,
+) -> SlotGroups {
+    let n = func.locals.len();
+    let mut first_pos = vec![usize::MAX; n];
+    let mut last_pos = vec![0usize; n];
+    let mut alias_edges: Vec<(LocalId, LocalId)> = Vec::new();
+    let mut block_ranges: Vec<(usize, usize)> = Vec::with_capacity(func.blocks.len());
+
+    let touch = |id: LocalId, pos: usize, first: &mut [usize], last: &mut [usize]| {
+        let i = id.index();
+        first[i] = first[i].min(pos);
+        last[i] = last[i].max(pos);
+    };
+
+    let mut pos = 0usize;
+    for bb in &func.blocks {
+        let start = pos;
+        for inst in &bb.insts {
+            if let Some(dst) = inst.dst() {
+                touch(dst, pos, &mut first_pos, &mut last_pos);
+            }
+            match inst {
+                Inst::Assign { dst, src, snapshot } => {
+                    if let Operand::Local(s) = src {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                        if !snapshot {
+                            alias_edges.push((*dst, *s));
+                        }
+                    }
+                }
+                Inst::ReadPlace { dst, src, snapshot } => {
+                    if let PlaceRoot::Local(s) = src.root {
+                        touch(s, pos, &mut first_pos, &mut last_pos);
+                        if !snapshot {
+                            alias_edges.push((*dst, s));
+                        }
+                    }
+                }
+                Inst::EnumPayload { dst, subject, .. } => {
+                    if let Operand::Local(s) = subject {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                        alias_edges.push((*dst, *s));
+                    }
+                }
+                Inst::WritePlace { dst, src } => {
+                    if let PlaceRoot::Local(s) = dst.root {
+                        touch(s, pos, &mut first_pos, &mut last_pos);
+                    }
+                    if let Operand::Local(s) = src {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                    }
+                }
+                Inst::CopyValue { src, .. }
+                | Inst::UnaryOp { operand: src, .. }
+                | Inst::DropClosure { value: src, .. } => {
+                    if let Operand::Local(s) = src {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                    }
+                }
+                Inst::Record { fields, .. } => {
+                    for (_, op) in fields {
+                        if let Operand::Local(s) = op {
+                            touch(*s, pos, &mut first_pos, &mut last_pos);
+                        }
+                    }
+                }
+                Inst::EnumCase { payload, .. } => {
+                    if let Some(Operand::Local(s)) = payload {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                    }
+                }
+                Inst::ArrayLit { items, .. }
+                | Inst::Builtin { args: items, .. }
+                | Inst::BufferOp { args: items, .. } => {
+                    for op in items {
+                        if let Operand::Local(s) = op {
+                            touch(*s, pos, &mut first_pos, &mut last_pos);
+                        }
+                    }
+                }
+                Inst::MakeClosure {
+                    captures,
+                    stack_env,
+                    ..
+                } => {
+                    for op in captures {
+                        if let Operand::Local(s) = op {
+                            touch(*s, pos, &mut first_pos, &mut last_pos);
+                        }
+                    }
+                    if let Some(env) = stack_env {
+                        touch(*env, pos, &mut first_pos, &mut last_pos);
+                    }
+                }
+                Inst::Call { args, .. } => {
+                    for arg in args {
+                        match arg {
+                            CallArg::Val {
+                                op: Operand::Local(s),
+                                ..
+                            } => touch(*s, pos, &mut first_pos, &mut last_pos),
+                            CallArg::Mut(p) => {
+                                if let PlaceRoot::Local(s) = p.root {
+                                    touch(s, pos, &mut first_pos, &mut last_pos);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Inst::CallIndirect { callee, args, .. } => {
+                    if let Operand::Local(s) = callee {
+                        touch(*s, pos, &mut first_pos, &mut last_pos);
+                    }
+                    for arg in args {
+                        match arg {
+                            CallArg::Val {
+                                op: Operand::Local(s),
+                                ..
+                            } => touch(*s, pos, &mut first_pos, &mut last_pos),
+                            CallArg::Mut(p) => {
+                                if let PlaceRoot::Local(s) = p.root {
+                                    touch(s, pos, &mut first_pos, &mut last_pos);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Inst::MakeFnVal { .. } | Inst::StringLit { .. } => {}
+            }
+            pos += 1;
+        }
+        match &bb.term {
+            Terminator::Branch {
+                cond: Operand::Local(s),
+                ..
+            }
+            | Terminator::Switch {
+                subject: Operand::Local(s),
+                ..
+            }
+            | Terminator::Return(Some(Operand::Local(s))) => {
+                touch(*s, pos, &mut first_pos, &mut last_pos);
+            }
+            _ => {}
+        }
+        block_ranges.push((start, pos));
+        pos += 1;
+    }
+
+    // Collect back-edges `(header_start, latch_end)` for conservative loop liveness extension.
+    let mut back_edges = Vec::new();
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        let (_, latch_end) = block_ranges[bb_idx];
+        for succ in bb.term.successors() {
+            if succ.index() <= bb_idx {
+                let (header_start, _) = block_ranges[succ.index()];
+                back_edges.push((header_start, latch_end));
+            }
+        }
+    }
+
+    // Propagate alias lifetimes and back-edge extensions to a fixed point.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(alias, base) in &alias_edges {
+            let (a, b) = (alias.index(), base.index());
+            if first_pos[a] <= last_pos[a] {
+                if first_pos[a] < first_pos[b] {
+                    first_pos[b] = first_pos[a];
+                    changed = true;
+                }
+                if last_pos[a] > last_pos[b] {
+                    last_pos[b] = last_pos[a];
+                    changed = true;
+                }
+            }
+        }
+        for &(header_start, latch_end) in &back_edges {
+            for i in 0..n {
+                let in_same_block = block_ranges
+                    .iter()
+                    .any(|&(bs, be)| first_pos[i] >= bs && last_pos[i] <= be);
+                if first_pos[i] <= last_pos[i]
+                    && first_pos[i] <= latch_end
+                    && last_pos[i] >= header_start
+                    && (!in_same_block || first_pos[i] < header_start || last_pos[i] > latch_end)
+                {
+                    if first_pos[i] > header_start {
+                        first_pos[i] = header_start;
+                        changed = true;
+                    }
+                    if last_pos[i] < latch_end {
+                        last_pos[i] = latch_end;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Linear-scan greedy slot assignment per `(size, align)` bucket.
+    let mut order: Vec<usize> = (0..n)
+        .filter(|&i| {
+            owns_slot[i] && nrvo_local != Some(LocalId(i as u32)) && first_pos[i] <= last_pos[i]
+        })
+        .collect();
+    order.sort_by_key(|&i| (first_pos[i], i));
+
+    let mut local_to_group = vec![None; n];
+    // `(size, align) -> Vec<(group_id, end_pos)>`
+    let mut buckets: HashMap<(u32, u8), Vec<(usize, usize)>> = HashMap::new();
+    let mut num_groups = 0usize;
+
+    for i in order {
+        let layout = layouts[i].as_ref().expect("owned slot has layout");
+        let key = (layout.size, layout.align);
+        let bucket = buckets.entry(key).or_default();
+        if let Some(entry) = bucket.iter_mut().find(|(_, end)| *end < first_pos[i]) {
+            entry.1 = last_pos[i];
+            local_to_group[i] = Some(entry.0);
+        } else {
+            let group = num_groups;
+            num_groups += 1;
+            bucket.push((group, last_pos[i]));
+            local_to_group[i] = Some(group);
+        }
+    }
+
+    SlotGroups {
+        local_to_group,
+        num_groups,
+    }
 }
