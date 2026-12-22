@@ -406,3 +406,33 @@ A binding such as `let flag = !false;` gets its type from the initializer. Param
 ## Reading older examples
 
 Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
+
+## Type aliases
+
+`type Name = Type;` introduces another spelling for the same type; it does
+not create a new representation or a new generic specialization. Declarations
+in a scope may refer to aliases declared later in that scope. An inner alias
+can shadow an outer name, but a previously declared alias still uses the names
+from its declaration scope.
+
+```real-lang
+type Number = Int;
+type Bag<T> = Array<T>;
+type Pair<T> = (T, T);
+
+struct Owner<T> {
+    type Item = T;
+    type With<U> = (Item, U);
+    let value: Item;
+}
+
+let numbers: Bag<Number> = [1, 2];
+let pair: Owner<Int>.With<Bool> = (1, true);
+```
+
+Alias parameters are unbounded names; any constraints on the target type
+are checked when the alias is applied. Arguments are explicit when naming an
+alias. An alias whose structure exposes a function type parameter (for example
+`Bag<T>`) can participate in generic argument inference. The compiler does not
+infer arguments by reversing associated type projections. Use the original type
+name in a `new` expression.
