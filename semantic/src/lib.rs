@@ -9,6 +9,7 @@ use syntax::{
 pub mod analyzer;
 pub mod desugar;
 pub mod hoisting_main;
+mod inline;
 pub mod lambda_lift;
 mod ownership;
 
@@ -74,5 +75,6 @@ pub fn semantic_processing(
     let mut type_store =
         hoisting_main::hoist_main(ast, file_id, type_store).map_err(|e| vec![e])?;
     lambda_lift::lambda_lift(ast, file_id, &mut type_store).map_err(|e| vec![e])?;
+    inline::inline_and_prune(ast, &type_store);
     Ok(type_store)
 }

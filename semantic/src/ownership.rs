@@ -1,5 +1,7 @@
 //! Insert deterministic cleanup after desugaring, while lexical scopes and
 //! returns are still explicit. Each local has a distinct symbol after lowering.
+use std::collections::{HashMap, HashSet};
+
 use errors::{Diagnostic, SimpleSpan};
 use symbols::interner::Symbol;
 use syntax::ast::{
@@ -7,6 +9,7 @@ use syntax::ast::{
 };
 use syntax::ty::{BuiltinType, Type, TypeId, TypeKind};
 use syntax::type_provider::{TypeStorage, ValueSemantics};
+use syntax::visit::{AstMut, AstVisit, walk_expr, walk_expr_mut, walk_stmt_mut};
 
 use crate::invalid;
 
@@ -65,6 +68,8 @@ struct Ownership<'a> {
     // Flags are declared once per function even for locals introduced in
     // branch or match arms. Each actual initialization sets its flag live.
     flags: Vec<Stmt>,
+    all_flags: HashSet<Symbol>,
+    used_flags: HashSet<Symbol>,
     // Live only while evaluating a call's arguments. Fixed fields are
     // independent, but a buffer loan blocks operations that can relocate it.
     loans: Vec<(Place, ParamMode)>,
@@ -73,8 +78,128 @@ struct Ownership<'a> {
 pub fn lower(ast: &mut Vec<Stmt>, store: &mut TypeStorage) -> Result<()> {
     let mut pass = Ownership::new(store);
     pass.block(ast)?;
-    ast.splice(..0, pass.flags);
+    strip_unused_flags(ast, pass.flags, &pass.all_flags, &pass.used_flags);
     Ok(())
+}
+
+fn is_unused_flag_assign(expr: &Expr, unused: &HashSet<Symbol>) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::BinOp(op)
+            if matches!(op.op, BinOp::Assign)
+                && matches!(op.lhs.kind, ExprKind::Variable(name) if unused.contains(&name))
+    )
+}
+
+struct StripUnusedFlags<'a> {
+    unused: &'a HashSet<Symbol>,
+}
+
+impl StripUnusedFlags<'_> {
+    fn strip_stmts(&mut self, stmts: &mut Vec<Stmt>) {
+        stmts.retain(|stmt| {
+            !matches!(&stmt.kind, StmtKind::Expr(e) if is_unused_flag_assign(e, self.unused))
+        });
+        for stmt in stmts {
+            self.visit_stmt(stmt);
+        }
+    }
+}
+
+impl AstMut for StripUnusedFlags<'_> {
+    fn visit_stmt(&mut self, stmt: &mut Stmt) {
+        match &mut stmt.kind {
+            // Nested functions already ran strip_unused_flags in lower_function.
+            StmtKind::Fn(_) => {}
+            StmtKind::Block(body) => self.strip_stmts(body),
+            StmtKind::If { cond, body, r#else } => {
+                self.visit_expr(cond);
+                self.strip_stmts(body);
+                self.strip_stmts(r#else);
+            }
+            StmtKind::While(cond, body) => {
+                self.visit_expr(cond);
+                self.strip_stmts(body);
+            }
+            StmtKind::For {
+                init,
+                cond,
+                inc,
+                body,
+            } => {
+                self.visit_stmt(init);
+                self.visit_expr(cond);
+                self.visit_expr(inc);
+                self.strip_stmts(body);
+            }
+            _ => walk_stmt_mut(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &mut Expr) {
+        let unwrap_sequence = match &mut expr.kind {
+            // Closures already ran strip_unused_flags in lower_function.
+            ExprKind::Closure(_) => return,
+            ExprKind::Sequence(effects, value) => {
+                for effect in effects.iter_mut() {
+                    self.visit_expr(effect);
+                }
+                self.visit_expr(value);
+                effects.retain(|effect| !is_unused_flag_assign(effect, self.unused));
+                effects.is_empty()
+            }
+            _ => {
+                walk_expr_mut(self, expr);
+                false
+            }
+        };
+        if unwrap_sequence {
+            let ExprKind::Sequence(_, value) =
+                std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Nil))
+            else {
+                unreachable!()
+            };
+            *expr = *value;
+        }
+    }
+}
+
+fn strip_unused_flags(
+    stmts: &mut Vec<Stmt>,
+    flags: Vec<Stmt>,
+    all_flags: &HashSet<Symbol>,
+    used_flags: &HashSet<Symbol>,
+) {
+    let unused: HashSet<Symbol> = all_flags.difference(used_flags).copied().collect();
+    if !unused.is_empty() {
+        let mut stripper = StripUnusedFlags { unused: &unused };
+        stripper.strip_stmts(stmts);
+    }
+    let kept = flags.into_iter().filter(
+        |stmt| matches!(stmt.kind, StmtKind::VarDecl(name, ..) if used_flags.contains(&name)),
+    );
+    stmts.splice(..0, kept);
+}
+
+struct VarUseCounter {
+    counts: HashMap<Symbol, usize>,
+}
+
+impl AstVisit for VarUseCounter {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let ExprKind::Variable(name) = expr.kind {
+            *self.counts.entry(name).or_insert(0) += 1;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn count_var_uses(expr: &Expr) -> HashMap<Symbol, usize> {
+    let mut counter = VarUseCounter {
+        counts: HashMap::new(),
+    };
+    counter.visit_expr(expr);
+    counter.counts
 }
 
 pub(super) fn closure_cleanup(value: Expr, store: &mut TypeStorage) -> Result<Vec<Stmt>> {
@@ -108,6 +233,8 @@ impl<'a> Ownership<'a> {
             closure_captures: false,
             loops: Vec::new(),
             flags: Vec::new(),
+            all_flags: HashSet::new(),
+            used_flags: HashSet::new(),
             loans: Vec::new(),
         }
     }
@@ -132,6 +259,7 @@ impl<'a> Ownership<'a> {
         let flag = Symbol::intern("ownership_live").fresh();
         let flag_type = self.flag_type(span);
         let value = Expr::new(ExprKind::Literal(Literal::Bool(live)), flag_type, span);
+        self.all_flags.insert(flag);
         self.flags.push(Stmt::new(
             StmtKind::VarDecl(flag, true, flag_type, Some(value)),
             span,
@@ -171,6 +299,7 @@ impl<'a> Ownership<'a> {
         let flag = binding
             .drop_flag
             .ok_or_else(|| invalid(span, "Missing ownership flag"))?;
+        self.used_flags.insert(flag);
         let mut body = vec![];
         self.drop_value(value, &mut body)?;
         let cond = variable(flag, self.flag_type(span), span);
@@ -686,6 +815,7 @@ impl<'a> Ownership<'a> {
                         let flag = b
                             .drop_flag
                             .ok_or_else(|| invalid(span, "Missing ownership flag"))?;
+                        self.used_flags.insert(flag);
                         let nil = self.store.nil(span);
                         let nothing = Expr::new(ExprKind::Literal(Literal::Nil), nil, span);
                         arm.cleanup.push(Expr::new(
@@ -838,11 +968,18 @@ impl<'a> Ownership<'a> {
     }
 
     fn return_value(&mut self, value: &mut Expr) -> Result<()> {
+        let counts = count_var_uses(value);
+        self.return_expr(value, &counts)
+    }
+
+    fn return_expr(&mut self, value: &mut Expr, counts: &HashMap<Symbol, usize>) -> Result<()> {
         // The local will never be read again on this path. Transfer its
         // existing retained reference instead of copying and releasing it.
-        // Borrowed or captured places do not own that reference.
+        // Borrowed or captured places do not own that reference, and a local
+        // mentioned more than once in the return expression must still be copied.
         if let ExprKind::Variable(name) = value.kind
             && self.store.value_semantics(value.ty) == ValueSemantics::Shared
+            && counts.get(&name) == Some(&1)
             && let Some(index) = self.lookup(name)
             && index >= self.captures
             && !self.bindings[index].borrowed
@@ -851,7 +988,21 @@ impl<'a> Ownership<'a> {
             self.bindings[index].state = OwnerState::Moved(value.span);
             return Ok(());
         }
-        self.expr(value, true)
+        match &mut value.kind {
+            ExprKind::Record(fields) => {
+                for (_, field) in fields {
+                    self.return_expr(field, counts)?;
+                }
+                Ok(())
+            }
+            ExprKind::Tuple(items) | ExprKind::Array(items) => {
+                for item in items {
+                    self.return_expr(item, counts)?;
+                }
+                Ok(())
+            }
+            _ => self.expr(value, true),
+        }
     }
 
     // Returns true when no path falls through to the next statement.
@@ -890,7 +1041,12 @@ impl<'a> Ownership<'a> {
         if !returns {
             function.cleanup(function.captures, &mut f.body)?;
         }
-        f.body.splice(..0, function.flags);
+        strip_unused_flags(
+            &mut f.body,
+            function.flags,
+            &function.all_flags,
+            &function.used_flags,
+        );
         if !matches!(return_type.get_kind(self.store), TypeKind::Nil) && !returns {
             return Err(invalid(span, "Missing return on a reachable path"));
         }

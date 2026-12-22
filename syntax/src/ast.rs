@@ -130,6 +130,8 @@ pub enum ExprKind {
     /// A borrowed call argument. Bind the evaluated value until the call
     /// returns, then run its destructor expressions in order.
     Temporary(Box<Expr>, Symbol, Vec<Expr>),
+    /// Post-lowering lexical let-binding emitted by the inliner.
+    Bind(Vec<(Symbol, Expr)>, Box<Expr>),
     Literal(Literal),
     Variable(Symbol),
     FunctionValue(Symbol),
@@ -405,6 +407,12 @@ impl fmt::Display for ExprKind {
             }
             ExprKind::Literal(literal) => write!(f, "{literal}"),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
+            ExprKind::Bind(bindings, body) => {
+                for (name, init) in bindings {
+                    write!(f, "let {name} = {init}; ")?;
+                }
+                write!(f, "{body}")
+            }
             ExprKind::Sequence(effects, value) => {
                 f.write_str("sequence(")?;
                 for effect in effects {

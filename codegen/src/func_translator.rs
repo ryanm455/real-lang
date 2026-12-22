@@ -173,6 +173,22 @@ impl<'a> FunctionTranslator<'a> {
                 }
                 self.translate_expr_into(value, dest)
             }
+            ast::ExprKind::Bind(bindings, body) => {
+                self.value_env.enter_scope();
+                for (name, init) in bindings {
+                    let val = self.translate_expr(init)?;
+                    let layout = self.layouts.value(&init.ty, self.store)?;
+                    let val = if layout.indirect() && !self.can_pass_without_snapshot(init) {
+                        self.snapshot(val, &layout)
+                    } else {
+                        val
+                    };
+                    self.define_local(*name, val);
+                }
+                let result = self.translate_expr_into(body, dest)?;
+                self.value_env.exit_scope();
+                Ok(result)
+            }
             ast::ExprKind::Copy(value) => {
                 let source = self.translate_expr(value)?;
                 let layout = self.layouts.value(&value.ty, self.store)?;
@@ -312,9 +328,9 @@ impl<'a> FunctionTranslator<'a> {
 
     fn produces_fresh_slot(&self, expr: &ast::Expr) -> bool {
         match &expr.kind {
-            ast::ExprKind::Sequence(_, inner) | ast::ExprKind::Temporary(inner, _, _) => {
-                self.produces_fresh_slot(inner)
-            }
+            ast::ExprKind::Sequence(_, inner)
+            | ast::ExprKind::Temporary(inner, _, _)
+            | ast::ExprKind::Bind(_, inner) => self.produces_fresh_slot(inner),
             ast::ExprKind::Copy(_)
             | ast::ExprKind::Record(_)
             | ast::ExprKind::Tuple(_)
@@ -339,6 +355,7 @@ impl<'a> FunctionTranslator<'a> {
             ast::ExprKind::Access(base, _)
             | ast::ExprKind::Sequence(_, base)
             | ast::ExprKind::Temporary(base, _, _) => self.can_pass_without_snapshot(base),
+            ast::ExprKind::Bind(_, body) => self.produces_fresh_slot(body),
             _ => self.produces_fresh_slot(expr),
         }
     }
