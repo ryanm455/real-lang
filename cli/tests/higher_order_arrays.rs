@@ -12,14 +12,14 @@ fn map_filter_and_reduce_preserve_order_and_do_not_visit_empty_arrays() {
         fn never_filter(n: Int) -> Bool { print("unexpected"); ret true; }
         fn never_reduce(acc: Int, n: Int) -> Int { print("unexpected"); ret n; }
         let items = [4, 1, 3];
-        let matching = filter(map(items, double), large);
+        let matching = items.map(double).filter(large);
         print(matching[0]);
         print(matching[1]);
-        print(reduce(matching, 1, sum));
+        print(matching.reduce(1, sum));
         let empty: Array<Int> = [];
-        print(map(empty, never).len());
-        print(filter(empty, never_filter).len());
-        print(reduce(empty, 9, never_reduce));
+        print(empty.map(never).len());
+        print(empty.filter(never_filter).len());
+        print(empty.reduce(9, never_reduce));
         "#,
         "8\n6\n15\n0\n0\n9\n",
     );
@@ -34,17 +34,15 @@ fn map_and_reduce_borrow_move_only_input_and_clean_up_across_early_returns() {
             let n: Int;
             pub fn drop(self: Self) { print("drop \(self.n)"); }
         }
-        fn read(x: Resource) -> Int {
-            if x.n > 2 { ret x.n; }
-            ret 0;
-        }
-        fn sum(n: Int, x: Resource) -> Int { ret n + x.n; }
         fn run() -> Int {
             let resources = [new Resource { n: 1 }, new Resource { n: 3 }];
-            let mapped = map(resources, read);
+            let mapped = resources.map(fn(x) {
+                if x.n > 2 { ret x.n; }
+                ret 0;
+            });
             print(mapped[0]);
             print(mapped[1]);
-            ret reduce(resources, 5, sum);
+            ret resources.reduce(5, fn(n, x) { ret n + x.n; });
         }
         print(run());
         "#,
@@ -62,9 +60,9 @@ fn filter_requires_copyable_retained_elements() {
         }
         fn keep(x: Resource) -> Bool { ret true; }
         let resources = [new Resource { n: 1 }];
-        let rejected = filter(resources, keep);
+        let rejected = resources.filter(keep);
         "#,
-        "Copyable",
+        "Field not found in struct Array<Resource>: filter",
     );
 }
 
@@ -75,12 +73,42 @@ fn captured_callbacks_work_through_all_three_higher_order_operations() {
         r#"
         fn run(multiplier: Int) -> Int {
             let numbers = [1, 2, 3];
-            let weighted = map(numbers, fn(value: Int) -> Int { ret value * multiplier; });
-            let selected = filter(weighted, fn(value: Int) -> Bool { ret value > multiplier; });
-            ret reduce(selected, 0, fn(acc: Int, value: Int) -> Int { ret acc + value; });
+            let weighted = numbers.map(fn(value) { ret value * multiplier; });
+            let selected = weighted.filter(fn(value) { ret value > multiplier; });
+            ret selected.reduce(0, fn(acc, value) { ret acc + value; });
         }
         print(run(4));
         "#,
         "20\n",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn map_infers_a_different_result_and_honours_expected_and_explicit_types() {
+    common::assert_stdout(
+        r#"
+        let numbers = [4, 7];
+        let descriptions = numbers.map(fn(n) { ret "n=\(n)"; });
+        print(descriptions[1]);
+        let padded: Array<Array<Int>> = numbers.map(fn(n) { ret []; });
+        let explicit = numbers.map::<Array<Int>>(fn(n) { ret []; });
+        print(padded[0].len() + explicit[0].len());
+        "#,
+        "n=7\n0\n",
+    );
+}
+
+#[test]
+fn inferred_result_rejects_incompatible_return_paths() {
+    common::assert_error(
+        r#"
+        let values = [1];
+        let mismatch = values.map(fn(n) {
+            if n > 0 { ret "text"; }
+            ret n;
+        });
+        "#,
+        "Invalid return type",
     );
 }

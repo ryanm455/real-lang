@@ -151,3 +151,57 @@ fn capture_buffers_release_exactly_once_on_early_return_and_temporary_calls() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn captures_used_only_in_else_and_local_helpers_are_preserved() {
+    common::assert_stdout(
+        r#"
+        fn make(value: Int) -> fn(Bool) -> Int {
+            ret fn(flag) {
+                if flag { ret 0; }
+                else { ret value; }
+            };
+        }
+        fn make_with_helper(value: Int) -> fn() -> Int {
+            ret fn() {
+                fn helper() -> Int { ret value + 1; }
+                ret helper();
+            };
+        }
+        let callback = make(42);
+        print("\(callback(true))");
+        print("\(callback(false))");
+        print("\(make_with_helper(8)())");
+        "#,
+        "0\n42\n9\n",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn returned_closures_can_capture_their_match_arm_payload() {
+    common::assert_stdout(
+        r#"
+        fn make(v: Int?) -> fn() -> Int {
+            ret match v {
+                some(n) => fn() -> Int { ret n; },
+                none => fn() -> Int { ret 0; }
+            };
+        }
+        fn take(v: String?) -> fn() -> String {
+            ret match consuming v {
+                some(text) => fn() -> String { ret text; },
+                none => fn() -> String { ret "empty"; }
+            };
+        }
+        let captured = make(Optional.some(17));
+        let empty = make(Optional.none());
+        print("\(captured())");
+        print("\(empty())");
+        let saved = take(Optional.some("owned"));
+        print(saved());
+        "#,
+        "17\n0\nowned\n",
+    );
+}

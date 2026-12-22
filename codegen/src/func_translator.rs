@@ -1,6 +1,7 @@
 mod buffers;
 mod closures;
 mod enums;
+mod io;
 mod numeric;
 use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
@@ -392,6 +393,9 @@ impl<'a> FunctionTranslator<'a> {
                 }
             };
 
+            if func_name.as_str().starts_with("Builtin_io_") {
+                return self.io_builtin(func_name.as_str(), &arg_values, callee.span);
+            }
             if let Some(value) = self.translate_numeric_builtin(func_name.as_str(), &arg_values) {
                 return Ok(value);
             }

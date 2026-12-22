@@ -541,6 +541,22 @@ non-cryptographic collection hashes.
   shifts the dense entries and rebuilds the bucket table to preserve
   order and keep colliding keys reachable.
 
+## Console input and text files
+
+`readLine() -> Result<String?, IOError>` reads one line of UTF-8 from standard input. A newline is not part of the returned text: it removes the trailing LF and an adjacent CR, if present. A blank line is `ok(some(""))`, end-of-file before any bytes is `ok(none())`, and a final line without a newline is still returned. Malformed UTF-8 returns `err(invalidUtf8)` after consuming that line; the next call can read the following line. See [the native example](examples/io.rl).
+
+`File.openRead(path)` opens an existing file, while `File.openWrite(path)` creates or truncates it. Open returns `Result<File, IOError>`. Paths are UTF-8 strings passed to the native filesystem; a path containing NUL is rejected rather than silently shortened. The handle is move-only and its storage cannot be accessed from user code.
+
+These methods require a mutable binding because they change the open stream:
+
+| Operation | Result |
+| --- | --- |
+| `file.readText()` | Remaining file contents as a valid UTF-8 `String`, or a read or encoding error. A file at EOF returns the empty string. |
+| `file.writeText(text)` | Number of UTF-8 bytes accepted by the stream, or a write error. This is buffered; a failed operation can leave a partial write. |
+| `file.close()` | `Result<FileClosed, IOError>`, reporting a flush or close error. The handle is closed even on failure and must not be reused. |
+
+`IOError` cases are `invalidPath`, `openFailed`, `closed`, `wrongMode`, `readFailed`, `writeFailed`, `closeFailed` and `invalidUtf8`. Opening, reading or writing can fail without trapping. A still-open file is closed at scope exit, including an early return; this cleanup cannot report a flush error, so call `close()` explicitly when that can affect correctness. This is a synchronous text API; binary reads, appended writes, seeking and filesystem durability guarantees are outside it.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.
@@ -578,23 +594,26 @@ alias. An alias whose structure exposes a function type parameter (for example
 `Bag<T>`) can participate in generic argument inference. The compiler does not
 infer arguments by reversing associated type projections. Use the original type
 name in a `new` expression.
-## Higher-order Array functions
+## Higher-order Array methods
 
-`map(values, transform)` returns a new array in input order.
-`filter(values, predicate)` yields the retained values in that same order;
-it requires `Copyable` because those values are copied into the result.
-`reduce(values, initial, combine)` combines left to right and returns the
+`values.map(transform)` returns a new array in input order, and its element
+type can differ from the original array's.
+`values.filter(predicate)` yields the retained values in that same order;
+it is available for `Copyable` elements because it copies them into the result.
+`values.reduce(initial, combine)` combines left to right and returns the
 initial value unchanged if the input is empty. The initial value is consumed.
 
 Callbacks borrow their inputs. `map` and `reduce` can traverse a borrowed
 array of move-only elements as long as the callbacks do not move them.
-None of the callbacks runs for empty input.
+None of the callbacks runs for empty input. A named function or a `fn`
+expression can be used as a callback.
 
 ```real-lang
-fn twice(n: Int) -> Int { ret n * 2; }
-fn total(acc: Int, n: Int) -> Int { ret acc + n; }
-let doubled = map([1, 2, 3], twice);
-print(reduce(doubled, 0, total));
+let values = [1, 2, 3];
+let doubled = values.map(fn(value) { ret value * 2; });
+let large = doubled.filter(fn(value) { ret value > 2; });
+let total = large.reduce(0, fn(acc, value) { ret acc + value; });
+print(total);
 ```
 
 ## Function values
@@ -615,8 +634,10 @@ Capturing local functions are currently callable by name only. This initial
 callable ABI does not erase mutable or consuming argument modes into a
 borrowed-parameter type.
 
-An anonymous closure uses the same callable type. When the expected type is
-known, the compiler supplies omitted parameter and result annotations.
+An anonymous closure uses the same callable type. When argument and result
+types are known from context, the compiler supplies omitted annotations.
+If the result is not known, it is inferred from the first return and later
+returns must match; a closure with no return produces `Nil`.
 
 ```real-lang
 fn incrementBy(amount: Int) -> fn(Int) -> Int {
