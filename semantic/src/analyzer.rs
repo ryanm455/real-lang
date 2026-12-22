@@ -1465,7 +1465,7 @@ impl Analyzer {
             );
             return;
         }
-        if expr.span.file_id == self.file_id
+        if !self.type_store.is_stdlib_file(expr.span.file_id)
             && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
             && matches!(
                 (def.borrow().name.as_str(), field_name.as_str()),
@@ -1484,7 +1484,7 @@ impl Analyzer {
             && let Some(element) = self.type_store.array_element(def.borrow().name)
         {
             if matches!(field_name.as_str(), "storage" | "count" | "reserved")
-                && expr.span.file_id == self.file_id
+                && !self.type_store.is_stdlib_file(expr.span.file_id)
             {
                 self.report_error_and_set_invalid(
                     SemanticError::InvalidAccessExpression {
@@ -1510,7 +1510,7 @@ impl Analyzer {
                 );
                 return;
             }
-            if expr.span.file_id == self.file_id
+            if !self.type_store.is_stdlib_file(expr.span.file_id)
                 && matches!(field_name.as_str(), "clone" | "push")
                 && !self.type_store.is_copyable(element)
             {
@@ -1724,7 +1724,9 @@ impl Analyzer {
                 span,
             )
         };
-        if matches!(inst.name.as_str(), "Int" | "Bool") && span.file_id == self.file_id {
+        if matches!(inst.name.as_str(), "Int" | "Bool")
+            && !self.type_store.is_stdlib_file(span.file_id)
+        {
             return Err(Located::new(
                 SemanticError::InvalidOperation {
                     message: format!("Use a literal to initialize {}", inst.name),
@@ -1732,7 +1734,7 @@ impl Analyzer {
                 span,
             ));
         }
-        if inst.name.as_str() == "String" && span.file_id == self.file_id {
+        if inst.name.as_str() == "String" && !self.type_store.is_stdlib_file(span.file_id) {
             return Err(Located::new(
                 SemanticError::InvalidOperation {
                     message: "Use a string literal to initialize String".into(),
@@ -1740,7 +1742,7 @@ impl Analyzer {
                 span,
             ));
         }
-        if inst.name.as_str() == "Array" && span.file_id == self.file_id {
+        if inst.name.as_str() == "Array" && !self.type_store.is_stdlib_file(span.file_id) {
             return Err(Located::new(
                 SemanticError::InvalidOperation {
                     message: "Use an array literal to initialize Array".into(),
@@ -1924,6 +1926,7 @@ impl Analyzer {
 
         let new_name = self.specialized_name(name, generic_args);
         let new_uncompiled_struct = UncompiledCompositeType {
+            is_pub: template.is_pub,
             cases: template.cases.clone(),
             name: new_name,
             generic_params: None, // It's a concrete type now
