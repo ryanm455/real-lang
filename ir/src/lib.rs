@@ -562,4 +562,449 @@ mod tests {
                 .any(|i| matches!(i, Inst::CopyValue { .. } | Inst::DropClosure { .. }))
         );
     }
+
+    #[test]
+    fn promote_main_globals_promotes_only_main_locals_and_clears_safe_snapshots() {
+        let span = dummy_span();
+        let mut store = TypeStorage::new();
+        let i64_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
+        let nil_ty = store.nil(span);
+
+        let local_g = Symbol::intern("g_local");
+        let shared_g = Symbol::intern("g_shared");
+        let uninit_g = Symbol::intern("g_uninit");
+
+        let helper = Function {
+            prototype: make_proto(
+                "helper",
+                vec![Param {
+                    name: Symbol::intern("x"),
+                    ty: i64_ty,
+                    mode: ParamMode::Borrow,
+                }],
+                i64_ty,
+            ),
+            params: vec![LocalId(0)],
+            locals: vec![
+                LocalDecl {
+                    name: Symbol::intern("x"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: Some(ParamMode::Borrow),
+                },
+                LocalDecl {
+                    name: Symbol::intern("res"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+            ],
+            blocks: vec![Block {
+                insts: vec![Inst::Intrinsic {
+                    dst: Some(LocalId(1)),
+                    op: Intrinsic::IntAdd,
+                    args: vec![
+                        Operand::Local(LocalId(0)),
+                        Operand::Global(shared_g, i64_ty),
+                    ],
+                    ret_ty: i64_ty,
+                    span,
+                }],
+                term: Terminator::Return(Some(Operand::Local(LocalId(1)))),
+            }],
+            is_stdlib: false,
+        };
+
+        let mut_callee = Function {
+            prototype: make_proto(
+                "take_both",
+                vec![
+                    Param {
+                        name: Symbol::intern("a"),
+                        ty: i64_ty,
+                        mode: ParamMode::Borrow,
+                    },
+                    Param {
+                        name: Symbol::intern("b"),
+                        ty: i64_ty,
+                        mode: ParamMode::Mutate,
+                    },
+                ],
+                nil_ty,
+            ),
+            params: vec![LocalId(0), LocalId(1)],
+            locals: vec![
+                LocalDecl {
+                    name: Symbol::intern("a"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: Some(ParamMode::Borrow),
+                },
+                LocalDecl {
+                    name: Symbol::intern("b"),
+                    ty: i64_ty,
+                    mutable: true,
+                    param_mode: Some(ParamMode::Mutate),
+                },
+            ],
+            blocks: vec![Block {
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+            is_stdlib: false,
+        };
+
+        let main_fn = Function {
+            prototype: make_proto("main", vec![], i64_ty),
+            params: vec![],
+            locals: vec![LocalDecl {
+                name: Symbol::intern("r"),
+                ty: i64_ty,
+                mutable: false,
+                param_mode: None,
+            }],
+            blocks: vec![Block {
+                insts: vec![
+                    Inst::WritePlace {
+                        dst: Place::global(local_g, i64_ty, span),
+                        src: Operand::Const(Literal::Int(10), i64_ty),
+                    },
+                    Inst::WritePlace {
+                        dst: Place::global(shared_g, i64_ty, span),
+                        src: Operand::Const(Literal::Int(20), i64_ty),
+                    },
+                    // Safe snapshot: g_local is NOT passed as CallArg::Mut here.
+                    Inst::Call {
+                        dst: Some(LocalId(0)),
+                        callee: Symbol::intern("helper"),
+                        args: vec![CallArg::Val {
+                            op: Operand::Global(local_g, i64_ty),
+                            snapshot: true,
+                        }],
+                        ret_ty: i64_ty,
+                        span,
+                    },
+                    // Conflicting snapshot: g_local IS passed as CallArg::Mut -> keep snapshot = true.
+                    Inst::Call {
+                        dst: None,
+                        callee: Symbol::intern("take_both"),
+                        args: vec![
+                            CallArg::Val {
+                                op: Operand::Global(local_g, i64_ty),
+                                snapshot: true,
+                            },
+                            CallArg::Mut(Place::global(local_g, i64_ty, span)),
+                        ],
+                        ret_ty: nil_ty,
+                        span,
+                    },
+                    // Read uninit_g before write -> must NOT be promoted.
+                    Inst::Assign {
+                        dst: LocalId(0),
+                        src: Operand::Global(uninit_g, i64_ty),
+                        snapshot: false,
+                    },
+                    Inst::WritePlace {
+                        dst: Place::global(uninit_g, i64_ty, span),
+                        src: Operand::Const(Literal::Int(1), i64_ty),
+                    },
+                ],
+                term: Terminator::Return(Some(Operand::Global(local_g, i64_ty))),
+            }],
+            is_stdlib: false,
+        };
+
+        let mut program = Program {
+            globals: vec![(local_g, i64_ty), (shared_g, i64_ty), (uninit_g, i64_ty)],
+            prototypes: vec![],
+            functions: vec![helper, mut_callee, main_fn],
+            file_id: span.file_id,
+            store,
+        };
+
+        assert!(opt::const_fold::promote_main_globals(&mut program));
+        verify_program(&program).unwrap();
+
+        let remaining: Vec<&str> = program.globals.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(remaining, vec!["g_shared", "g_uninit"]);
+
+        let main = program
+            .functions
+            .iter()
+            .find(|f| f.prototype.name.as_str() == "main")
+            .unwrap();
+        let promoted_id = LocalId(1);
+        assert!(matches!(
+            main.blocks[0].term,
+            Terminator::Return(Some(Operand::Local(id))) if id == promoted_id
+        ));
+        assert!(matches!(
+            &main.blocks[0].insts[2],
+            Inst::Call { args, .. }
+                if matches!(args.as_slice(), [CallArg::Val { op: Operand::Local(id), snapshot: false }] if *id == promoted_id)
+        ));
+        assert!(matches!(
+            &main.blocks[0].insts[3],
+            Inst::Call { args, .. }
+                if matches!(
+                    args.as_slice(),
+                    [
+                        CallArg::Val { op: Operand::Local(id), snapshot: true },
+                        CallArg::Mut(Place { root: PlaceRoot::Local(mid), .. })
+                    ] if *id == promoted_id && *mid == promoted_id
+                )
+        ));
+    }
+
+    #[test]
+    fn copy_prop_licm_and_alias_bce_eliminate_loop_load_check() {
+        let span = dummy_span();
+        let mut store = TypeStorage::new();
+        let i64_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
+        let bool_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+        let ptr_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::RawPointer)), span);
+        let count_sym = Symbol::intern("count");
+        let data_sym = Symbol::intern("data");
+        let arr_cid = store.add_composite(syntax::ty::CompositeType {
+            name: Symbol::intern("Arr"),
+            template: None,
+            fields: vec![(count_sym, i64_ty, false), (data_sym, ptr_ty, false)],
+            cases: vec![],
+            methods: vec![],
+            types: std::collections::HashMap::new(),
+            conformances: vec![],
+        });
+        let arr_id = store.add(TypeKind::Composite(arr_cid));
+        let arr_ty = Type::new(arr_id, span);
+
+        // bb0: i = 0; jmp bb1
+        // bb1 (header):
+        //   arr_copy = arr
+        //   len_hdr = arr_copy.count     (forwarded to arr.count, hoisted to preheader by LICM!)
+        //   cond = i < len_hdr
+        //   br cond ? bb2 : bb3
+        // bb2 (body):
+        //   arr_body = arr
+        //   len_body = arr_body.count    (forwarded to arr.count, hoisted & matched against len_hdr!)
+        //   data_ptr = arr_body.data
+        //   elem = BufferOp::Load(data_ptr, i, len_body)  [checked: true -> false!]
+        //   i_alias = i
+        //   next = i_alias + 1           (alias-aware induction step!)
+        //   i = next
+        //   jmp bb1
+        // bb3: ret elem
+        let func = Function {
+            prototype: make_proto(
+                "main",
+                vec![Param {
+                    name: Symbol::intern("arr"),
+                    ty: arr_ty,
+                    mode: ParamMode::Borrow,
+                }],
+                i64_ty,
+            ),
+            params: vec![LocalId(0)],
+            locals: vec![
+                LocalDecl {
+                    name: Symbol::intern("arr"),
+                    ty: arr_ty,
+                    mutable: false,
+                    param_mode: Some(ParamMode::Borrow),
+                },
+                LocalDecl {
+                    name: Symbol::intern("i"),
+                    ty: i64_ty,
+                    mutable: true,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("arr_copy"),
+                    ty: arr_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("len_hdr"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("cond"),
+                    ty: bool_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("arr_body"),
+                    ty: arr_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("len_body"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("data_ptr"),
+                    ty: ptr_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("elem"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("i_alias"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+                LocalDecl {
+                    name: Symbol::intern("next"),
+                    ty: i64_ty,
+                    mutable: false,
+                    param_mode: None,
+                },
+            ],
+            blocks: vec![
+                Block {
+                    insts: vec![Inst::WritePlace {
+                        dst: Place::local(LocalId(1), i64_ty, span),
+                        src: Operand::Const(Literal::Int(0), i64_ty),
+                    }],
+                    term: Terminator::Jump(BlockId(1)),
+                },
+                Block {
+                    insts: vec![
+                        Inst::Assign {
+                            dst: LocalId(2),
+                            src: Operand::Local(LocalId(0)),
+                            snapshot: false,
+                        },
+                        Inst::ReadPlace {
+                            dst: LocalId(3),
+                            src: Place {
+                                root: PlaceRoot::Local(LocalId(2)),
+                                fields: vec![(count_sym, i64_ty)],
+                                ty: i64_ty,
+                                span,
+                            },
+                            snapshot: false,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(4)),
+                            op: Intrinsic::IntLt,
+                            args: vec![Operand::Local(LocalId(1)), Operand::Local(LocalId(3))],
+                            ret_ty: bool_ty,
+                            span,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: Operand::Local(LocalId(4)),
+                        then_bb: BlockId(2),
+                        else_bb: BlockId(3),
+                    },
+                },
+                Block {
+                    insts: vec![
+                        Inst::Assign {
+                            dst: LocalId(5),
+                            src: Operand::Local(LocalId(0)),
+                            snapshot: false,
+                        },
+                        Inst::ReadPlace {
+                            dst: LocalId(6),
+                            src: Place {
+                                root: PlaceRoot::Local(LocalId(5)),
+                                fields: vec![(count_sym, i64_ty)],
+                                ty: i64_ty,
+                                span,
+                            },
+                            snapshot: false,
+                        },
+                        Inst::ReadPlace {
+                            dst: LocalId(7),
+                            src: Place {
+                                root: PlaceRoot::Local(LocalId(5)),
+                                fields: vec![(data_sym, ptr_ty)],
+                                ty: ptr_ty,
+                                span,
+                            },
+                            snapshot: false,
+                        },
+                        Inst::BufferOp {
+                            dst: Some(LocalId(8)),
+                            op: BufferOp::Load,
+                            elem_ty: i64_ty,
+                            args: vec![
+                                Operand::Local(LocalId(7)),
+                                Operand::Local(LocalId(1)),
+                                Operand::Local(LocalId(6)),
+                            ],
+                            checked: true,
+                            span,
+                        },
+                        Inst::Assign {
+                            dst: LocalId(9),
+                            src: Operand::Local(LocalId(1)),
+                            snapshot: false,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(LocalId(10)),
+                            op: Intrinsic::IntAdd,
+                            args: vec![
+                                Operand::Local(LocalId(9)),
+                                Operand::Const(Literal::Int(1), i64_ty),
+                            ],
+                            ret_ty: i64_ty,
+                            span,
+                        },
+                        Inst::Assign {
+                            dst: LocalId(1),
+                            src: Operand::Local(LocalId(10)),
+                            snapshot: false,
+                        },
+                    ],
+                    term: Terminator::Jump(BlockId(1)),
+                },
+                Block {
+                    insts: vec![],
+                    term: Terminator::Return(Some(Operand::Local(LocalId(8)))),
+                },
+            ],
+            is_stdlib: false,
+        };
+
+        let mut program = Program {
+            globals: vec![],
+            prototypes: vec![],
+            functions: vec![func],
+            file_id: span.file_id,
+            store,
+        };
+
+        opt::optimize(&mut program, OptLevel::Speed);
+        verify_program(&program).unwrap();
+
+        let loads: Vec<bool> = program.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|inst| match inst {
+                Inst::BufferOp {
+                    op: BufferOp::Load,
+                    checked,
+                    ..
+                } => Some(*checked),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, vec![false]);
+    }
 }

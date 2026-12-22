@@ -14,6 +14,7 @@ pub fn run(program: &mut Program) {
         for _ in 0..4 {
             let mut changed = false;
             changed |= fold_and_propagate(func, &program.store);
+            changed |= propagate_block_copies(func, &program.store);
             changed |= simplify_cfg(func);
             changed |= eliminate_dead_insts(func);
             if !changed {
@@ -21,6 +22,174 @@ pub fn run(program: &mut Program) {
             }
         }
     }
+}
+
+/// Promote globals used only inside `main` whose full initialization dominates every
+/// read into locals of `main`.
+pub fn promote_main_globals(program: &mut Program) -> bool {
+    if program.globals.is_empty() {
+        return false;
+    }
+    let Some(main_idx) = program
+        .functions
+        .iter()
+        .position(|f| f.prototype.name.as_str() == "main")
+    else {
+        return false;
+    };
+    if program.functions[main_idx].blocks.is_empty() {
+        return false;
+    }
+
+    let mut shared_globals: HashSet<symbols::interner::Symbol> = HashSet::new();
+    for (idx, func) in program.functions.iter().enumerate() {
+        if idx == main_idx {
+            continue;
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_operand(|op| {
+                    if let Operand::Global(name, _) = op {
+                        shared_globals.insert(*name);
+                    }
+                });
+                inst.for_each_place(|place, _| {
+                    if let PlaceRoot::Global(name, _) = place.root {
+                        shared_globals.insert(name);
+                    }
+                });
+            }
+            bb.term.for_each_operand(|op| {
+                if let Operand::Global(name, _) = op {
+                    shared_globals.insert(*name);
+                }
+            });
+        }
+    }
+
+    let preds = cfg::predecessors(&program.functions[main_idx]);
+    let doms = cfg::dominators(&program.functions[main_idx], &preds);
+    let mut full_writes: HashMap<symbols::interner::Symbol, Vec<(usize, usize)>> = HashMap::new();
+    let mut uses: HashMap<symbols::interner::Symbol, Vec<(usize, usize)>> = HashMap::new();
+
+    for (bb_idx, bb) in program.functions[main_idx].blocks.iter().enumerate() {
+        for (inst_idx, inst) in bb.insts.iter().enumerate() {
+            inst.for_each_operand(|op| {
+                if let Operand::Global(name, _) = op {
+                    uses.entry(*name).or_default().push((bb_idx, inst_idx));
+                }
+            });
+            inst.for_each_place(|place, is_mut| {
+                if let PlaceRoot::Global(name, _) = place.root {
+                    let is_full_write = matches!(inst, Inst::WritePlace { .. })
+                        && is_mut
+                        && place.fields.is_empty();
+                    if is_full_write {
+                        full_writes
+                            .entry(name)
+                            .or_default()
+                            .push((bb_idx, inst_idx));
+                    } else {
+                        uses.entry(name).or_default().push((bb_idx, inst_idx));
+                    }
+                }
+            });
+        }
+        bb.term.for_each_operand(|op| {
+            if let Operand::Global(name, _) = op {
+                uses.entry(*name).or_default().push((bb_idx, usize::MAX));
+            }
+        });
+    }
+
+    let init_dominates_uses = |name: symbols::interner::Symbol| -> bool {
+        let Some(defs) = full_writes.get(&name) else {
+            return false;
+        };
+        let Some(read_list) = uses.get(&name) else {
+            return true;
+        };
+        defs.iter().any(|&(def_bb, def_pos)| {
+            read_list.iter().all(|&(use_bb, use_pos)| {
+                (use_bb == def_bb && use_pos > def_pos)
+                    || (use_bb != def_bb && cfg::dominates(&doms, def_bb, use_bb))
+            })
+        })
+    };
+
+    let main_fn = &mut program.functions[main_idx];
+    let mut promoted: HashMap<symbols::interner::Symbol, LocalId> = HashMap::new();
+    let mut promoted_locals: HashSet<LocalId> = HashSet::new();
+    program.globals.retain(|&(name, ty)| {
+        if !shared_globals.contains(&name) && init_dominates_uses(name) {
+            let id = LocalId(main_fn.locals.len() as u32);
+            main_fn.locals.push(LocalDecl {
+                name,
+                ty,
+                mutable: true,
+                param_mode: None,
+            });
+            promoted.insert(name, id);
+            promoted_locals.insert(id);
+            false
+        } else {
+            true
+        }
+    });
+
+    if promoted.is_empty() {
+        return false;
+    }
+
+    let rewrite_op = |op: &mut Operand| {
+        if let Operand::Global(name, _) = *op
+            && let Some(&id) = promoted.get(&name)
+        {
+            *op = Operand::Local(id);
+        }
+    };
+    let rewrite_place = |place: &mut Place| {
+        if let PlaceRoot::Global(name, _) = place.root
+            && let Some(&id) = promoted.get(&name)
+        {
+            place.root = PlaceRoot::Local(id);
+        }
+    };
+
+    for bb in &mut main_fn.blocks {
+        for inst in &mut bb.insts {
+            inst.for_each_operand_mut(rewrite_op);
+            inst.for_each_place_mut(|place, _| rewrite_place(place));
+
+            if let Inst::Call { args, .. } | Inst::CallIndirect { args, .. } = inst {
+                let mut_locals: HashSet<LocalId> = args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        CallArg::Mut(place) => match place.root {
+                            PlaceRoot::Local(m) => Some(m),
+                            PlaceRoot::Global(..) => None,
+                        },
+                        CallArg::Val { .. } => None,
+                    })
+                    .collect();
+                for arg in args {
+                    if let CallArg::Val {
+                        op: Operand::Local(id),
+                        snapshot,
+                    } = arg
+                        && *snapshot
+                        && promoted_locals.contains(id)
+                        && !mut_locals.contains(id)
+                    {
+                        *snapshot = false;
+                    }
+                }
+            }
+        }
+        bb.term.for_each_operand_mut(rewrite_op);
+    }
+
+    true
 }
 
 fn is_primitive_scalar(ty: Type, store: &TypeStorage) -> bool {
@@ -365,6 +534,97 @@ fn fold_and_propagate(func: &mut Function, store: &TypeStorage) -> bool {
             }
             _ => {}
         }
+    }
+
+    changed
+}
+
+fn resolve_copy(mut id: LocalId, copies: &HashMap<LocalId, LocalId>) -> LocalId {
+    let mut visited = None::<HashSet<LocalId>>;
+    while let Some(&next) = copies.get(&id) {
+        if next == id || !visited.get_or_insert_with(HashSet::new).insert(id) {
+            break;
+        }
+        id = next;
+    }
+    id
+}
+
+fn propagate_block_copies(func: &mut Function, store: &TypeStorage) -> bool {
+    let mut changed = false;
+    let locals = &func.locals;
+
+    for block in &mut func.blocks {
+        let mut copies: HashMap<LocalId, LocalId> = HashMap::new();
+        let mut consts: HashMap<LocalId, Literal> = HashMap::new();
+
+        for inst in &mut block.insts {
+            // Forward read-only Place roots (never WritePlace.dst or CallArg::Mut).
+            if let Inst::ReadPlace { src, .. } = inst
+                && let PlaceRoot::Local(id) = src.root
+            {
+                let target = resolve_copy(id, &copies);
+                if target != id {
+                    src.root = PlaceRoot::Local(target);
+                    changed = true;
+                }
+            }
+
+            inst.for_each_operand_mut(|op| {
+                if let Operand::Local(id) = *op {
+                    let target = resolve_copy(id, &copies);
+                    if let Some(lit) = consts.get(&target)
+                        && is_scalar_type(locals[id.index()].ty, store)
+                    {
+                        *op = Operand::Const(lit.clone(), locals[id.index()].ty);
+                        changed = true;
+                    } else if target != id {
+                        *op = Operand::Local(target);
+                        changed = true;
+                    }
+                }
+            });
+
+            inst.for_each_mutated_root(|root| {
+                if let PlaceRoot::Local(m) = root {
+                    copies.retain(|k, v| k != m && v != m);
+                    consts.remove(m);
+                }
+            });
+
+            match inst {
+                Inst::Assign {
+                    dst,
+                    src: Operand::Local(src),
+                    snapshot: false,
+                } if *dst != *src => {
+                    copies.insert(*dst, *src);
+                }
+                Inst::Assign {
+                    dst,
+                    src: Operand::Const(lit, _),
+                    snapshot: false,
+                } => {
+                    consts.insert(*dst, lit.clone());
+                }
+                _ => {}
+            }
+        }
+
+        block.term.for_each_operand_mut(|op| {
+            if let Operand::Local(id) = *op {
+                let target = resolve_copy(id, &copies);
+                if let Some(lit) = consts.get(&target)
+                    && is_scalar_type(locals[id.index()].ty, store)
+                {
+                    *op = Operand::Const(lit.clone(), locals[id.index()].ty);
+                    changed = true;
+                } else if target != id {
+                    *op = Operand::Local(target);
+                    changed = true;
+                }
+            }
+        });
     }
 
     changed

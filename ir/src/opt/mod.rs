@@ -47,6 +47,11 @@ impl std::fmt::Display for OptLevel {
 
 /// Run the mid-end optimization pipeline on `program`.
 pub fn optimize(program: &mut Program, level: OptLevel) {
+    // Promote `Linkage::Local` globals used only inside `main` into locals before folding/analysis.
+    if level.is_optimized() {
+        const_fold::promote_main_globals(program);
+    }
+
     // Pass 1: initial constant folding (`needsDrop`, `sizeOf`, constant branches, dead blocks).
     const_fold::run(program);
 

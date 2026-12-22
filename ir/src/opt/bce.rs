@@ -57,14 +57,24 @@ fn eliminate_counted_loop_checks(func: &mut Function) -> bool {
     let mut known_nonneg_init: HashMap<LocalId, HashSet<usize>> = HashMap::new();
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for inst in &bb.insts {
-            if let Inst::Assign {
-                dst,
-                src: Operand::Const(Literal::Int(v), _),
-                ..
-            } = inst
-                && *v >= 0
-            {
-                known_nonneg_init.entry(*dst).or_default().insert(bb_idx);
+            match inst {
+                Inst::Assign {
+                    dst,
+                    src: Operand::Const(Literal::Int(v), _),
+                    ..
+                } if *v >= 0 => {
+                    known_nonneg_init.entry(*dst).or_default().insert(bb_idx);
+                }
+                Inst::WritePlace {
+                    dst,
+                    src: Operand::Const(Literal::Int(v), _),
+                } if dst.fields.is_empty()
+                    && *v >= 0
+                    && let PlaceRoot::Local(id) = dst.root =>
+                {
+                    known_nonneg_init.entry(id).or_default().insert(bb_idx);
+                }
+                _ => {}
             }
         }
     }
@@ -248,35 +258,38 @@ fn verify_loop_invariants(
 
     for &bb_idx in loop_blocks {
         let mut idx_plus_one: HashSet<LocalId> = HashSet::new();
+        let mut idx_aliases: HashSet<LocalId> = HashSet::from([idx_local]);
 
         for inst in &func.blocks[bb_idx].insts {
             if inst_mutates(inst, limit_root) {
                 return false;
             }
-            if let Inst::Intrinsic {
-                dst: Some(dst),
-                op: Intrinsic::IntAdd,
-                args,
-                ..
-            } = inst
-            {
-                let is_step = matches!(
-                    args.as_slice(),
-                    [Operand::Local(a), Operand::Const(Literal::Int(1), _)] if *a == idx_local
-                ) || matches!(
-                    args.as_slice(),
-                    [Operand::Const(Literal::Int(1), _), Operand::Local(a)] if *a == idx_local
-                );
-                if is_step {
-                    idx_plus_one.insert(*dst);
+            let step_dst = match inst {
+                Inst::Intrinsic {
+                    dst: Some(dst),
+                    op: Intrinsic::IntAdd,
+                    args,
+                    ..
+                } => {
+                    let is_step = matches!(
+                        args.as_slice(),
+                        [Operand::Local(a), Operand::Const(Literal::Int(1), _)] if idx_aliases.contains(a)
+                    ) || matches!(
+                        args.as_slice(),
+                        [Operand::Const(Literal::Int(1), _), Operand::Local(a)] if idx_aliases.contains(a)
+                    );
+                    is_step.then_some(*dst)
                 }
-            }
+                _ => None,
+            };
             match inst {
                 Inst::WritePlace { dst, src } if matches!(dst.root, PlaceRoot::Local(id) if id == idx_local) => {
                     if let Operand::Local(v) = src
                         && idx_plus_one.contains(v)
                     {
                         idx_has_step = true;
+                        idx_aliases = HashSet::from([idx_local]);
+                        idx_plus_one.clear();
                     } else {
                         return false;
                     }
@@ -286,12 +299,36 @@ fn verify_loop_invariants(
                         && idx_plus_one.contains(v)
                     {
                         idx_has_step = true;
+                        idx_aliases = HashSet::from([idx_local]);
+                        idx_plus_one.clear();
                     } else {
                         return false;
                     }
                 }
                 other if inst_mutates(other, idx_local) => return false,
-                _ => {}
+                Inst::Assign {
+                    dst,
+                    src: Operand::Local(a),
+                    ..
+                } => {
+                    if idx_aliases.contains(a) {
+                        idx_aliases.insert(*dst);
+                    } else {
+                        idx_aliases.remove(dst);
+                    }
+                    idx_plus_one.remove(dst);
+                }
+                other => {
+                    other.for_each_mutated_root(|root| {
+                        if let PlaceRoot::Local(id) = root {
+                            idx_aliases.remove(id);
+                            idx_plus_one.remove(id);
+                        }
+                    });
+                    if let Some(dst) = step_dst {
+                        idx_plus_one.insert(dst);
+                    }
+                }
             }
         }
     }
