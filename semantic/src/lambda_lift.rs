@@ -5,8 +5,8 @@ use std::rc::Rc;
 use symbols::interner::Symbol;
 use symbols::table::SymbolTable;
 use syntax::ast::{
-    CallExpr, Expr, ExprKind, Function, Prototype, Stmt, StmtKind, StructInstantiationExpr,
-    TypedIdentifier,
+    CallExpr, Expr, ExprKind, Function, MatchExpr, Prototype, Stmt, StmtKind,
+    StructInstantiationExpr, TypedIdentifier,
 };
 use syntax::ty::{BuiltinType, Type, TypeKind};
 use syntax::type_provider::TypeStorage;
@@ -174,10 +174,15 @@ impl<'a> LambdaLifter<'a> {
             ExprKind::DropClosure(value) => {
                 ExprKind::DropClosure(Box::new(self.lift_expr(*value)?))
             }
-            ExprKind::Temporary(value, name, cleanup) => {
-                ExprKind::Temporary(Box::new(self.lift_expr(*value)?), name, cleanup)
-            }
-            ExprKind::Match(m) => ExprKind::Match(m.map_exprs(|e| self.lift_expr(e))?),
+            ExprKind::Temporary(value, name, cleanup) => ExprKind::Temporary(
+                Box::new(self.lift_expr(*value)?),
+                name,
+                cleanup
+                    .into_iter()
+                    .map(|e| self.lift_expr(e))
+                    .collect::<Result<_, _>>()?,
+            ),
+            ExprKind::Match(m) => ExprKind::Match(self.lift_match(m)?),
             ExprKind::Copy(value) => ExprKind::Copy(Box::new(self.lift_expr(*value)?)),
             ExprKind::Array(exprs) => ExprKind::Array(
                 exprs
@@ -254,6 +259,52 @@ impl<'a> LambdaLifter<'a> {
         })
     }
 
+    fn lift_match(
+        &mut self,
+        mut expression: MatchExpr,
+    ) -> Result<MatchExpr, Located<SemanticError>> {
+        expression.subject = Box::new(self.lift_expr(*expression.subject)?);
+        // The ownership pass synthesizes cleanup matches for both forms.
+        let (TypeKind::CompositeInstance(instance) | TypeKind::CompositeDefinition(instance)) =
+            expression.subject.ty.get_kind(self.store).clone()
+        else {
+            return Err(Located::new(
+                SemanticError::InvalidOperation {
+                    message: "Expected enum subject during lambda lifting".into(),
+                },
+                expression.subject.span,
+            ));
+        };
+        let arms = std::mem::take(&mut expression.arms);
+        for mut arm in arms {
+            let binding = arm.binding.map(|name| {
+                let ty = instance
+                    .borrow()
+                    .fields
+                    .iter()
+                    .find(|(case, _, _)| *case == arm.case)
+                    .expect("semantic analysis validates match case bindings")
+                    .1;
+                (name, ty)
+            });
+            self.symbol_table.enter_scope();
+            if let Some((name, ty)) = binding {
+                self.symbol_table.add_symbol(name, ty);
+            }
+            let value = self.lift_expr(arm.value);
+            let cleanup = arm
+                .cleanup
+                .into_iter()
+                .map(|e| self.lift_expr(e))
+                .collect::<Result<_, _>>();
+            self.symbol_table.exit_scope();
+            arm.value = value?;
+            arm.cleanup = cleanup?;
+            expression.arms.push(arm);
+        }
+        Ok(expression)
+    }
+
     fn lift_prototype(
         &mut self,
         p: Rc<RefCell<Prototype>>,
@@ -278,8 +329,6 @@ impl<'a> LambdaLifter<'a> {
             self.generate_unique_name(&old_name)
         };
 
-        let free_variables = self.find_free_variables(&func);
-
         self.symbol_table.enter_scope();
         for (name, ty) in &func.prototype.args {
             self.symbol_table.add_symbol(*name, *ty);
@@ -289,6 +338,7 @@ impl<'a> LambdaLifter<'a> {
 
         func.body = lifted_body;
         func.prototype.name = new_name;
+        let free_variables = self.find_free_variables(&func);
 
         self.add_captured_variables_to_prototype(&mut func.prototype, &free_variables);
 
@@ -309,6 +359,16 @@ impl<'a> LambdaLifter<'a> {
         // Each emitted body needs its own native symbol and capture layout.
         let name = function.prototype.name.fresh();
         function.prototype.name = name;
+        self.symbol_table.enter_scope();
+        for &(name, ty) in &function.prototype.args {
+            self.symbol_table.add_symbol(name, ty);
+        }
+        let lifted = self.lift_stmts(&mut function.body);
+        self.symbol_table.exit_scope();
+        function.body = lifted?;
+
+        // Inspect lifted children first: named helpers' transitive captures
+        // are now registered, and anonymous children carry explicit operands.
         let captures = self.find_free_variables(&function);
         for &(capture, ty) in &captures {
             if !self.store.is_copyable(ty) {
@@ -322,14 +382,6 @@ impl<'a> LambdaLifter<'a> {
                 ));
             }
         }
-
-        self.symbol_table.enter_scope();
-        for &(name, ty) in function.prototype.args.iter().chain(&captures) {
-            self.symbol_table.add_symbol(name, ty);
-        }
-        let lifted = self.lift_stmts(&mut function.body);
-        self.symbol_table.exit_scope();
-        function.body = lifted?;
 
         if captures.is_empty() {
             self.lifted_functions
@@ -444,14 +496,17 @@ impl<'a> LambdaLifter<'a> {
             StmtKind::Expr(expr) => self.find_free_variables_in_expr(expr, free_vars, defined_vars),
             StmtKind::If { cond, body, r#else } => {
                 self.find_free_variables_in_expr(cond, free_vars, defined_vars);
-                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+                self.find_free_variables_in_stmts(body, free_vars, &mut defined_vars.clone());
                 if let Some(r#else) = r#else {
-                    self.find_free_variables_in_stmt(r#else, free_vars, defined_vars);
+                    self.find_free_variables_in_stmt(r#else, free_vars, &mut defined_vars.clone());
                 }
+            }
+            StmtKind::Else(body) => {
+                self.find_free_variables_in_stmts(body, free_vars, &mut defined_vars.clone());
             }
             StmtKind::While(cond, body) => {
                 self.find_free_variables_in_expr(cond, free_vars, defined_vars);
-                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+                self.find_free_variables_in_stmts(body, free_vars, &mut defined_vars.clone());
             }
             StmtKind::For {
                 init,
@@ -459,15 +514,25 @@ impl<'a> LambdaLifter<'a> {
                 inc,
                 body,
             } => {
-                self.find_free_variables_in_stmt(init, free_vars, defined_vars);
-                self.find_free_variables_in_expr(cond, free_vars, defined_vars);
-                self.find_free_variables_in_expr(inc, free_vars, defined_vars);
-                self.find_free_variables_in_stmts(body, free_vars, defined_vars);
+                let mut inner = defined_vars.clone();
+                self.find_free_variables_in_stmt(init, free_vars, &mut inner);
+                self.find_free_variables_in_expr(cond, free_vars, &mut inner);
+                self.find_free_variables_in_expr(inc, free_vars, &mut inner);
+                self.find_free_variables_in_stmts(body, free_vars, &mut inner);
             }
             StmtKind::Return(Some(expr)) => {
                 self.find_free_variables_in_expr(expr, free_vars, defined_vars);
             }
-            _ => (),
+            StmtKind::Return(None)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Fn(_)
+            | StmtKind::Prototype(_)
+            | StmtKind::Struct(_)
+            | StmtKind::Protocol(_)
+            | StmtKind::Type(..)
+            | StmtKind::ExternBlock(_)
+            | StmtKind::GlobalDecl(_) => {}
         }
     }
 
@@ -478,8 +543,16 @@ impl<'a> LambdaLifter<'a> {
         defined_vars: &mut HashSet<Symbol>,
     ) {
         match &expr.kind {
-            ExprKind::Temporary(value, ..) | ExprKind::Copy(value) => {
-                self.find_free_variables_in_expr(value, free_vars, defined_vars)
+            ExprKind::Temporary(value, name, cleanup) => {
+                self.find_free_variables_in_expr(value, free_vars, defined_vars);
+                let mut inner = defined_vars.clone();
+                inner.insert(*name);
+                for expr in cleanup {
+                    self.find_free_variables_in_expr(expr, free_vars, &mut inner);
+                }
+            }
+            ExprKind::Copy(value) | ExprKind::Coercion { expr: value, .. } => {
+                self.find_free_variables_in_expr(value, free_vars, defined_vars);
             }
             ExprKind::Variable(name) => {
                 if !defined_vars.contains(name)
@@ -521,7 +594,11 @@ impl<'a> LambdaLifter<'a> {
             ExprKind::Access(base, _) | ExprKind::DropClosure(base) => {
                 self.find_free_variables_in_expr(base, free_vars, defined_vars);
             }
-            ExprKind::Tuple(items) | ExprKind::Array(items) => {
+            ExprKind::Tuple(items)
+            | ExprKind::Array(items)
+            | ExprKind::ClosureValue {
+                captures: items, ..
+            } => {
                 for item in items {
                     self.find_free_variables_in_expr(item, free_vars, defined_vars);
                 }
@@ -538,12 +615,11 @@ impl<'a> LambdaLifter<'a> {
             ExprKind::Match(m) => {
                 self.find_free_variables_in_expr(&m.subject, free_vars, defined_vars);
                 for arm in &m.arms {
-                    if let Some(name) = arm.binding {
-                        defined_vars.insert(name);
-                    }
-                    self.find_free_variables_in_expr(&arm.value, free_vars, defined_vars);
+                    let mut inner = defined_vars.clone();
+                    inner.extend(arm.binding);
+                    self.find_free_variables_in_expr(&arm.value, free_vars, &mut inner);
                     for e in &arm.cleanup {
-                        self.find_free_variables_in_expr(e, free_vars, defined_vars);
+                        self.find_free_variables_in_expr(e, free_vars, &mut inner);
                     }
                 }
             }
@@ -557,7 +633,7 @@ impl<'a> LambdaLifter<'a> {
                     self.find_free_variables_in_expr(value, free_vars, defined_vars);
                 }
             }
-            _ => (),
+            ExprKind::Literal(_) | ExprKind::FunctionValue(_) => {}
         }
     }
 
