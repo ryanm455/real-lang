@@ -96,6 +96,12 @@ fn classify_value(
     layout: &Layout,
     store: &TypeStorage,
 ) -> Result<Option<RegisterAggregate>, Located<CodegenError>> {
+    if contains_callable(ty.get_id(), store) {
+        return Err(unsupported(
+            ty.span,
+            "Real function values cannot cross the C ABI",
+        ));
+    }
     if store.requires_drop(*ty) || layout.has_buffers {
         return Err(unsupported(
             ty.span,
@@ -104,12 +110,6 @@ fn classify_value(
     }
     if !layout.cases.is_empty() {
         return Err(unsupported(ty.span, "tagged enum layout is not a C record"));
-    }
-    if contains_callable(ty.get_id(), store) {
-        return Err(unsupported(
-            ty.span,
-            "Real function values cannot cross the C ABI",
-        ));
     }
     // A user record can flatten internally to a primitive while remaining a
     // C aggregate. In particular, other targets need not pass a one-double
@@ -172,7 +172,7 @@ fn classify_value(
     Ok(Some(RegisterAggregate { lanes }))
 }
 
-// A pointer-sized Real callable does not describe a C callable ABI.
+// A Real callable handle does not describe a C callable ABI.
 fn contains_callable(id: ty::TypeId, store: &TypeStorage) -> bool {
     match store.get(id) {
         TypeKind::Callable(..) | TypeKind::Function(..) => true,

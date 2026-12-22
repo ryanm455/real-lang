@@ -52,4 +52,9 @@ fn shift_pair(value: (Float, Float)) -> (Float, Float) { ret c_shift_pair(value)
 let wrapped: fn((Float, Float)) -> (Float, Float) = shift_pair;
 let answer = wrapped((2.25, -4.5));
 print(answer.0 == -3.5 && answer.1 == 1.25);
+fn captured_shift(offset: Float) -> fn((Float, Float)) -> (Float, Float) {
+    ret fn(value) { ret c_shift_pair((value.0 + offset, value.1)); };
+}
+let captured_answer = captured_shift(1.0)((2.25, -4.5));
+print(captured_answer.0 == -3.5 && captured_answer.1 == 2.25);
 print(c_test_real_exports());

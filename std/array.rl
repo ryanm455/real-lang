@@ -124,7 +124,40 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
         }
     }
 
+    // Each callback receives a borrowed item, including non-Copyable elements.
+    pub fn map<U>(self: Self, transform: fn(T) -> U) -> Array<U> {
+        let mut output: Array<U> = [];
+        let mut index = 0;
+        while index < self.len() {
+            output.append(transform(self[index]));
+            index = index + 1;
+        }
+        ret output;
+    }
+
+    pub fn reduce<U>(self: Self, consuming initial: U, combine: fn(U, T) -> U) -> U {
+        let mut accumulator = initial;
+        let mut index = 0;
+        while index < self.len() {
+            accumulator = combine(accumulator, self[index]);
+            index = index + 1;
+        }
+        ret accumulator;
+    }
+
     impl Iterable where T: Copyable {
+        pub fn filter(self: Self, predicate: fn(T) -> Bool) -> Array<T> {
+            let mut output: Array<T> = [];
+            let mut index = 0;
+            while index < self.len() {
+                if predicate(self[index]) {
+                    output.append(self[index]);
+                }
+                index = index + 1;
+            }
+            ret output;
+        }
+
         pub fn slice(self: Self, start: Int, end: Int) -> Array<T> {
             Builtin.checkRange::<T>(start, end, self.count);
             let capacity = end - start;

@@ -17,6 +17,4 @@ codegen = { path = "../codegen" }
 semantic = { path = "../semantic" }
 ariadne = "0.5.1"
 errors = { path = "../errors" }
-
-[dev-dependencies]
 tempfile = "3"

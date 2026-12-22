@@ -36,4 +36,53 @@ mod tests {
         };
         assert_eq!(f.borrow().body.len(), 1);
     }
+
+    #[test]
+    fn unsupported_nested_expression_keeps_its_span() {
+        use errors::SimpleSpan;
+        use syntax::{
+            ast::{Expr, ExprKind, Literal, Stmt},
+            ty::{BuiltinType, Type, TypeKind},
+        };
+
+        let file = FileId::new("test.rl");
+        let (ast, mut store) =
+            syntax::parse("test.rl", "fn sample() { ret; }", TypeStorage::new()).unwrap();
+        let span = SimpleSpan::new(14, 17, file);
+        let outer_span = SimpleSpan::new(13, 18, file);
+        let int_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
+        let bool_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Bool)), span);
+        let array_ty = Type::new(store.add(TypeKind::Array(int_ty.get_id())), outer_span);
+        let literal = |value| Expr::new(ExprKind::Literal(Literal::Int(value)), int_ty, span);
+        let nested = Expr::new(
+            ExprKind::Ternary {
+                cond: Box::new(Expr::new(
+                    ExprKind::Literal(Literal::Bool(true)),
+                    bool_ty,
+                    span,
+                )),
+                then: Box::new(literal(1)),
+                r#else: Box::new(literal(2)),
+            },
+            int_ty,
+            span,
+        );
+        let array = Expr::new(ExprKind::Array(vec![nested]), array_ty, outer_span);
+        let StmtKind::Fn(f) = &ast[0].kind else {
+            panic!()
+        };
+        f.borrow_mut()
+            .body
+            .insert(0, Stmt::new(StmtKind::Expr(array), outer_span));
+        let Err(error) = compile_ir(&ast, file, &store) else {
+            panic!("unsupported node was accepted by experimental inspection");
+        };
+        assert_eq!(error.span, span);
+        assert!(
+            error
+                .value
+                .to_string()
+                .contains("Unsupported expression: Ternary")
+        );
+    }
 }

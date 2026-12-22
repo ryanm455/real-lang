@@ -25,7 +25,10 @@ fn exchanges_register_records_and_tuples_with_c_both_ways() {
     );
     let run = Command::new(binary).output().unwrap();
     assert!(run.status.success(), "{run:?}");
-    assert_eq!(run.stdout, b"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n");
+    assert_eq!(
+        run.stdout,
+        b"true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+    );
     assert!(run.stderr.is_empty(), "{run:?}");
 }
 
