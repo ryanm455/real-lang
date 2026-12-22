@@ -3,7 +3,14 @@
 `extern fn` declarations import a C symbol; `extern fn` with a body exports
 one. The native pipeline still uses the existing internal convention for
 ordinary Real functions. C and Real must agree on the symbol, parameter
-types, result type, and layout.
+types, result type, and layout **at the C boundary**. The compiler marshals
+supported aggregates between Real's internal representation and the C calling
+convention. Real may reorder fields to reduce internal padding; C fields
+must still match the declared order. `sizeOf::<T>()` reports the Real inline
+size, not C's `sizeof`. For example, the packed Real tuple
+`(Bool, Int, Bool)` is 16 bytes on x86-64 Linux, but the corresponding
+naturally aligned C struct takes 24 bytes and is outside the supported
+aggregate subset.
 
 Scalar arguments and scalar or `Nil` results still work. On **x86-64 Linux
 (System V AMD64)**, the first supported aggregate subset is naturally aligned,
