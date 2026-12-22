@@ -534,6 +534,25 @@ alias. An alias whose structure exposes a function type parameter (for example
 `Bag<T>`) can participate in generic argument inference. The compiler does not
 infer arguments by reversing associated type projections. Use the original type
 name in a `new` expression.
+## Higher-order Array functions
+
+`map(values, transform)` returns a new array in input order.
+`filter(values, predicate)` yields the retained values in that same order;
+it requires `Copyable` because those values are copied into the result.
+`reduce(values, initial, combine)` combines left to right and returns the
+initial value unchanged if the input is empty. The initial value is consumed.
+
+Callbacks borrow their inputs. `map` and `reduce` can traverse a borrowed
+array of move-only elements as long as the callbacks do not move them.
+None of the callbacks runs for empty input.
+
+```real-lang
+fn twice(n: Int) -> Int { ret n * 2; }
+fn total(acc: Int, n: Int) -> Int { ret acc + n; }
+let doubled = map([1, 2, 3], twice);
+print(reduce(doubled, 0, total));
+```
+
 ## Function values
 
 A named, non-generic function with borrowed parameters can be used as a
