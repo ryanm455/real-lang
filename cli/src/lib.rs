@@ -1,9 +1,11 @@
-use ariadne::{Report, ReportKind, Source};
+use ariadne::{Report, Source};
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
-use errors::IntoDiagnosticReport;
+use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
+
+mod modules;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 type ReportTy = Report<'static, errors::SimpleSpan>;
 
@@ -36,7 +38,8 @@ static COMPILING: Emoji<'_, '_> = Emoji("📦  ", "");
 static FILE_OUT: Emoji<'_, '_> = Emoji("📄 ", "->");
 include!(concat!(env!("OUT_DIR"), "/stdlib.rs"));
 
-type Diagnostics = (Vec<ReportTy>, HashMap<String, Source<String>>);
+type SourceMap = HashMap<String, Source<String>>;
+type Diagnostics = (Vec<ReportTy>, SourceMap);
 
 pub fn compile_file(
     file_name: &Path,
@@ -48,17 +51,20 @@ pub fn compile_file(
     let mut type_store = TypeStorage::new();
     let mut combined_ast = Vec::new();
     let mut sources_map = HashMap::new();
-    let err_fn: &'static str = Box::leak(file_name.display().to_string().into_boxed_str());
-    let source = fs::read_to_string(file_name).map_err(|err| {
-        let span = errors::SimpleSpan::dummy(errors::FileId::new(err_fn));
-        let report = Report::build(ReportKind::Error, span)
-            .with_message(format!("Cannot read {err_fn}: {err}"))
+    // A lexical filename such as "<std/int.rl>" is valid on Unix. Give
+    // user sources absolute IDs so they cannot share an embedded-source ID.
+    let absolute = std::path::absolute(file_name).map_err(|err| {
+        let name = Box::leak(file_name.display().to_string().into_boxed_str());
+        let span = errors::SimpleSpan::dummy(errors::FileId::new(name));
+        let report = error_report(span)
+            .with_message(format!("Cannot resolve {name}: {err}"))
             .finish();
         (
             vec![report],
-            HashMap::from([(err_fn.to_string(), Source::from(String::new()))]),
+            HashMap::from([(name.to_owned(), Source::from(String::new()))]),
         )
     })?;
+    let err_fn: &'static str = Box::leak(absolute.display().to_string().into_boxed_str());
     if verbose {
         println!(
             "{} {}Loading standard library",
@@ -70,7 +76,7 @@ pub fn compile_file(
         .iter()
         .copied()
         .map(|(file, text)| (file, text, SourceOrigin::StandardLibrary));
-    for (file, text, origin) in library.chain([(err_fn, source.as_str(), SourceOrigin::User)]) {
+    for (file, text, origin) in library {
         if verbose {
             println!("{} Parsing {file}", LEXICAL);
         }
@@ -82,6 +88,11 @@ pub fn compile_file(
         type_store = store;
         combined_ast.extend(ast);
     }
+
+    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose)?;
+    combined_ast.extend(user.statements);
+    let mut type_store = user.types;
+    let sources_map = user.sources;
 
     if parse_only {
         for stmt in combined_ast {

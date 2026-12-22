@@ -7,6 +7,10 @@ use logos::Logos;
 #[logos(skip r"/\*[^*]*\*+(?:[^/*][^*]*\*+)*/")]
 pub enum Token {
     // Keywords
+    #[token("import")]
+    Import,
+    #[token("from")]
+    From,
     #[token("fn")]
     Fn,
     #[token("extern")]
@@ -132,7 +136,7 @@ pub enum Token {
     #[regex(r"(\p{XID_Start}|_)\p{XID_Continue}*", |lex| lex.slice().to_string())]
     Ident(String),
 
-    #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().parse().ok())]
+    #[regex(r"([0-9]+\.[0-9]+([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)", |lex| lex.slice().parse::<f64>().ok().filter(|value| value.is_finite()))]
     Float(f64),
 
     #[regex(r"[0-9]+", |lex| lex.slice().parse().ok())]

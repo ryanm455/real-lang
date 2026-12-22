@@ -2,6 +2,42 @@
 
 The examples below compile and run on Linux. The build embeds [the standard library](std/).
 
+## Modules
+
+Pass one entry file to the compiler. Its containing directory is the project root,
+regardless of the working directory. The entry file runs its top-level statements:
+
+```real-lang
+// main.rl
+import {sum, Pair} from maths::pair;
+let p = new Pair { left: 20, right: 22 };
+print(sum(p));
+```
+
+```real-lang
+// maths/pair.rl
+pub struct Pair { let left: Int; let right: Int; }
+pub fn sum(value: Pair) -> Int { ret value.left + value.right; }
+```
+
+An import goes before all declarations and statements. Each `::` component
+is a directory or the final file stem; `maths::pair` loads `maths/pair.rl`.
+Paths are always relative to the entry root, and a symlink cannot lead outside it.
+A module is loaded once, even if several files import it. Cycles are rejected.
+
+Only top-level declarations marked `pub` can be imported. The import lists
+names explicitly and binds them without a prefix; names are not re-exported.
+Public functions, structs, enums, protocols and type aliases can cross file
+boundaries, including generic declarations. Private source declarations can
+reuse names in different modules, but each imported name must be unique in
+the importing file. There are no wildcard imports or aliases for import names.
+The embedded standard library remains available in each file; its intrinsics
+cannot be named by any user source.
+
+An imported file only declares functions with bodies, types and protocols.
+Put executable top-level code, globals and foreign function declarations in
+the entry file. Linking still starts at its generated entry point.
+
 ## Functions, bindings and conditions
 
 ```real-lang
@@ -39,6 +75,40 @@ expressions of the same type (or convert to the expected type), and only
 the selected arm runs. This does not change the statement form of `if`.
 `a && b` skips `b` when `a` is false, and `a || b` skips `b` when
 `a` is true. Both operands are checked as `Bool`.
+
+## Numbers and booleans
+
+`Int` is a signed, two's-complement 64-bit integer. Addition, subtraction,
+multiplication and unary negation wrap modulo 2⁶⁴. `Int.minValue()` and
+`Int.maxValue()` provide its bounds. Division truncates towards zero, and a
+nonzero remainder has the sign of the dividend. Division by zero,
+remainder by zero and `Int.minValue() / -1` trap; the corresponding
+remainder by `-1` is zero.
+
+Use `bitAnd`, `bitOr`, `bitXor`, and `bitNot` for bitwise operations.
+`shiftLeft` discards bits shifted out; `shiftRight` fills with the sign
+bit. Counts outside 0–63 trap. `checkedAbs()` returns `none` when the
+positive magnitude would not fit in an `Int`. Booleans support `!`,
+short-circuiting `&&` and `||`, and the eager method `xor`.
+
+`Float` uses IEEE 754 binary64 (53 bits of precision, about 15–17 decimal
+digits). Write decimal literals such as `0.125`, `1.25e2` or `5e-1`;
+literals that overflow binary64 are rejected. Float arithmetic supports
+`+`, `-`, `*` and `/`, with round-to-nearest, ties-to-even. Zero can be
+positive or negative; the two compare equal. Division by zero produces
+signed infinity for nonzero finite numerators and NaN for zero divided by
+zero. `Float.nan()`, `Float.infinity()`, `isNaN()`, `isInfinite()` and
+`isFinite()` expose exceptional values. NaN compares unequal to everything,
+including itself; ordering comparisons involving NaN are false.
+
+Use `abs()`, `sqrt()`, `floor()`, `ceil()`, `trunc()` and `round()`
+on floats. `sqrt()` yields NaN on negative input except negative zero.
+`round()` chooses the nearest integral float, ties to even. The rounding
+functions preserve infinities and NaN. There are no implicit mixed
+`Int`/`Float` operators: `Int.toFloat()` rounds as needed,
+`Int.toFloatExact()` returns `none` if rounding would change the value,
+and `Float.toInt()` truncates towards zero or returns `none` for an
+out-of-range value, infinity or NaN.
 
 ## Generic structs
 

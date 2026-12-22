@@ -284,3 +284,29 @@ fn invalid_array_operation_indices_trap_even_with_reserved_space() {
         );
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn iteration_releases_snapshots_and_ranges_allocate_nothing() {
+    check_allocations(
+        r#"
+fn traverse() {
+    let mut values = [10, 20, 30];
+    counts(1, 0);
+    for item in values {
+        if item == 10 {
+            values[1] = 99;
+            continue;
+        }
+        break;
+    }
+    counts(2, 1);
+    let mut total = 0;
+    for i in range(0, 1000) { total = total + i; }
+    counts(2, 1);
+}
+traverse();
+counts(2, 2);
+"#,
+    );
+}

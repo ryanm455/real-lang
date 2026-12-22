@@ -61,7 +61,10 @@ fn package_file(
     }
 
     let compiled_file = output_path.with_extension("o");
-    fs::write(&compiled_file, compiler.output().expect("Output failed"))?;
+    let object = compiler
+        .output()
+        .map_err(|error| std::io::Error::other(error.value))?;
+    fs::write(&compiled_file, object)?;
 
     if verbose {
         println!(
@@ -73,26 +76,26 @@ fn package_file(
 
     let mut command = if cfg!(not(target_os = "windows")) {
         let mut cmd = Command::new("gcc");
-        cmd.args([
-            "-no-pie",
-            "-o",
-            output_path.to_str().unwrap(),
-            compiled_file.to_str().unwrap(),
-        ]);
+        cmd.args(["-no-pie", "-o"])
+            .arg(output_path)
+            .arg(&compiled_file);
         cmd
     } else {
         let mut cmd = Command::new("link");
-        cmd.arg(compiled_file.to_str().unwrap()).args([
-            "/subsystem:console",
-            &format!("/out:{}", output_path.to_str().unwrap()),
-            "kernel32.lib",
-            "legacy_stdio_definitions.lib",
-            "msvcrt.lib",
-        ]);
+        let mut output_arg = std::ffi::OsString::from("/out:");
+        output_arg.push(output_path);
+        cmd.arg(&compiled_file)
+            .arg("/subsystem:console")
+            .arg(output_arg)
+            .args(["kernel32.lib", "legacy_stdio_definitions.lib", "msvcrt.lib"]);
         cmd
     };
 
     command.args(includes);
+    if cfg!(not(target_os = "windows")) {
+        // Cranelift can lower rounding to libm calls on baseline CPUs.
+        command.arg("-lm");
+    }
     let output = command.output()?;
 
     if output.status.success() {
@@ -136,7 +139,10 @@ fn main() {
                 // Emit IR
                 let output_ir = compiler.emit_ir();
                 let output_file = output_path.with_extension("ll");
-                std::fs::write(output_file, output_ir).expect("Failed to write IR");
+                if let Err(error) = fs::write(&output_file, output_ir) {
+                    eprintln!("Cannot write IR to {}: {error}", output_file.display());
+                    std::process::exit(1);
+                }
             }
 
             match package_file(compiler, &output_path, &args.include_paths, args.verbose) {

@@ -5,6 +5,10 @@ protocol ExpressibleByIntegerLiteral {
     fn init(value: Int) -> Self;
 }
 
+protocol ExpressibleByFloatLiteral {
+    fn init(value: Float) -> Self;
+}
+
 protocol ExpressibleByBooleanLiteral {
     fn init(value: Bool) -> Self;
 }

@@ -16,6 +16,8 @@ extern {
 
     enum Token {
         // Keywords
+        "import" => Token::Import,
+        "from" => Token::From,
         "fn" => Token::Fn,
         "extern" => Token::Extern,
         "let" => Token::Let,
@@ -91,8 +93,16 @@ extern {
     }
 }
 
-pub Program: Vec<Stmt> = {
-    <stmts:TopLevelStmt*> => stmts,
+pub Program: SourceUnit = {
+    <imports:ImportDecl*> <statements:TopLevelStmt*> => SourceUnit { imports, statements },
+};
+
+ImportDecl: Import = {
+    <start:@L> "import" "{" <names:Comma<Ident>> "}" "from" <first:Ident> <rest:("::" <Ident>)*> ";" <end:@R> => {
+        let mut path = vec![first];
+        path.extend(rest);
+        Import { names, path, span: SimpleSpan::new(start, end, file_id) }
+    },
 };
 
 TopLevelStmt: Stmt = {
@@ -129,16 +139,16 @@ EnumCase: (Symbol, Option<Type>) = {
 };
 
 StructStmt: Stmt = {
-    <start:@L> "enum" <name:Ident> <generic_params:OptGenericParams> "{" <variants:EnumCase+> "}" <end:@R> => {
+    <start:@L> <vis:("pub")?> "enum" <name:Ident> <generic_params:OptGenericParams> "{" <variants:EnumCase+> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         let cases = variants.iter().map(|(case, _)| *case).collect();
         let body = variants.into_iter().filter_map(|(case, payload)| payload.map(|ty|
             Stmt::new(StmtKind::VarDecl(case, false, ty, None), ty.span))).collect();
         Stmt::new(StmtKind::Struct(UncompiledCompositeType {
-            name, cases, generic_params, body, conformances: vec![], conditional: vec![],
+            name, cases, generic_params, body, is_pub: vis.is_some(), conformances: vec![], conditional: vec![],
         }), span)
     },
-    <start:@L> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <conditional:ConditionalImpl*> <end:@R> "}" => {
+    <start:@L> <vis:("pub")?> "struct" <name: Ident> <generic_params: OptGenericParams> <conformances:(":" <Comma<Ident>> )?> "{" <body: StructBody*> <conditional:ConditionalImpl*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
         let composite_body = body.into_iter().collect();
@@ -147,6 +157,7 @@ StructStmt: Stmt = {
                 name,
                 generic_params,
                 cases: vec![],
+                is_pub: vis.is_some(),
                 body: composite_body,
                 conformances: conformances.unwrap_or_default(),
                 conditional,
@@ -164,13 +175,14 @@ ConditionalImpl: ConditionalConformance = {
 };
 
 ProtocolStmt: Stmt = {
-    <start:@L> "protocol" <name: Ident> "{" <associated_types:("type" <Ident> ";")*> <body: ProtocolBody*> <end:@R> "}" => {
+    <start:@L> <vis:("pub")?> "protocol" <name: Ident> "{" <associated_types:("type" <Ident> ";")*> <body: ProtocolBody*> <end:@R> "}" => {
         let span = SimpleSpan::new(start, end, file_id);
 
         let protocol_body = body.into_iter().collect();
         Stmt {
             kind: StmtKind::Protocol(UncompiledProtocol {
                 name,
+                is_pub: vis.is_some(),
                 methods: protocol_body,
                 associated_types,
             }),
@@ -726,6 +738,7 @@ MultiplicativeOp: BinOp = {
 };
 
 UnaryOp: UnaryOp = {
+    "+" => UnaryOp::Pos,
     "-" => UnaryOp::Neg,
     "!" => UnaryOp::Not,
 };

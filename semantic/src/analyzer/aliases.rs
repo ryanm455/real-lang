@@ -218,7 +218,7 @@ impl Analyzer {
         let error = match obj.get_kind(&self.type_store) {
             TypeKind::CompositeDefinition(def) | TypeKind::CompositeInstance(def) => {
                 let def = def.borrow();
-                if span.file_id == self.file_id
+                if !self.type_store.is_stdlib_file(span.file_id)
                     && def.name.as_str() == "String"
                     && field.as_str() == "Storage"
                 {
