@@ -28,6 +28,7 @@ pub enum CompileMode {
 pub struct CompileOptions<'a> {
     pub project: Option<&'a packages::Project>,
     pub opt_level: OptLevel,
+    pub no_mir_opt: bool,
     pub verbose: bool,
     pub emit_ir: bool,
     pub emit_mir: bool,
@@ -73,8 +74,12 @@ pub fn compile(
         println!("[3/3] Compiling");
     }
 
-    let program = ir::build(combined_ast, file, type_store, options.opt_level)
-        .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
+    let program = if options.no_mir_opt {
+        ir::build_reference(combined_ast, file, type_store)
+    } else {
+        ir::build(combined_ast, file, type_store, options.opt_level)
+    }
+    .map_err(|err| to_diagnostics([err], sources_map.clone()))?;
     let mut compiler = Compiler::new(options.opt_level, options.verbose, options.emit_ir, file);
     compiler
         .compile_ir(&program, options.emit_mir)
