@@ -1,4 +1,5 @@
 use crate::ty::{BuiltinType, LiteralType, StandardLibraryType, Type, TypeId, TypeKind};
+use errors::FileId;
 use std::collections::{HashMap, HashSet};
 use symbols::interner::Symbol;
 
@@ -30,6 +31,7 @@ pub enum ValueSemantics {
 #[derive(Clone)]
 pub struct TypeStorage {
     types: Vec<TypeKind>,
+    stdlib_files: HashSet<FileId>,
     /// Ownership assumptions used only while checking generic declarations.
     pub abstract_parameters: HashMap<Symbol, ValueSemantics>,
     /// Concrete name to template and resolved arguments, shared with ownership lowering.
@@ -42,11 +44,20 @@ impl TypeStorage {
     pub fn new() -> Self {
         Self {
             types: Vec::new(),
+            stdlib_files: HashSet::new(),
             abstract_parameters: HashMap::new(),
             specializations: HashMap::new(),
             type_map: HashMap::new(),
             external_id_map: HashMap::new(),
         }
+    }
+
+    pub(crate) fn mark_stdlib_file(&mut self, file: FileId) {
+        self.stdlib_files.insert(file);
+    }
+
+    pub fn is_stdlib_file(&self, file: FileId) -> bool {
+        self.stdlib_files.contains(&file)
     }
 
     fn create_external_id(&mut self, internal_id: InternalTypeId) -> TypeId {

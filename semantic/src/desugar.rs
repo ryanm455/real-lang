@@ -455,6 +455,7 @@ impl Desugarer {
         }
 
         let struct_stmt_without_methods = UncompiledCompositeType {
+            is_pub: struct_stmt.is_pub,
             cases: struct_stmt.cases.clone(),
             name: struct_name,
             body: new_body,
