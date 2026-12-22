@@ -41,9 +41,9 @@ fn native_generic_imports_are_deterministic_and_private_names_do_not_collide() {
             r#"
 import {Sample, read} from tools::sample;
 import {extra} from tools::extra;
-import {Score} from model;
+import {Score, Identity} from model;
 let sample = new Sample { n: 40 };
-let answer: Score = read::<Sample>(sample) + extra();
+let answer: Identity<Score> = read::<Sample>(sample) + extra();
 print(answer);
 "#,
         ),
@@ -79,6 +79,7 @@ pub fn extra() -> Int {
 pub protocol Read { fn read(self: Self) -> Int; }
 pub struct Box<T> { let value: T; }
 pub type Score = Int;
+pub type Identity<T> = T;
 "#,
         ),
     ]);
@@ -271,4 +272,19 @@ fn a_user_file_spelled_like_bundled_stdlib_is_not_trusted() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Primitive storage is private"), "{stderr}");
+}
+
+#[test]
+fn an_imported_alias_cannot_name_string_storage() {
+    rejects(
+        &[
+            ("main.rl", "import {Bad} from lib; let bad: Bad;"),
+            (
+                "lib.rl",
+                "// still user code\npub type Bad = String.Storage;",
+            ),
+        ],
+        "String storage is private",
+        "lib.rl:2:",
+    );
 }

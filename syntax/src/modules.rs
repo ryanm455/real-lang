@@ -24,7 +24,7 @@ pub fn declaration(stmt: &Stmt) -> Option<(Symbol, bool)> {
             let p = p.borrow();
             Some((p.name, p.is_pub))
         }
-        StmtKind::Type(public, (name, _)) => Some((*name, *public)),
+        StmtKind::Type(public, (name, _), _) => Some((*name, *public)),
         StmtKind::VarDecl(name, ..) => Some((*name, false)),
         _ => None,
     }
@@ -230,7 +230,7 @@ impl ModuleNames<'_> {
                 self.push();
                 self.generic_params(def.generic_params.as_deref());
                 for member in &def.body {
-                    if let StmtKind::Type(_, (name, _)) = member.kind {
+                    if let StmtKind::Type(_, (name, _), _) = member.kind {
                         self.bind(name);
                     }
                 }
@@ -267,9 +267,14 @@ impl ModuleNames<'_> {
                 }
                 self.pop();
             }
-            StmtKind::Type(_, (name, ty)) => {
+            StmtKind::Type(_, (name, ty), params) => {
                 *name = declared(*name);
+                self.push();
+                for param in params {
+                    self.bind(*param);
+                }
                 self.ty(*ty);
+                self.pop();
             }
             StmtKind::ExternBlock(stmts) => {
                 for statement in stmts {

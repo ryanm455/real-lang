@@ -337,7 +337,7 @@ pub enum StmtKind {
     Prototype(Rc<RefCell<Prototype>>),
     Struct(UncompiledCompositeType),
     Protocol(UncompiledProtocol),
-    Type(bool, TypedIdentifier),
+    Type(bool, TypedIdentifier, Vec<Symbol>),
 
     ExternBlock(Vec<Stmt>),
 

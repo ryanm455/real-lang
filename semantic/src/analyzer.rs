@@ -1,3 +1,4 @@
+mod aliases;
 mod arrays;
 mod enums;
 mod generics;
@@ -31,6 +32,8 @@ pub struct Analyzer {
     pending_stmts: Vec<(Stmt, Option<Type>)>,
     analysis_depth: usize,
     return_type: Option<Type>,
+    aliases: HashMap<TypeId, aliases::Alias>,
+    active_aliases: HashSet<SimpleSpan>,
 }
 
 impl Analyzer {
@@ -103,6 +106,8 @@ impl Analyzer {
             pending_stmts: Vec::new(),
             analysis_depth: 0,
             return_type: None,
+            aliases: HashMap::new(),
+            active_aliases: HashSet::new(),
         }
     }
 
@@ -333,6 +338,7 @@ impl Analyzer {
             let name = match &stmt.kind {
                 StmtKind::Struct(def) => Some(def.name),
                 StmtKind::Protocol(def) => Some(def.name),
+                StmtKind::Type(_, (name, _), _) => Some(*name),
                 StmtKind::Fn(f) => Some(f.borrow().prototype.name),
                 _ => None,
             };
@@ -348,6 +354,7 @@ impl Analyzer {
             }
             self.register_names(stmt);
         }
+        self.capture_aliases(ast);
         ast.retain(|stmt| !self.register_template(stmt));
         for stmt in ast.iter() {
             self.register_struct_types(stmt);
@@ -416,6 +423,10 @@ impl Analyzer {
         }
 
         match &stmt.kind {
+            StmtKind::Type(_, (name, target), params) => {
+                let binding = self.declare_alias(*name, params, *target, None, stmt.span);
+                self.symbol_table.add_symbol(*name, binding);
+            }
             StmtKind::Prototype(p) => {
                 let p = p.borrow();
                 let p_ty_rc = Rc::new(p.function_type(None));
@@ -505,16 +516,25 @@ impl Analyzer {
             return;
         };
         // Register witnesses before resolving signatures, including forward references.
+        let cp = cp.clone();
+        let alias_scope = uncomp_ty
+            .body
+            .iter()
+            .any(|member| matches!(member.kind, StmtKind::Type(..)))
+            .then(|| Rc::new(self.symbol_table.clone()));
         for member in &uncomp_ty.body {
-            if let StmtKind::Type(_, (name, ty)) = &member.kind
-                && cp.borrow_mut().types.insert(*name, *ty).is_some()
-            {
-                self.errors.push(Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Duplicate associated type {name}"),
-                    },
-                    member.span,
-                ));
+            if let StmtKind::Type(_, (name, target), params) = &member.kind {
+                let binding =
+                    self.declare_alias(*name, params, *target, Some(cp.clone()), member.span);
+                self.aliases.get_mut(&binding.get_id()).unwrap().scope = alias_scope.clone();
+                if cp.borrow_mut().types.insert(*name, binding).is_some() {
+                    self.errors.push(Located::new(
+                        SemanticError::InvalidTypeDeclaration {
+                            message: format!("Duplicate associated type {name}"),
+                        },
+                        member.span,
+                    ));
+                }
             }
         }
         for conformance in &uncomp_ty.conformances {
@@ -623,8 +643,10 @@ impl Analyzer {
 
                             cp.borrow_mut().methods.push((f.borrow().name, fn_ty));
                         }
-                        StmtKind::Type(_, (name, _)) => {
-                            self.resolve_member_type(&cp, *name, resolving);
+                        StmtKind::Type(_, (name, _), params) => {
+                            if params.is_empty() {
+                                self.resolve_member_type(&cp, *name, resolving);
+                            }
                         }
                         i => unreachable!("{}", i),
                     }
@@ -1025,6 +1047,7 @@ impl Analyzer {
                     self.register_names(stmt);
                 }
 
+                self.capture_aliases(&f.borrow().body);
                 for stmt in f.borrow().body.iter() {
                     self.register_struct_types(stmt);
                 }
@@ -1065,10 +1088,12 @@ impl Analyzer {
             StmtKind::Prototype(ref_cell) => {
                 self.resolve_signature(&ref_cell.borrow(), resolving);
             }
-            StmtKind::Type(_, (name, ty)) => {
-                self.resolve_type(ty, &None, resolving);
-                // This is a nested type definition, add it to the current scope
-                self.symbol_table.add_symbol(*name, *ty);
+            StmtKind::Type(_, (name, _), params) => {
+                if params.is_empty()
+                    && let Some(&binding) = self.symbol_table.lookup(name)
+                {
+                    self.resolve_alias(binding, &[], stmt.span, resolving);
+                }
             }
             StmtKind::ExternBlock(stmts) => {
                 for stmt in stmts {
@@ -1119,7 +1144,7 @@ impl Analyzer {
                     && let TypeKind::CompositeDefinition(def) =
                         ty.get_kind(&self.type_store).clone()
                     && let Some(storage) =
-                        def.borrow().types.get(&Symbol::intern("Storage")).copied()
+                        self.resolve_member_type(&def, Symbol::intern("Storage"), resolving)
                 {
                     let bytes = Expr {
                         kind: ExprKind::Literal(syntax::ast::Literal::Str(std::mem::take(text))),
@@ -1155,9 +1180,20 @@ impl Analyzer {
                         return &expr.ty;
                     }
                     let new_ty = *ty;
-                    let new_ty = match self.type_store.get(ty.get_id()) {
-                        TypeKind::Named(_) => self.resolve_type(&new_ty, &None, resolving),
-                        _ => &new_ty,
+                    if self.aliases.contains_key(&new_ty.get_id()) {
+                        self.report_error_and_set_invalid(
+                            SemanticError::InvalidOperation {
+                                message: format!("Type alias {name} is not a value"),
+                            },
+                            expr,
+                        );
+                        return &expr.ty;
+                    }
+                    let new_ty = if matches!(new_ty.get_kind(&self.type_store), TypeKind::Named(_))
+                    {
+                        *self.resolve_type(&new_ty, &None, resolving)
+                    } else {
+                        new_ty
                     };
                     self.type_store.set(expr.ty.get_id(), new_ty.get_id());
                 } else {
@@ -1561,13 +1597,9 @@ impl Analyzer {
                         let fn_ty = self.type_store.add(TypeKind::Function(method_ty.clone()));
                         self.type_store.set(expr.ty.get_id(), fn_ty);
                     }
-                } else if let Some((_, ty)) = composite_def
-                    .borrow()
-                    .types
-                    .iter()
-                    .find(|f| f.0 == field_name)
+                } else if let Some(ty) =
+                    self.resolve_member_type(&composite_def, *field_name, resolving)
                 {
-                    self.resolve_type(&ty.clone(), &None, resolving);
                     self.type_store.set(expr.ty.get_id(), ty.get_id());
                 } else {
                     self.report_error_and_set_invalid(
@@ -1935,6 +1967,7 @@ impl Analyzer {
                 )
             }
             TypeKind::GenericInstance(base, args) => {
+                let base = self.substitute_type(&Type::new(base, ty.span), substitution_map);
                 let args = args
                     .into_iter()
                     .map(|id| {
@@ -1943,7 +1976,8 @@ impl Analyzer {
                     })
                     .collect();
                 Type::new(
-                    self.type_store.add(TypeKind::GenericInstance(base, args)),
+                    self.type_store
+                        .add(TypeKind::GenericInstance(base.get_id(), args)),
                     ty.span,
                 )
             }
@@ -2032,8 +2066,17 @@ impl Analyzer {
                     .map(|e| self.substitute_expr(e, substitution_map));
                 StmtKind::Return(new_expr)
             }
-            StmtKind::Type(vis, (name, ty)) => {
-                StmtKind::Type(*vis, (*name, self.substitute_type(ty, substitution_map)))
+            StmtKind::Type(vis, (name, ty), params) => {
+                let map = substitution_map
+                    .iter()
+                    .filter(|(name, _)| !params.contains(name))
+                    .map(|(&name, &ty)| (name, ty))
+                    .collect();
+                StmtKind::Type(
+                    *vis,
+                    (*name, self.substitute_type(ty, &map)),
+                    params.clone(),
+                )
             }
             StmtKind::Expr(expr) => StmtKind::Expr(self.substitute_expr(expr, substitution_map)),
             StmtKind::Fn(f) => {
@@ -2168,20 +2211,10 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
     ) -> Option<Type> {
         let ty = owner.borrow().types.get(&name).copied()?;
-        let key = Symbol::intern(&format!("{}.{name}", owner.borrow().name));
-        if !resolving.insert(key) {
-            self.errors.push(Located::new(
-                SemanticError::CyclicTypeDefinition {
-                    name: key.to_string(),
-                },
-                ty.span,
-            ));
-            let invalid = self.type_store.add(TypeKind::Invalid);
-            self.type_store.set(ty.get_id(), invalid);
-        } else {
-            self.resolve_type(&ty, &Some(owner.clone()), resolving);
-            resolving.remove(&key);
+        if self.aliases.contains_key(&ty.get_id()) {
+            return Some(self.resolve_alias(ty, &[], ty.span, resolving));
         }
+        self.resolve_type(&ty, &Some(owner.clone()), resolving);
         Some(ty)
     }
 
@@ -2219,8 +2252,9 @@ impl Analyzer {
                 }
 
                 if let Some(owner) = self_struct_def
-                    && let Some(member) = self.resolve_member_type(owner, name, resolving)
+                    && let Some(member) = { owner.borrow().types.get(&name).copied() }
                 {
+                    let member = self.resolve_alias(member, &[], ty.span, resolving);
                     self.type_store.set(ty.get_id(), member.get_id());
                     return ty;
                 }
@@ -2238,11 +2272,14 @@ impl Analyzer {
                 }
 
                 if let Some(resolved_ty) = self.symbol_table.lookup(&name).cloned() {
-                    resolving.insert(name);
-
-                    let result = self.resolve_type(&resolved_ty, self_struct_def, resolving);
-                    resolving.remove(&name);
-
+                    let result = if self.aliases.contains_key(&resolved_ty.get_id()) {
+                        self.resolve_alias(resolved_ty, &[], ty.span, resolving)
+                    } else {
+                        resolving.insert(name);
+                        let result = *self.resolve_type(&resolved_ty, self_struct_def, resolving);
+                        resolving.remove(&name);
+                        result
+                    };
                     self.type_store.set(ty.get_id(), result.get_id());
                 } else {
                     self.errors.push(Located::new(
@@ -2261,23 +2298,12 @@ impl Analyzer {
                     .iter()
                     .map(|id| Type::new(*id, ty.span))
                     .collect();
-                // Resolve nested Self while the receiver is still in scope.
-                if self_struct_def.is_some() {
-                    for arg in &arg_types {
-                        self.resolve_type(arg, self_struct_def, resolving);
-                    }
+                for arg in &arg_types {
+                    self.resolve_type(arg, self_struct_def, resolving);
                 }
-                // It's a bit awkward to get the name here, maybe there's a better way?
-                let name = if let TypeKind::Named(name) = base_type.get_kind(&self.type_store) {
-                    *name
-                } else {
-                    // This should probably be an error
-                    panic!("Base of generic instance is not a named type");
-                };
-                match self.instantiate_struct(name, &arg_types, ty.span) {
-                    Ok(concrete) => self.type_store.set(ty.get_id(), concrete.get_id()),
-                    Err(err) => self.errors.push(err),
-                }
+                let applied =
+                    self.apply_type(base_type, &arg_types, ty.span, self_struct_def, resolving);
+                self.type_store.set(ty.get_id(), applied.get_id());
             }
             TypeKind::Array(inner_ty_id) => {
                 let inner_ty = Type::new(inner_ty_id, ty.span);
@@ -2297,49 +2323,13 @@ impl Analyzer {
                 self.type_store.set(ty.get_id(), new_extern_id);
             }
             TypeKind::Access(obj_id, field) => {
-                let resolved_obj_type = Type::new(obj_id, ty.span);
-                let resolved_obj_type =
-                    self.resolve_type(&resolved_obj_type, self_struct_def, resolving);
-                match self.type_store.get(resolved_obj_type.get_id()).clone() {
-                    TypeKind::CompositeDefinition(owner) | TypeKind::CompositeInstance(owner) => {
-                        if !self.type_store.is_stdlib_file(ty.span.file_id)
-                            && owner.borrow().name.as_str() == "String"
-                            && field.as_str() == "Storage"
-                        {
-                            self.errors.push(Located::new(
-                                SemanticError::InvalidType {
-                                    message: "String storage is private".into(),
-                                },
-                                ty.span,
-                            ));
-                            let invalid = self.type_store.add(TypeKind::Invalid);
-                            self.type_store.set(ty.get_id(), invalid);
-                        } else if let Some(nested_type) =
-                            self.resolve_member_type(&owner, field, resolving)
-                        {
-                            self.type_store.set(ty.get_id(), nested_type.get_id());
-                        } else {
-                            self.errors.push(Located::new(
-                                SemanticError::TypeNotFound {
-                                    name: format!("{}.{field}", owner.borrow().name),
-                                },
-                                ty.span,
-                            ));
-                            let invalid = self.type_store.add(TypeKind::Invalid);
-                            self.type_store.set(ty.get_id(), invalid);
-                        }
-                    }
-                    i => {
-                        self.errors.push(Located::new(
-                            SemanticError::InvalidAccessExpression {
-                                message: format!("cannot access type member on `{}`", i),
-                            },
-                            ty.span,
-                        ));
-                        let invalid_id = self.type_store.add(TypeKind::Invalid);
-                        self.type_store.set(ty.get_id(), invalid_id);
-                    }
-                }
+                let nested_type =
+                    self.member_binding(obj_id, field, ty.span, self_struct_def, resolving);
+                let result = match nested_type {
+                    Some(binding) => self.resolve_alias(binding, &[], ty.span, resolving),
+                    None => self.invalid_type(ty.span),
+                };
+                self.type_store.set(ty.get_id(), result.get_id());
             }
             _ => (),
         };

@@ -363,10 +363,10 @@ ParamModeRule: ParamMode = {
 };
 
 TypeStmt: Stmt = {
-    <start:@L> <vis: ("pub")?> "type" <name:Ident> "=" <ty:Type> ";" <end:@R> => {
+    <start:@L> <vis: ("pub")?> "type" <name:Ident> <params:("<" <Comma<Ident>> ">")?> "=" <ty:Type> ";" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Stmt {
-            kind: StmtKind::Type(vis.is_some(), (name, ty)),
+            kind: StmtKind::Type(vis.is_some(), (name, ty), params.unwrap_or_default()),
             span
         }
     }
@@ -748,15 +748,7 @@ Type: Type = {
         let id = type_store.add(TypeKind::GenericInstance(base, vec![inner.get_id()]));
         Type::new(id, SimpleSpan::new(inner.span.start, end, file_id))
     },
-    TypePath,
-    <start:@L> <name:Ident> "<" <args:Comma<Type>> ">" <members:("." <Ident>)*> <last:@R> => {
-        let base = type_store.add(TypeKind::Named(name));
-        let mut id = type_store.add(TypeKind::GenericInstance(base, args.into_iter().map(|t| t.get_id()).collect()));
-        for member in members {
-            id = type_store.add(TypeKind::Access(id, member));
-        }
-        Type::new(id, SimpleSpan::new(start, last, file_id))
-    },
+    AppliedTypePath,
 
     <start:@L> "Nil" <end:@R> => 
         Type::new(type_store.add(TypeKind::Nil), SimpleSpan::new(start, end, file_id)),
@@ -781,6 +773,24 @@ Type: Type = {
     },
 };
 
+
+// Generic arguments apply to the immediately preceding path component.
+AppliedTypePath: Type = {
+    <start:@L> <name:Ident> <args:OptGenericArgs> <end:@R> => {
+        let mut id = type_store.add(TypeKind::Named(name));
+        if let Some(args) = args {
+            id = type_store.add(TypeKind::GenericInstance(id, args.into_iter().map(|t| t.get_id()).collect()));
+        }
+        Type::new(id, SimpleSpan::new(start, end, file_id))
+    },
+    <path:AppliedTypePath> "." <name:Ident> <args:OptGenericArgs> <end:@R> => {
+        let mut id = type_store.add(TypeKind::Access(path.get_id(), name));
+        if let Some(args) = args {
+            id = type_store.add(TypeKind::GenericInstance(id, args.into_iter().map(|t| t.get_id()).collect()));
+        }
+        Type::new(id, SimpleSpan::new(path.span.start, end, file_id))
+    },
+};
 
 TypePath: Type = {
     <start:@L> <first:Ident> <end:@R> => Type::new(type_store.add(TypeKind::Named(first)), SimpleSpan::new(start, end, file_id)),
