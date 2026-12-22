@@ -12,41 +12,41 @@ when it helps complete a whole task, not just when it removes characters.
 repo-native agent guidance and checkable feedback. Its Rust-like syntax and
 proof system are not goals for Real.
 
-## Delivery order
+## Initial features
 
-The items below describe the intended design, not a list of shipped features.
 [SYNTAX.md](../SYNTAX.md) documents the supported language; [AGENTS.md](../AGENTS.md)
 points to runnable examples and available checks.
 
-1. **Quiet checking and actionable diagnostics.** Add a frontend-only
-   `--check` that succeeds silently, and a JSON mode for tools. Diagnostics
-   should have stable codes, a path, a precise range and a short message. Offer
-   a suggested edit only when it is reliable. Recover at safe boundaries
-   where possible without inventing follow-on errors. Do not require native
-   linking or write a package lock. Keep AST and MIR dumps opt-in.
-2. **Explicit, typed `try` for `Result`.** In a `Result`-returning function,
-   `let value = try readValue();` evaluates the operand once, takes the success
-   payload or returns the error unchanged. The enclosing function must have
-   the same error type. Preserve ordinary scope cleanup and moves on both
-   paths. No hidden conversion, exception or new runtime mechanism. Use
-   exhaustive `match` to recover or change the error type.
-3. **Expression-bodied closures.** Allow `items.map(fn(x) => x * 2)` alongside
-   the existing `items.map(fn(x) { ret x * 2; })`. Keep the `fn` cue, contextual
-   typing and capture rules. Keep block bodies for multiple statements.
-4. **Later candidate: named field shorthand.** Consider `new User { name, age }`
-   for fields whose names match local bindings, after measuring its value.
-   Keep `new` and named fields; no separate positional constructor syntax is
-   needed for this change.
+1. **Quiet frontend checks.** [`--check`](CHECK.md) succeeds silently;
+   `--check --format json` reports machine-readable diagnostics on failure.
+   Parse/import checks still stop at the first failure; better error recovery
+   and reliable suggested edits remain follow-ups.
+2. **Explicit, typed `try` for `Result`.** A local initializer such as
+   `let value = try readValue();` evaluates its operand once and either
+   yields the success payload or returns the error unchanged with normal
+   cleanup. The enclosing function must have the same error type. Use
+   exhaustive `match` to recover or change error types. A standalone `try`
+   statement can discard a success value; bind to a local before using a
+   success value inside a larger expression.
+3. **Expression-bodied closures.** `items.map(fn(x) => x * 2)` is shorthand
+   for `items.map(fn(x) { ret x * 2; })`. Both use the same contextual typing
+   and capture rules; keep block bodies for multiple statements.
+
+## Deferred
+
+Consider named-field shorthand (`new User { name, age }`) only after measuring
+its value. It is not supported yet. Keep `new` and named fields rather than
+introducing positional constructors for this change.
 
 Preserve `T?`, exhaustive matches, explicit ownership modes and existing
-brace/semicolon conventions. The formatter and language server are out of
-scope. Land and test each step independently; avoid unrelated syntax rewrites.
+brace/semicolon conventions. The formatter, language server and unrelated
+syntax rewrites are out of scope.
 
 ## What we have measured
 
-- The existing `--analyze-only` emitted about 11,000 tokens of AST
+- In the pre-feature baseline, `--analyze-only` emitted about 11,000 tokens of AST
   and standard-library output for the 22-line greeting example. This measures
-  current tool output, not an agent run. A missing semicolon in a test source
+  baseline tool output, not an agent run. A missing semicolon in a test source
   pointed at the next statement and listed 21 expected terminals.
 - In equivalent source sketches, explicit `try` reduced a two-step pipeline
   function from **67 to 41 tokens**, and expression closures reduced a
