@@ -7,7 +7,6 @@ use cranelift_object::ObjectModule;
 use func_translator::FunctionTranslator;
 use std::rc::Rc;
 use syntax::ast;
-use syntax::ty;
 use target_lexicon::Triple;
 
 use crate::*;
@@ -226,14 +225,22 @@ impl Compiler {
         prototype: &ast::Prototype,
         linkage: Linkage,
     ) -> Result<Signature, Located<CodegenError>> {
-        let sig = self.translate_signature(prototype)?;
+        let foreign = if prototype.is_extern {
+            ffi::ForeignAbi::for_prototype(prototype, &mut self.layouts, &self.store)?
+        } else {
+            None
+        };
+        let sig = self.translate_signature(prototype, foreign.as_ref())?;
 
         let func_id = self
             .module
             .declare_function(prototype.name.as_str(), linkage, &sig)
             .map_err(module_error(prototype.ty.span))?;
 
-        self.fn_env.insert(prototype.name, func_id);
+        self.fn_env.ids.insert(prototype.name, func_id);
+        if let Some(foreign) = foreign {
+            self.fn_env.foreign.insert(prototype.name, foreign);
+        }
 
         Ok(sig)
     }
@@ -257,7 +264,7 @@ impl Compiler {
         );
         translator.translate_func(func)?;
 
-        let func_id = self.fn_env.get(&func.prototype.name).ok_or_else(|| {
+        let func_id = self.fn_env.ids.get(&func.prototype.name).ok_or_else(|| {
             Located::new(
                 CodegenError::UndefinedFunction {
                     name: func.prototype.name.to_string(),
@@ -280,31 +287,27 @@ impl Compiler {
     fn translate_signature(
         &mut self,
         proto: &ast::Prototype,
+        foreign: Option<&ffi::ForeignAbi>,
     ) -> Result<Signature, Located<CodegenError>> {
         let mut sig = self.module.make_signature();
         let ptr = self.module.target_config().pointer_type();
         let result = self.layouts.get(&proto.ty, &self.store)?;
-        let check_abi = |ty: &ty::Type, layout: &Layout| {
-            if proto.is_extern && layout.indirect() {
-                return Err(Located::new(
-                    CodegenError::UnsupportedOperation {
-                        message: "Aggregate values in extern signatures need a platform ABI".into(),
-                    },
-                    ty.span,
-                ));
-            }
-            Ok(())
-        };
-        check_abi(&proto.ty, &result)?;
-        // The caller owns the destination for an aggregate return.
-        if result.indirect() {
+        // The caller owns the destination for an internal aggregate return.
+        if let Some(aggregate) = foreign.and_then(|abi| abi.result.as_ref()) {
+            sig.returns
+                .extend(aggregate.lanes.iter().map(|lane| AbiParam::new(lane.ty)));
+        } else if result.indirect() {
             sig.params.push(AbiParam::new(ptr));
         } else if let Some(ty) = result.scalar {
             sig.returns.push(AbiParam::new(ty));
         }
-        for ((_, ty), mode) in proto.args.iter().zip(&proto.modes) {
+        for (index, ((_, ty), mode)) in proto.args.iter().zip(&proto.modes).enumerate() {
+            if let Some(aggregate) = foreign.and_then(|abi| abi.params[index].as_ref()) {
+                sig.params
+                    .extend(aggregate.lanes.iter().map(|lane| AbiParam::new(lane.ty)));
+                continue;
+            }
             let layout = self.layouts.value(ty, &self.store)?;
-            check_abi(ty, &layout)?;
             let param = if *mode == ast::ParamMode::Mutate {
                 ptr
             } else {
