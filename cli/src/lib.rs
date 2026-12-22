@@ -1,7 +1,7 @@
 use ariadne::{Report, Source};
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
-use errors::IntoDiagnosticReport;
+use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
 use std::{collections::HashMap, path::Path};
 
@@ -56,7 +56,7 @@ pub fn compile_file(
     let absolute = std::path::absolute(file_name).map_err(|err| {
         let name = Box::leak(file_name.display().to_string().into_boxed_str());
         let span = errors::SimpleSpan::dummy(errors::FileId::new(name));
-        let report = Report::build(ariadne::ReportKind::Error, span)
+        let report = error_report(span)
             .with_message(format!("Cannot resolve {name}: {err}"))
             .finish();
         (

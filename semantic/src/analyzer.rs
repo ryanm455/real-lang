@@ -332,28 +332,7 @@ impl Analyzer {
 
         self.analysis_depth += 1;
         self.extract_generic_methods(ast);
-        // Pass 1: Register all top-level declarations (names only)
-        let mut declarations = HashSet::new();
-        for stmt in ast.iter() {
-            let name = match &stmt.kind {
-                StmtKind::Struct(def) => Some(def.name),
-                StmtKind::Protocol(def) => Some(def.name),
-                StmtKind::Type(_, (name, _), _) => Some(*name),
-                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
-                _ => None,
-            };
-            if let Some(name) = name
-                && !declarations.insert(name)
-            {
-                return Err(vec![Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Duplicate declaration of {name}"),
-                    },
-                    stmt.span,
-                )]);
-            }
-            self.register_names(stmt);
-        }
+        self.register_scope_names(ast)?;
         self.capture_aliases(ast);
         ast.retain(|stmt| !self.register_template(stmt));
         for stmt in ast.iter() {
@@ -399,6 +378,34 @@ impl Analyzer {
 
         self.symbol_table.exit_scope();
 
+        Ok(())
+    }
+
+    fn register_scope_names(
+        &mut self,
+        statements: &[Stmt],
+    ) -> Result<(), Vec<Located<SemanticError>>> {
+        let mut declarations = HashSet::new();
+        for stmt in statements {
+            let name = match &stmt.kind {
+                StmtKind::Struct(def) => Some(def.name),
+                StmtKind::Protocol(def) => Some(def.name),
+                StmtKind::Type(_, (name, _), _) => Some(*name),
+                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !declarations.insert(name)
+            {
+                return Err(vec![Located::new(
+                    SemanticError::InvalidTypeDeclaration {
+                        message: format!("Duplicate declaration of {name}"),
+                    },
+                    stmt.span,
+                )]);
+            }
+            self.register_names(stmt);
+        }
         Ok(())
     }
 
@@ -589,10 +596,18 @@ impl Analyzer {
             StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, resolving),
             StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), resolving),
             StmtKind::Struct(uncomp_ty) => {
-                let owner = self.symbol_table.lookup(&uncomp_ty.name).unwrap();
-                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                let Some(TypeKind::CompositeDefinition(cp)) = self
+                    .symbol_table
+                    .lookup(&uncomp_ty.name)
+                    .map(|ty| ty.get_kind(&self.type_store).clone())
                 else {
-                    unreachable!()
+                    self.errors.push(Located::new(
+                        SemanticError::Redeclaration {
+                            name: uncomp_ty.name.to_string(),
+                        },
+                        stmt.span,
+                    ));
+                    return;
                 };
 
                 for stmt in &uncomp_ty.body {
@@ -1043,9 +1058,7 @@ impl Analyzer {
                 // Methods also enter here without a standalone declaration pass.
                 self.resolve_signature(&f.borrow().prototype, resolving);
                 self.register_prototype_args(&f.borrow().prototype);
-                for stmt in f.borrow().body.iter() {
-                    self.register_names(stmt);
-                }
+                self.register_scope_names(&f.borrow().body)?;
 
                 self.capture_aliases(&f.borrow().body);
                 for stmt in f.borrow().body.iter() {
@@ -1064,10 +1077,16 @@ impl Analyzer {
                 self.symbol_table.exit_scope();
             }
             StmtKind::Struct(uncomp_composite_ty) => {
-                let owner = *self.symbol_table.lookup(&uncomp_composite_ty.name).unwrap();
-                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                let owner = self.symbol_table.lookup(&uncomp_composite_ty.name).copied();
+                let Some((owner, TypeKind::CompositeDefinition(cp))) =
+                    owner.map(|ty| (ty, ty.get_kind(&self.type_store).clone()))
                 else {
-                    unreachable!()
+                    return Err(vec![Located::new(
+                        SemanticError::Redeclaration {
+                            name: uncomp_composite_ty.name.to_string(),
+                        },
+                        stmt.span,
+                    )]);
                 };
                 self.symbol_table.enter_scope();
                 self.symbol_table.add_symbol(Symbol::intern("Self"), owner);

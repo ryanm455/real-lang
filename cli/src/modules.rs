@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ariadne::{Config, IndexType, Label, Report, ReportKind, Source};
-use errors::{FileId, IntoDiagnosticReport, SimpleSpan};
+use ariadne::{Label, Source};
+use errors::{FileId, IntoDiagnosticReport, SimpleSpan, error_report};
 use symbols::interner::Symbol;
 use syntax::{
     SourceOrigin,
@@ -64,9 +64,7 @@ struct Loader {
 
 fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
     let message = message.into();
-    let builder = Report::build(ReportKind::Error, span)
-        .with_config(Config::default().with_index_type(IndexType::Byte))
-        .with_message(&message);
+    let builder = error_report(span).with_message(&message);
     let builder = if span.start == span.end {
         builder
     } else {
