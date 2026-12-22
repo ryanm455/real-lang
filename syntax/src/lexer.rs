@@ -33,6 +33,8 @@ pub enum Token {
     In,
     #[token("ret")]
     Ret,
+    #[token("try")]
+    Try,
     #[token("break")]
     Break,
     #[token("continue")]

@@ -150,6 +150,13 @@ pub enum ExprKind {
     Access(Box<Expr>, Symbol),
     StructInstantiation(StructInstantiationExpr),
     Match(MatchExpr),
+    /// Explicit Result propagation. Type checking resolves the enclosing
+    /// return type; ownership lowering fills the failure-edge cleanup.
+    Try {
+        operand: Box<Expr>,
+        return_ty: Option<Type>,
+        cleanup: Vec<Stmt>,
+    },
     Ternary {
         cond: Box<Expr>,
         then: Box<Expr>,
@@ -414,6 +421,7 @@ impl fmt::Display for ExprKind {
                 }
                 f.write_str("}")
             }
+            ExprKind::Try { operand, .. } => write!(f, "try {operand}"),
             ExprKind::Literal(literal) => write!(f, "{literal}"),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             ExprKind::Sequence(effects, value) => {

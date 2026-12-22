@@ -292,7 +292,15 @@ impl Analyzer {
             }
             StmtKind::VarDecl(name, _is_mut, ty, initializer) => {
                 if let Some(expr) = initializer {
-                    if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                    if matches!(expr.kind, ExprKind::Try { .. }) {
+                        self.analyze_try(expr);
+                        if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
+                            self.type_store.set(ty.get_id(), expr.ty.get_id());
+                        } else {
+                            self.resolve_type(ty, None);
+                            self.coerce_expr_error(expr, ty);
+                        }
+                    } else if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
                         // An unannotated binding has no expected type. Resolve its
                         // literals now so later reads see a concrete value.
                         self.analyze_defaulted(expr);
@@ -345,7 +353,16 @@ impl Analyzer {
                 let result: Result<(), Vec<Diagnostic>> = (|| {
                     for member in &mut uncomp_composite_ty.body {
                         if !matches!(member.kind, StmtKind::Type(..)) {
-                            self.analyze_stmt(member)?;
+                            // Field initializers run in constructors, not in an
+                            // enclosing function that happens to declare the type.
+                            if matches!(member.kind, StmtKind::VarDecl(..)) {
+                                let outer = self.return_type.take();
+                                let result = self.analyze_stmt(member);
+                                self.return_type = outer;
+                                result?;
+                            } else {
+                                self.analyze_stmt(member)?;
+                            }
                         }
                     }
                     Ok(())
@@ -355,7 +372,11 @@ impl Analyzer {
                 self.check_conformance(cp, stmt.span);
             }
             StmtKind::Expr(expr) => {
-                self.analyze_expr(expr);
+                if matches!(expr.kind, ExprKind::Try { .. }) {
+                    self.analyze_try(expr);
+                } else {
+                    self.analyze_expr(expr);
+                }
             }
             StmtKind::Prototype(proto) => {
                 self.resolve_signature(proto, None);

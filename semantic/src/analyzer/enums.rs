@@ -90,6 +90,65 @@ impl Analyzer {
         Ok(())
     }
 
+    pub(super) fn analyze_try(&mut self, expr: &mut Expr) {
+        let result = self.check_try(expr);
+        match result {
+            Ok(ty) => self.type_store.set(expr.ty.get_id(), ty.get_id()),
+            Err(error) => self.report_error_and_set_invalid(error.message, expr),
+        }
+    }
+
+    fn check_try(&mut self, expr: &mut Expr) -> Result<Type, Diagnostic> {
+        let ExprKind::Try {
+            operand, return_ty, ..
+        } = &mut expr.kind
+        else {
+            unreachable!("called only for try expressions");
+        };
+        let result_name = Symbol::intern("Result");
+        let Some(target) = self.return_type else {
+            return Err(invalid(
+                expr.span,
+                "try requires an enclosing function returning Result",
+            ));
+        };
+        let Some([_, target_error]): Option<[Type; 2]> = self
+            .specialized_args(target, result_name)
+            .and_then(|args| args.try_into().ok())
+        else {
+            return Err(invalid(
+                expr.span,
+                "try requires an enclosing function with a known Result return type",
+            ));
+        };
+        self.analyze_defaulted(operand);
+        if matches!(operand.ty.get_kind(&self.type_store), TypeKind::Invalid) {
+            return Ok(operand.ty);
+        }
+        let Some([success, error]): Option<[Type; 2]> = self
+            .specialized_args(operand.ty, result_name)
+            .and_then(|args| args.try_into().ok())
+        else {
+            return Err(invalid(expr.span, "try requires a Result operand"));
+        };
+        if !self.type_store.equivalent(
+            error.get_kind(&self.type_store),
+            target_error.get_kind(&self.type_store),
+        ) {
+            return Err(invalid(
+                expr.span,
+                format!(
+                    "try requires the same error type as the enclosing function: expected {}, found {}",
+                    self.type_store
+                        .describe(target_error.get_kind(&self.type_store)),
+                    self.type_store.describe(error.get_kind(&self.type_store)),
+                ),
+            ));
+        }
+        *return_ty = Some(target);
+        Ok(success)
+    }
+
     pub(super) fn check_match(
         &mut self,
         m: &mut MatchExpr,

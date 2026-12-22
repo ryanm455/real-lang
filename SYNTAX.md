@@ -364,7 +364,19 @@ fn narrow(input: Result<Int, String>) -> Result<Int, String> {
 }
 ```
 
-Here `checkLimit` is another fallible function with the same result type. When the caller uses a different error type, call an ordinary conversion function in the `err` arm, such as `err(error) => Result.err(toPublicError(error))`. There is no automatic conversion between different result types or between `Result` and `Optional`, and no implicit propagation or exception handling.
+Here `checkLimit` is another fallible function with the same result type. Use explicit `try` when the current function should return the same error unchanged:
+
+```real-lang
+fn narrow(input: Result<Int, String>) -> Result<Int, String> {
+    let value = try input;
+    let limited = try checkLimit(value);
+    ret Result.ok(limited);
+}
+```
+
+`try` evaluates its operand once. On `ok`, it yields the success payload. On `err`, it returns `Result.err` from the enclosing function, running the usual scope cleanup. The operand and enclosing return must both be `Result` with the same error type; their success types can differ. `try` takes ownership as an ordinary consuming expression does. In particular, a result containing a move-only payload must be owned locally or passed in as a consuming parameter.
+
+Use `try` as the complete initializer of a local binding or as a standalone statement when discarding a success value. For a nested expression such as a function argument, bind `let value = try step();` first, then use `value`. If the caller uses a different error type, use `match` and an ordinary conversion, such as `err(error) => Result.err(toPublicError(error))`. There is no automatic conversion between different result types or between `Result` and `Optional`, and no implicit propagation or exception handling.
 
 Ordinary ownership rules apply. A named result is borrowed by default in a match. Take ownership and use `match consuming` to forward a move-only payload. An unused owned payload is cleaned up on either path. In the [port example](examples/result.rl), a missing or invalid port returns a failure value and the programme continues. A runtime trap, such as indexing an array out of bounds, terminates execution instead; it is not a `Result.err` and cannot be recovered with `match`.
 
