@@ -8,7 +8,7 @@ impl Analyzer {
         int64: Type,
         _byte: Type,
         boolean: Type,
-        builtin: &Rc<RefCell<SyntaxCompositeType>>,
+        builtin: CompositeId,
     ) {
         for (name, parameters, result) in [
             ("io_null", vec![], raw_pointer),

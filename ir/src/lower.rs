@@ -603,15 +603,18 @@ impl Lowerer<'_> {
             ExprKind::Record(fields) => {
                 let is_enum = matches!(
                     expr.ty.get_kind(self.store),
-                    TypeKind::Composite(def) if !def.borrow().cases.is_empty()
+                    TypeKind::Composite(id) if !self.store.composite(*id).cases.is_empty()
                 );
                 let id = dst(self);
                 if is_enum {
                     let (case, payload_expr) = &fields[0];
                     let has_payload = match expr.ty.get_kind(self.store) {
-                        TypeKind::Composite(def) => {
-                            def.borrow().fields.iter().any(|(n, _, _)| n == case)
-                        }
+                        TypeKind::Composite(cid) => self
+                            .store
+                            .composite(*cid)
+                            .fields
+                            .iter()
+                            .any(|(n, _, _)| n == case),
                         _ => false,
                     };
                     let payload = if has_payload {
@@ -653,7 +656,9 @@ impl Lowerer<'_> {
             }
             ExprKind::Array(items) => {
                 let elem_ty = match expr.ty.get_kind(self.store) {
-                    TypeKind::Composite(def) => def.borrow().types[&Symbol::intern("Element")],
+                    TypeKind::Composite(cid) => {
+                        self.store.composite(*cid).types[&Symbol::intern("Element")]
+                    }
                     _ => unreachable!("array literal must have Array<T> type"),
                 };
                 let mut lowered = Vec::with_capacity(items.len());
@@ -848,8 +853,9 @@ impl Lowerer<'_> {
         });
 
         let fields = match subject_ty.get_kind(self.store) {
-            TypeKind::Composite(def) => def
-                .borrow()
+            TypeKind::Composite(cid) => self
+                .store
+                .composite(*cid)
                 .fields
                 .iter()
                 .map(|(n, ty, _)| (*n, *ty))

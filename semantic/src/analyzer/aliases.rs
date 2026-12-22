@@ -8,7 +8,7 @@ pub(super) struct Alias {
     params: Vec<Symbol>,
     target: Type,
     declaration: SimpleSpan,
-    owner: Option<Rc<RefCell<SyntaxCompositeType>>>,
+    owner: Option<CompositeId>,
     pub(super) scope: Option<Rc<SymbolTable<Binding>>>,
 }
 
@@ -20,7 +20,7 @@ impl Analyzer {
         name: Symbol,
         params: &[Symbol],
         target: Type,
-        owner: Option<Rc<RefCell<SyntaxCompositeType>>>,
+        owner: Option<CompositeId>,
         span: SimpleSpan,
     ) -> Type {
         let mut seen = HashSet::new();
@@ -96,9 +96,9 @@ impl Analyzer {
         let Some(alias) = self.aliases.get(&binding.get_id()).cloned() else {
             return binding;
         };
-        let name = alias.owner.as_ref().map_or_else(
+        let name = alias.owner.map_or_else(
             || alias.name.to_string(),
-            |owner| format!("{}.{}", owner.borrow().name, alias.name),
+            |owner| format!("{}.{}", self.type_store.composite(owner).name, alias.name),
         );
         if alias.params.len() != args.len() {
             self.push_decl_err(
@@ -126,7 +126,7 @@ impl Analyzer {
         // arguments retain the caller's types. Make redirects on a fresh copy.
         let scope = alias.scope.map(|scope| (*scope).clone());
         self.with_scope(scope, |this| {
-            this.resolve_type(&target, &alias.owner, resolving);
+            this.resolve_type(&target, alias.owner, resolving);
         });
         self.active_aliases.remove(&alias.declaration);
         if args.is_empty()
@@ -145,14 +145,13 @@ impl Analyzer {
         base: Type,
         args: &[Type],
         span: SimpleSpan,
-        owner: &Option<Rc<RefCell<SyntaxCompositeType>>>,
+        owner: Option<CompositeId>,
         resolving: &mut HashSet<Symbol>,
     ) -> Type {
         match base.get_kind(&self.type_store).clone() {
             TypeKind::Named(name) => {
                 let candidate = owner
-                    .as_ref()
-                    .and_then(|owner| owner.borrow().types.get(&name).copied())
+                    .and_then(|owner| self.type_store.composite(owner).types.get(&name).copied())
                     .or_else(|| self.lookup_type(&name));
                 if let Some(binding) = candidate
                     && self.aliases.contains_key(&binding.get_id())
@@ -190,14 +189,14 @@ impl Analyzer {
         obj: TypeId,
         field: Symbol,
         span: SimpleSpan,
-        owner: &Option<Rc<RefCell<SyntaxCompositeType>>>,
+        owner: Option<CompositeId>,
         resolving: &mut HashSet<Symbol>,
     ) -> Option<Type> {
         let obj = Type::new(obj, span);
         self.resolve_type(&obj, owner, resolving);
         let message = match obj.get_kind(&self.type_store) {
-            TypeKind::Composite(def) => {
-                let def = def.borrow();
+            TypeKind::Composite(cid) => {
+                let def = self.type_store.composite(*cid);
                 if !self.type_store.is_stdlib_file(span.file_id)
                     && def.name.as_str() == "String"
                     && field.as_str() == "Storage"

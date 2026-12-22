@@ -53,8 +53,8 @@ impl Analyzer {
         let ExprKind::Variable(name) = base.kind else {
             return None;
         };
-        let def = self.lookup_struct_def(name)?;
-        (!def.borrow().cases.is_empty()).then_some((name, *case))
+        let cid = self.lookup_struct_def(name)?;
+        (!self.type_store.composite(cid).cases.is_empty()).then_some((name, *case))
     }
 
     pub(super) fn construct_case(
@@ -99,11 +99,11 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
     ) -> Result<Type, Diagnostic> {
         let ty = *self.analyze_expr(&mut m.subject, resolving);
-        let TypeKind::Composite(def) = ty.get_kind(&self.type_store).clone() else {
+        let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store) else {
             return Err(invalid(span, "Expected an enum value in match"));
         };
         let (cases, fields) = {
-            let def = def.borrow();
+            let def = self.type_store.composite(cid);
             (def.cases.clone(), def.fields.clone())
         };
         if cases.is_empty() {

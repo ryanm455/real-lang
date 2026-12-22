@@ -33,7 +33,6 @@ impl Analyzer {
             .collect();
         templates.sort_by_key(|stmt| stmt.span.start);
         let mut declarations = Vec::new();
-        let mut abstract_types = Vec::new();
         for (index, template) in templates.into_iter().enumerate() {
             let (name, params) = match &template.kind {
                 StmtKind::Struct(def) => (def.name, def.generic_params.clone()),
@@ -52,13 +51,7 @@ impl Analyzer {
             let args: Vec<_> = params
                 .iter()
                 .map(|(param, bound)| {
-                    checker.abstract_parameter(
-                        name,
-                        *param,
-                        bound,
-                        &mut resolving,
-                        &mut abstract_types,
-                    )
+                    checker.abstract_parameter(name, *param, bound, &mut resolving)
                 })
                 .collect();
             let mut declaration = match &template.kind {
@@ -102,14 +95,7 @@ impl Analyzer {
         );
         lower.desugar(&mut declarations).map_err(|e| vec![e])?;
         let mut store = lower.into_store();
-        let result = crate::ownership::lower(&mut declarations, &mut store);
-        // Break the temporary method -> receiver reference cycles.
-        for ty in abstract_types {
-            if let Some(def) = ty.get_kind(&store).composite() {
-                def.borrow_mut().methods.clear();
-            }
-        }
-        result.map_err(|e| vec![e])
+        crate::ownership::lower(&mut declarations, &mut store).map_err(|e| vec![e])
     }
 
     fn check_return_paths(&mut self, stmt: &Stmt) {
@@ -124,16 +110,11 @@ impl Analyzer {
         }
     }
 
-    fn opaque_type(
-        &mut self,
-        name: Symbol,
-        span: SimpleSpan,
-        abstract_types: &mut Vec<Type>,
-    ) -> (Type, Rc<RefCell<SyntaxCompositeType>>) {
+    fn opaque_type(&mut self, name: Symbol, span: SimpleSpan) -> (Type, CompositeId) {
         self.type_store
             .abstract_parameters
             .insert(name, ValueSemantics::MoveOnly);
-        let def = Rc::new(RefCell::new(SyntaxCompositeType {
+        let cid = self.type_store.add_composite(SyntaxCompositeType {
             cases: vec![],
             name,
             fields: Vec::new(),
@@ -141,10 +122,9 @@ impl Analyzer {
             types: HashMap::new(),
             conformances: Vec::new(),
             template: None,
-        }));
-        let ty = Type::new(self.type_store.add(TypeKind::Composite(def.clone())), span);
-        abstract_types.push(ty);
-        (ty, def)
+        });
+        let ty = Type::new(self.type_store.add(TypeKind::Composite(cid)), span);
+        (ty, cid)
     }
 
     // A parameter has a unique nominal identity, no fields, and exactly the
@@ -155,27 +135,29 @@ impl Analyzer {
         parameter: Symbol,
         bounds: &GenericBounds,
         resolving: &mut HashSet<Symbol>,
-        abstract_types: &mut Vec<Type>,
     ) -> Type {
         let name = Symbol::intern(&format!("{function}.{parameter}"));
-        let (ty, def) = self.opaque_type(name, bounds.span, abstract_types);
-        self.install_bounds(name, &def, bounds, resolving, abstract_types);
+        let (ty, cid) = self.opaque_type(name, bounds.span);
+        self.install_bounds(name, cid, bounds, resolving);
         ty
     }
 
     fn install_bounds(
         &mut self,
         name: Symbol,
-        def: &Rc<RefCell<SyntaxCompositeType>>,
+        cid: CompositeId,
         bounds: &GenericBounds,
         resolving: &mut HashSet<Symbol>,
-        abstract_types: &mut Vec<Type>,
     ) {
         for bound in &bounds.protocols {
-            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() else {
+            let TypeKind::Protocol(pid) = *bound.get_kind(&self.type_store) else {
                 continue;
             };
-            if protocol.borrow().name.as_str() == "Copyable" {
+            let (proto_name, associated_types, methods) = {
+                let p = self.type_store.protocol(pid);
+                (p.name, p.associated_types.clone(), p.methods.clone())
+            };
+            if proto_name.as_str() == "Copyable" {
                 // No code is emitted here. The concrete specialization determines
                 // which buffers, if any, must be retained for each copy.
                 self.type_store
@@ -183,36 +165,34 @@ impl Analyzer {
                     .insert(name, ValueSemantics::Trivial);
                 continue;
             }
-            def.borrow_mut().conformances.push(protocol.clone());
-            for &associated in &protocol.borrow().associated_types {
+            self.type_store.composite_mut(cid).conformances.push(pid);
+            for associated in associated_types {
                 let qualified = Symbol::intern(&format!("{name}.{associated}"));
-                let (member, member_def) = self.opaque_type(qualified, bound.span, abstract_types);
+                let (member, member_cid) = self.opaque_type(qualified, bound.span);
                 if let Some((_, constraints)) =
                     bounds.associated.iter().find(|(n, _)| *n == associated)
                 {
-                    self.install_bounds(
-                        qualified,
-                        &member_def,
-                        constraints,
-                        resolving,
-                        abstract_types,
-                    );
+                    self.install_bounds(qualified, member_cid, constraints, resolving);
                 }
-                def.borrow_mut().types.insert(associated, member);
+                self.type_store
+                    .composite_mut(cid)
+                    .types
+                    .insert(associated, member);
             }
-            for requirement in &protocol.borrow().methods {
-                let mut method = (**requirement).clone();
+            for requirement in methods {
+                let mut method = (*requirement).clone();
                 // A collection may lend an element instead of returning an owned value.
-                if protocol.borrow().name.as_str() == "Collection" && method.name.as_str() == "[]" {
+                if proto_name.as_str() == "Collection" && method.name.as_str() == "[]" {
                     method.borrows_result = true;
                 }
                 for param in &mut method.params {
-                    param.ty = self.requirement_type(param.ty, def, resolving);
+                    param.ty = self.requirement_type(param.ty, cid, resolving);
                 }
-                method.return_type = self.requirement_type(method.return_type, def, resolving);
+                method.return_type = self.requirement_type(method.return_type, cid, resolving);
                 method.is_pub = true;
-                method.parent = Some(def.clone());
-                def.borrow_mut()
+                method.parent = Some(cid);
+                self.type_store
+                    .composite_mut(cid)
                     .methods
                     .push((method.name, Rc::new(method)));
             }
@@ -220,20 +200,15 @@ impl Analyzer {
     }
 
     pub(super) fn satisfies(&self, arg: Type, bound: Type) -> bool {
-        let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store) else {
+        let TypeKind::Protocol(pid) = *bound.get_kind(&self.type_store) else {
             return false;
         };
-        if protocol.borrow().name.as_str() == "Copyable" {
+        if self.type_store.protocol(pid).name.as_str() == "Copyable" {
             return self.type_store.is_copyable(arg);
         }
         arg.get_kind(&self.type_store)
             .composite()
-            .is_some_and(|def| {
-                def.borrow()
-                    .conformances
-                    .iter()
-                    .any(|p| Rc::ptr_eq(p, protocol))
-            })
+            .is_some_and(|cid| self.type_store.composite(cid).conformances.contains(&pid))
     }
 
     pub(super) fn specialized_name(&self, name: Symbol, generic_args: &[Type]) -> Symbol {
@@ -293,7 +268,7 @@ impl Analyzer {
 
         let mut args = Vec::with_capacity(generic_args.len());
         for ((parameter, bounds), arg) in generic_params.iter().zip(generic_args) {
-            self.resolve_type(arg, &None, &mut HashSet::new());
+            self.resolve_type(arg, None, &mut HashSet::new());
             let kind = arg.get_kind(&self.type_store);
             let resolved = self.type_store.resolved(kind).ok_or_else(|| {
                 Diagnostic::error(
@@ -315,10 +290,10 @@ impl Analyzer {
         span: SimpleSpan,
     ) -> Result<(), Diagnostic> {
         for &bound in &bounds.protocols {
-            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() else {
+            let TypeKind::Protocol(pid) = *bound.get_kind(&self.type_store) else {
                 continue;
             };
-            let name = protocol.borrow().name;
+            let name = self.type_store.protocol(pid).name;
             if name.as_str() == "Copyable"
                 && let Some(checks) = &mut self.deferred_copy_checks
             {
@@ -334,8 +309,7 @@ impl Analyzer {
             let ty = arg
                 .get_kind(&self.type_store)
                 .composite()
-                .cloned()
-                .and_then(|d| self.resolve_member_type(&d, *member, &mut HashSet::new()))
+                .and_then(|cid| self.resolve_member_type(cid, *member, &mut HashSet::new()))
                 .ok_or_else(|| Diagnostic::error(span, format!("Type not found: {qualified}")))?;
             self.check_bounds(qualified, ty, constraints, span)?;
         }
@@ -436,7 +410,7 @@ impl Analyzer {
                     }
                 }
             }
-            let TypeKind::Protocol(protocol) = bound.get_kind(&self.type_store).clone() else {
+            let TypeKind::Protocol(pid) = *bound.get_kind(&self.type_store) else {
                 self.errors.push(Diagnostic::error(
                     bound.span,
                     format!(
@@ -446,18 +420,21 @@ impl Analyzer {
                 ));
                 continue;
             };
-            let name = protocol.borrow().name;
+            let name = self.type_store.protocol(pid).name;
             if !names.insert(name) {
                 self.push_decl_err(format!("Duplicate bound {name} on {param}"), bound.span);
                 continue;
             }
-            let protocol = protocol.borrow();
-            for member in protocol
-                .associated_types
-                .iter()
-                .copied()
-                .chain(protocol.methods.iter().map(|f| f.name))
-            {
+            let members: Vec<Symbol> = {
+                let protocol = self.type_store.protocol(pid);
+                protocol
+                    .associated_types
+                    .iter()
+                    .copied()
+                    .chain(protocol.methods.iter().map(|f| f.name))
+                    .collect()
+            };
+            for member in members {
                 if !requirements.insert(member) {
                     self.push_decl_err(
                         format!("Ambiguous requirement {member} in bounds on {param}"),
@@ -470,7 +447,7 @@ impl Analyzer {
         for (member, constraints) in &bounds.associated {
             if !seen.insert(*member)
                 || !bounds.protocols.iter().any(|bound| {
-                    matches!(bound.get_kind(&self.type_store), TypeKind::Protocol(p) if p.borrow().associated_types.contains(member))
+                    matches!(bound.get_kind(&self.type_store), TypeKind::Protocol(p) if self.type_store.protocol(*p).associated_types.contains(member))
                 })
             {
                 self.push_decl_err(
@@ -519,10 +496,10 @@ impl Analyzer {
                     }
                     return;
                 }
-                let Some(def) = actual.get_kind(&self.type_store).composite() else {
+                let Some(cid) = actual.get_kind(&self.type_store).composite() else {
                     return;
                 };
-                let concrete = def.borrow().name;
+                let concrete = self.type_store.composite(cid).name;
                 if let Some((origin, args)) =
                     self.type_store.specializations.get(&concrete).cloned()
                     && origin == name
@@ -670,10 +647,10 @@ impl Analyzer {
     }
 
     fn generic_method(&self, receiver: Type, member: Symbol) -> Option<(Symbol, Vec<Type>)> {
-        let TypeKind::Composite(def) = receiver.get_kind(&self.type_store) else {
+        let TypeKind::Composite(cid) = *receiver.get_kind(&self.type_store) else {
             return None;
         };
-        let name = def.borrow().name;
+        let name = self.type_store.composite(cid).name;
         let (owner, args) = self
             .type_store
             .specializations
@@ -776,7 +753,7 @@ impl Analyzer {
                         return None;
                     }
                     let target = Type::new(id, span);
-                    this.resolve_type(&target, &None, resolving);
+                    this.resolve_type(&target, None, resolving);
                     Some(target)
                 });
             }
@@ -882,7 +859,7 @@ impl Analyzer {
             let name = self.specialized_name(proto.name, &args);
             f.prototype.name = name;
             f.prototype.generic_params = None;
-            self.resolve_signature(&f.prototype, &None, resolving);
+            self.resolve_signature(&f.prototype, None, resolving);
             let kind = TypeKind::Function(Rc::new(f.prototype.function_type(None)));
             let ty = Type::new(self.type_store.add(kind), span);
             // Publish the signature before checking the body for recursive calls.

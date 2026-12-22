@@ -90,7 +90,7 @@ impl<'a> LambdaLifter<'a> {
     fn lift_match(&mut self, m: &mut MatchExpr) -> Result<(), Diagnostic> {
         self.visit_expr(&mut m.subject)?;
         // The ownership pass synthesizes cleanup matches for both forms.
-        let Some(instance) = m.subject.ty.get_kind(self.store).composite().cloned() else {
+        let Some(cid) = m.subject.ty.get_kind(self.store).composite() else {
             return Err(crate::invalid(
                 m.subject.span,
                 "Expected enum subject during lambda lifting",
@@ -98,8 +98,9 @@ impl<'a> LambdaLifter<'a> {
         };
         for arm in &mut m.arms {
             let binding = arm.binding.map(|name| {
-                let ty = instance
-                    .borrow()
+                let ty = self
+                    .store
+                    .composite(cid)
                     .fields
                     .iter()
                     .find(|(case, _, _)| *case == arm.case)

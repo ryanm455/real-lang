@@ -250,10 +250,10 @@ impl TryAstMut for Desugarer {
                     self.visit_expr(arg)?;
                 }
                 call.generic_args = None;
-                if let Some(parent) = &fn_ty.parent {
+                if let Some(parent) = fn_ty.parent {
                     let call_name = Symbol::intern(&format!(
                         "{}_{}",
-                        parent.borrow().name.as_str(),
+                        self.type_store.composite(parent).name.as_str(),
                         fn_ty.name.as_str(),
                     ));
                     let callee_ty = call.callee.ty;

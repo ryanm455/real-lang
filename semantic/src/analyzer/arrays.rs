@@ -11,8 +11,10 @@ impl Analyzer {
         resolving: &mut HashSet<Symbol>,
     ) -> Result<Type, Diagnostic> {
         let mut visited = false;
-        let element = if let TypeKind::Composite(def) = expected.get_kind(&self.type_store)
-            && let Some(element) = self.type_store.array_element(def.borrow().name)
+        let element = if let TypeKind::Composite(cid) = expected.get_kind(&self.type_store)
+            && let Some(element) = self
+                .type_store
+                .array_element(self.type_store.composite(*cid).name)
         {
             element
         } else {
@@ -74,7 +76,7 @@ impl Analyzer {
         let Some([element]) = call.generic_args.as_deref() else {
             return invalid("Expected one element type");
         };
-        self.resolve_type(element, &None, resolving);
+        self.resolve_type(element, None, resolving);
         let value = *element;
         let ptr = Type::new(
             self.type_store

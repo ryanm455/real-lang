@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use errors::{FileId, SimpleSpan};
 use symbols::interner::Symbol;
 
-use crate::ty::{BuiltinType, LiteralType, Type, TypeId, TypeKind};
+use crate::ty::{
+    BuiltinType, CompositeId, CompositeType, LiteralType, ProtocolId, ProtocolType, Type, TypeId,
+    TypeKind,
+};
 
 /// Immutable identity of a resolved data type within one compilation.
 /// Occurrence IDs belong to inference and must never enter specialization keys.
@@ -28,6 +31,8 @@ pub enum ValueSemantics {
 pub struct TypeStorage {
     types: Vec<TypeKind>,
     slots: Vec<usize>,
+    composites: Vec<CompositeType>,
+    protocols: Vec<ProtocolType>,
     stdlib_files: HashSet<FileId>,
     /// Ownership assumptions used only while checking generic declarations.
     pub abstract_parameters: HashMap<Symbol, ValueSemantics>,
@@ -39,6 +44,30 @@ pub struct TypeStorage {
 impl TypeStorage {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn add_composite(&mut self, def: CompositeType) -> CompositeId {
+        let id = CompositeId(self.composites.len() as u32);
+        self.composites.push(def);
+        id
+    }
+
+    pub fn composite(&self, id: CompositeId) -> &CompositeType {
+        &self.composites[id.0 as usize]
+    }
+
+    pub fn composite_mut(&mut self, id: CompositeId) -> &mut CompositeType {
+        &mut self.composites[id.0 as usize]
+    }
+
+    pub fn add_protocol(&mut self, def: ProtocolType) -> ProtocolId {
+        let id = ProtocolId(self.protocols.len() as u32);
+        self.protocols.push(def);
+        id
+    }
+
+    pub fn protocol(&self, id: ProtocolId) -> &ProtocolType {
+        &self.protocols[id.0 as usize]
     }
 
     pub fn nil(&mut self, span: SimpleSpan) -> Type {
@@ -60,10 +89,7 @@ impl TypeStorage {
     }
 
     pub fn add(&mut self, kind: TypeKind) -> TypeId {
-        let interned = !matches!(
-            kind,
-            TypeKind::Composite(_) | TypeKind::TypeValue(_) | TypeKind::Function(_)
-        );
+        let interned = !matches!(kind, TypeKind::Function(_));
         if interned && let Some(&internal) = self.type_map.get(&kind) {
             return self.alloc_external(internal);
         }
@@ -87,7 +113,7 @@ impl TypeStorage {
     pub fn resolved(&self, kind: &TypeKind) -> Option<ResolvedType> {
         Some(match kind {
             TypeKind::Builtin(b) => ResolvedType::Builtin(b.clone()),
-            TypeKind::Composite(d) => ResolvedType::Composite(d.borrow().name),
+            TypeKind::Composite(id) => ResolvedType::Composite(self.composite(*id).name),
             TypeKind::Nil => ResolvedType::Nil,
             TypeKind::Tuple(items) => ResolvedType::Tuple(
                 items
@@ -125,8 +151,8 @@ impl TypeStorage {
             }
             match store.get(id) {
                 TypeKind::Callable(..) => Shared,
-                TypeKind::Composite(def) => {
-                    let def = def.borrow();
+                TypeKind::Composite(cid) => {
+                    let def = store.composite(*cid);
                     // The library can share the buffer only if detachment can
                     // safely duplicate its elements. Other Drop types are unique.
                     if let Some(element) = store.array_element(def.name) {
@@ -135,7 +161,7 @@ impl TypeStorage {
                     if let Some(semantics) = store.abstract_parameters.get(&def.name) {
                         return *semantics;
                     }
-                    if def.has_destructor() {
+                    if def.has_destructor(store) {
                         return MoveOnly;
                     }
                     def.fields
@@ -165,7 +191,10 @@ impl TypeStorage {
 
     pub fn describe(&self, kind: &TypeKind) -> String {
         match kind {
-            TypeKind::Composite(d) | TypeKind::TypeValue(d) => d.borrow().name.to_string(),
+            TypeKind::Composite(id) | TypeKind::TypeValue(id) => {
+                self.composite(*id).name.to_string()
+            }
+            TypeKind::Protocol(id) => self.protocol(*id).name.to_string(),
             TypeKind::Tuple(items) => {
                 let fields = items
                     .iter()

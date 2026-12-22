@@ -2,11 +2,11 @@
 
 use super::{Analyzer, Binding};
 use errors::{Diagnostic, SimpleSpan};
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{collections::HashSet, rc::Rc};
 use symbols::interner::Symbol;
 use syntax::{
     ast::{ParamMode, Prototype, Stmt, StmtKind},
-    ty::{CompositeType as SyntaxCompositeType, ProtocolType, Type, TypeKind},
+    ty::{CompositeId, CompositeType as SyntaxCompositeType, ProtocolType, Type, TypeKind},
 };
 
 impl Analyzer {
@@ -47,14 +47,10 @@ impl Analyzer {
         );
     }
 
-    pub(super) fn lookup_struct_def(
-        &self,
-        name: Symbol,
-    ) -> Option<Rc<RefCell<SyntaxCompositeType>>> {
-        match self.lookup_type(&name)?.get_kind(&self.type_store) {
-            TypeKind::Composite(def) => Some(def.clone()),
-            _ => None,
-        }
+    pub(super) fn lookup_struct_def(&self, name: Symbol) -> Option<CompositeId> {
+        self.lookup_type(&name)?
+            .get_kind(&self.type_store)
+            .composite()
     }
 
     pub(super) fn resolve_protocol(
@@ -104,13 +100,13 @@ impl Analyzer {
             StmtKind::Prototype(p) => self.register_function(p),
             StmtKind::Fn(f) => self.register_function(&f.prototype),
             StmtKind::Struct(uncomp_composite_ty) => {
-                let def = Rc::new(RefCell::new(SyntaxCompositeType::from(
-                    uncomp_composite_ty.clone(),
-                )));
+                let cid = self
+                    .type_store
+                    .add_composite(SyntaxCompositeType::from(uncomp_composite_ty.clone()));
                 self.symbol_table.add_symbol(
                     uncomp_composite_ty.name,
                     Binding::Type(Type::new(
-                        self.type_store.add(TypeKind::Composite(def)),
+                        self.type_store.add(TypeKind::Composite(cid)),
                         stmt.span,
                     )),
                 );
@@ -122,12 +118,13 @@ impl Analyzer {
                         self.push_decl_err(format!("Duplicate associated type {name}"), stmt.span);
                     }
                 }
-                let protocol_def =
-                    Rc::new(RefCell::new(ProtocolType::from(uncomp_protocol.clone())));
+                let pid = self
+                    .type_store
+                    .add_protocol(ProtocolType::from(uncomp_protocol.clone()));
                 self.symbol_table.add_symbol(
                     uncomp_protocol.name,
                     Binding::Type(Type::new(
-                        self.type_store.add(TypeKind::Protocol(protocol_def)),
+                        self.type_store.add(TypeKind::Protocol(pid)),
                         stmt.span,
                     )),
                 );
@@ -139,7 +136,7 @@ impl Analyzer {
     pub(super) fn resolve_signature(
         &mut self,
         prototype: &Prototype,
-        owner: &Option<Rc<RefCell<SyntaxCompositeType>>>,
+        owner: Option<CompositeId>,
         resolving: &mut HashSet<Symbol>,
     ) {
         if prototype.is_extern && prototype.params.iter().any(|p| p.mode != ParamMode::Borrow) {
@@ -154,7 +151,7 @@ impl Analyzer {
         if let Some(cp) = owner
             && let Some(first) = prototype.params.first()
             && first.name.as_str() == "self"
-            && !matches!(first.ty.get_kind(&self.type_store), TypeKind::Composite(o) if Rc::ptr_eq(o, cp))
+            && !matches!(first.ty.get_kind(&self.type_store), TypeKind::Composite(o) if *o == cp)
         {
             self.push_decl_err(
                 "Receiver type must match the enclosing struct",
@@ -179,10 +176,15 @@ impl Analyzer {
             .then(|| Rc::new(self.symbol_table.clone()));
         for member in &uncomp_ty.body {
             if let StmtKind::Type(_, (name, target), params) = &member.kind {
-                let binding =
-                    self.declare_alias(*name, params, *target, Some(cp.clone()), member.span);
+                let binding = self.declare_alias(*name, params, *target, Some(cp), member.span);
                 self.aliases.get_mut(&binding.get_id()).unwrap().scope = alias_scope.clone();
-                if cp.borrow_mut().types.insert(*name, binding).is_some() {
+                if self
+                    .type_store
+                    .composite_mut(cp)
+                    .types
+                    .insert(*name, binding)
+                    .is_some()
+                {
                     self.push_decl_err(format!("Duplicate associated type {name}"), member.span);
                 }
             }
@@ -197,8 +199,11 @@ impl Analyzer {
             }
             match self.resolve_protocol(*conformance, stmt.span) {
                 Ok(proto_ty) => {
-                    if let TypeKind::Protocol(protocol) = proto_ty.get_kind(&self.type_store) {
-                        cp.borrow_mut().conformances.push(protocol.clone());
+                    if let TypeKind::Protocol(protocol) = *proto_ty.get_kind(&self.type_store) {
+                        self.type_store
+                            .composite_mut(cp)
+                            .conformances
+                            .push(protocol);
                     }
                 }
                 Err(error) => self.errors.push(error),
@@ -226,8 +231,8 @@ impl Analyzer {
 
     pub(super) fn populate_members(&mut self, stmt: &Stmt, resolving: &mut HashSet<Symbol>) {
         match &stmt.kind {
-            StmtKind::Fn(f) => self.resolve_signature(&f.prototype, &None, resolving),
-            StmtKind::Prototype(p) => self.resolve_signature(p, &None, resolving),
+            StmtKind::Fn(f) => self.resolve_signature(&f.prototype, None, resolving),
+            StmtKind::Prototype(p) => self.resolve_signature(p, None, resolving),
             StmtKind::Struct(uncomp_ty) => {
                 let Some(cp) = self.lookup_struct_def(uncomp_ty.name) else {
                     self.errors.push(Diagnostic::error(
@@ -236,12 +241,12 @@ impl Analyzer {
                     ));
                     return;
                 };
-                let owner = Some(cp.clone());
+                let owner = Some(cp);
 
                 for stmt in &uncomp_ty.body {
                     match &stmt.kind {
                         StmtKind::VarDecl(field_name, is_mut, field_ty, _) => {
-                            self.resolve_type(field_ty, &owner, resolving);
+                            self.resolve_type(field_ty, owner, resolving);
                             if !uncomp_ty.cases.is_empty()
                                 && matches!(field_ty.get_kind(&self.type_store), TypeKind::Nil)
                             {
@@ -250,18 +255,23 @@ impl Analyzer {
                                     "Nil cannot be a payload. Declare a case without parentheses",
                                 ));
                             }
-                            cp.borrow_mut()
-                                .fields
-                                .push((*field_name, *field_ty, *is_mut));
+                            self.type_store.composite_mut(cp).fields.push((
+                                *field_name,
+                                *field_ty,
+                                *is_mut,
+                            ));
                         }
                         StmtKind::Fn(method) => {
-                            self.resolve_signature(&method.prototype, &owner, resolving);
-                            let fn_ty = Rc::new(method.prototype.function_type(owner.clone()));
-                            cp.borrow_mut().methods.push((method.prototype.name, fn_ty));
+                            self.resolve_signature(&method.prototype, owner, resolving);
+                            let fn_ty = Rc::new(method.prototype.function_type(owner));
+                            self.type_store
+                                .composite_mut(cp)
+                                .methods
+                                .push((method.prototype.name, fn_ty));
                         }
                         StmtKind::Type(_, (name, _), params) => {
                             if params.is_empty() {
-                                self.resolve_member_type(&cp, *name, resolving);
+                                self.resolve_member_type(cp, *name, resolving);
                             }
                         }
                         i => unreachable!("{i}"),

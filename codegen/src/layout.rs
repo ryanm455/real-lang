@@ -223,8 +223,8 @@ impl Layouts {
                 return Ok(Layout::scalar(types::I8));
             }
             TypeKind::Builtin(BuiltinType::Float(64)) => return Ok(Layout::scalar(types::F64)),
-            TypeKind::Composite(def) => {
-                let def = def.borrow();
+            TypeKind::Composite(id) => {
+                let def = store.composite(*id);
                 array = store.array_element(def.name).is_some();
                 for (name, field, _) in &def.fields {
                     members.push((*name, self.value(field, store)?));

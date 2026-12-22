@@ -115,8 +115,8 @@ fn classify_value(
     // record in the same register class as a bare double.
     let primitive = match ty.get_kind(store) {
         TypeKind::Builtin(_) | TypeKind::Nil => true,
-        TypeKind::Composite(def) => {
-            matches!(def.borrow().name.as_str(), "Int" | "Bool" | "Float")
+        TypeKind::Composite(id) => {
+            matches!(store.composite(*id).name.as_str(), "Int" | "Bool" | "Float")
         }
         _ => false,
     };

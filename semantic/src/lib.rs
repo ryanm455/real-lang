@@ -29,10 +29,10 @@ pub(crate) fn call_unary_method(
     missing: impl FnOnce(Symbol, SimpleSpan) -> Diagnostic,
 ) -> Result<Expr, Diagnostic> {
     let span = arg.span;
-    let Some(def) = target.get_kind(store).composite().cloned() else {
+    let Some(id) = target.get_kind(store).composite() else {
         return Err(invalid(span, "Invalid method target"));
     };
-    let def = def.borrow();
+    let def = store.composite(id);
     let name = Symbol::intern(&format!("{}_{method}", def.name));
     let func = def
         .methods
@@ -40,7 +40,6 @@ pub(crate) fn call_unary_method(
         .find(|(n, f)| n.as_str() == method && f.params.len() == 1)
         .map(|(_, f)| f.clone())
         .ok_or_else(|| missing(def.name, span))?;
-    drop(def);
     let ty = result_ty.unwrap_or(func.return_type);
     let callee_ty = Type::new(store.add(TypeKind::Function(func)), span);
     Ok(Expr::new(

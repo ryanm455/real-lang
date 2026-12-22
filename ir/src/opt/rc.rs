@@ -37,8 +37,8 @@ pub fn run(program: &mut Program, level: OptLevel) -> bool {
 fn is_array_type(ty: Type, store: &TypeStorage) -> bool {
     matches!(
         ty.get_kind(store),
-        TypeKind::Composite(def) if {
-            let d = def.borrow();
+        TypeKind::Composite(id) if {
+            let d = store.composite(*id);
             d.cases.is_empty() && d.name.as_str().starts_with("Array<")
         }
     )
@@ -47,8 +47,8 @@ fn is_array_type(ty: Type, store: &TypeStorage) -> bool {
 fn is_array_or_string(ty: Type, store: &TypeStorage) -> bool {
     matches!(
         ty.get_kind(store),
-        TypeKind::Composite(def) if {
-            let d = def.borrow();
+        TypeKind::Composite(id) if {
+            let d = store.composite(*id);
             d.cases.is_empty()
                 && (d.name.as_str().starts_with("Array<") || d.name.as_str() == "String")
         }

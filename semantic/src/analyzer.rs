@@ -5,7 +5,6 @@ mod enums;
 mod generics;
 mod io;
 use errors::{Diagnostic, FileId, SimpleSpan};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use symbols::interner::Symbol;
@@ -15,8 +14,8 @@ use syntax::ast::{
     ParamMode, Prototype, Stmt, StmtKind, StructInstantiationExpr, UncompiledCompositeType,
 };
 use syntax::ty::{
-    BuiltinType, CompositeType as SyntaxCompositeType, FunctionType, LiteralType, Type, TypeId,
-    TypeKind,
+    BuiltinType, CompositeId, CompositeType as SyntaxCompositeType, FunctionType, LiteralType,
+    Type, TypeId, TypeKind,
 };
 use syntax::type_provider::{ResolvedType, TypeStorage};
 use syntax::visit::{AstMut, walk_expr_mut, walk_stmt_mut};
@@ -87,8 +86,9 @@ impl Analyzer {
         let symbol = Symbol::intern(&op.op.to_string());
         let kind = op.lhs.ty.get_kind(&self.type_store);
         let method = match kind {
-            TypeKind::Composite(def) => def
-                .borrow()
+            TypeKind::Composite(cid) => self
+                .type_store
+                .composite(*cid)
                 .methods
                 .iter()
                 .find(|(name, f)| *name == symbol && !f.is_static && f.params.len() == 2)
@@ -97,15 +97,15 @@ impl Analyzer {
         }
         .ok_or_else(|| {
             let message = match kind {
-                TypeKind::Composite(def)
+                TypeKind::Composite(cid)
                     if self
                         .type_store
                         .abstract_parameters
-                        .contains_key(&def.borrow().name) =>
+                        .contains_key(&self.type_store.composite(*cid).name) =>
                 {
                     format!(
                         "Type parameter {} has no declared requirement for `{symbol}`",
-                        def.borrow().name
+                        self.type_store.composite(*cid).name
                     )
                 }
                 _ => format!(
@@ -140,16 +140,11 @@ impl Analyzer {
         }
     }
 
-    fn add_builtin_type(
-        &mut self,
-        name: &str,
-        ty: BuiltinType,
-        builtin_ty_rc: &Rc<RefCell<SyntaxCompositeType>>,
-    ) -> Type {
+    fn add_builtin_type(&mut self, name: &str, ty: BuiltinType, builtin: CompositeId) -> Type {
         let ty_id = self.type_store.add(TypeKind::Builtin(ty));
         let new_ty = Type::new(ty_id, SimpleSpan::dummy(self.file_id));
-        builtin_ty_rc
-            .borrow_mut()
+        self.type_store
+            .composite_mut(builtin)
             .types
             .insert(Symbol::intern(name), new_ty);
         new_ty
@@ -160,7 +155,7 @@ impl Analyzer {
         name: &str,
         params: Vec<(&str, Type)>,
         return_type: Type,
-        builtin_ty_rc: &Rc<RefCell<SyntaxCompositeType>>,
+        builtin: CompositeId,
     ) {
         let fn_ty = Rc::new(FunctionType {
             borrows_result: false,
@@ -176,18 +171,18 @@ impl Analyzer {
             return_type,
             is_static: true,
             is_pub: true,
-            parent: Some(builtin_ty_rc.clone()),
+            parent: Some(builtin),
             name: Symbol::intern(name),
         });
-        builtin_ty_rc
-            .borrow_mut()
+        self.type_store
+            .composite_mut(builtin)
             .methods
             .push((Symbol::intern(name), fn_ty));
     }
 
     fn add_standard_library_builtins(&mut self) {
         let builtin_sy = Symbol::intern("Builtin");
-        let builtin_ty_rc = Rc::new(RefCell::new(SyntaxCompositeType {
+        let builtin = self.type_store.add_composite(SyntaxCompositeType {
             cases: vec![],
             name: builtin_sy,
             fields: vec![],
@@ -195,16 +190,15 @@ impl Analyzer {
             types: HashMap::new(),
             conformances: vec![],
             template: None,
-        }));
+        });
 
-        let int64_ty = self.add_builtin_type("Int64", BuiltinType::Int(64), &builtin_ty_rc);
-        let byte = self.add_builtin_type("UInt8", BuiltinType::Int(8), &builtin_ty_rc);
-        let float_ty = self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
-        let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
-        let raw_pointer =
-            self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
-        let void = self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
-        self.add_io_builtins(raw_pointer, int64_ty, byte, bool_ty, &builtin_ty_rc);
+        let int64_ty = self.add_builtin_type("Int64", BuiltinType::Int(64), builtin);
+        let byte = self.add_builtin_type("UInt8", BuiltinType::Int(8), builtin);
+        let float_ty = self.add_builtin_type("Float64", BuiltinType::Float(64), builtin);
+        let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, builtin);
+        let raw_pointer = self.add_builtin_type("RawPointer", BuiltinType::RawPointer, builtin);
+        let void = self.add_builtin_type("Void", BuiltinType::Void, builtin);
+        self.add_io_builtins(raw_pointer, int64_ty, byte, bool_ty, builtin);
 
         for (name, params, result) in [
             ("byte_to_int", vec![("byte", byte)], int64_ty),
@@ -225,7 +219,7 @@ impl Analyzer {
                 bool_ty,
             ),
         ] {
-            self.add_builtin_method(name, params, result, &builtin_ty_rc);
+            self.add_builtin_method(name, params, result, builtin);
         }
 
         for (prefix, param, names, result) in [
@@ -261,7 +255,7 @@ impl Analyzer {
                     &format!("{prefix}_{name}"),
                     vec![("a", param), ("b", param)],
                     result,
-                    &builtin_ty_rc,
+                    builtin,
                 );
             }
         }
@@ -270,14 +264,14 @@ impl Analyzer {
                 &format!("float64_{name}"),
                 vec![("value", float_ty)],
                 float_ty,
-                &builtin_ty_rc,
+                builtin,
             );
         }
 
         self.symbol_table.add_symbol(
             builtin_sy,
             Binding::Type(Type::new(
-                self.type_store.add(TypeKind::Composite(builtin_ty_rc)),
+                self.type_store.add(TypeKind::Composite(builtin)),
                 SimpleSpan::dummy(self.file_id),
             )),
         );
@@ -318,10 +312,13 @@ impl Analyzer {
     }
 
     fn specialized_args(&self, ty: Type, origin: Symbol) -> Option<Vec<Type>> {
-        let TypeKind::Composite(def) = ty.get_kind(&self.type_store) else {
+        let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store) else {
             return None;
         };
-        let (name, args) = self.type_store.specializations.get(&def.borrow().name)?;
+        let (name, args) = self
+            .type_store
+            .specializations
+            .get(&self.type_store.composite(cid).name)?;
         (*name == origin).then(|| args.clone())
     }
 
@@ -422,7 +419,7 @@ impl Analyzer {
         self.analysis_depth += 1;
         let result = (|| {
             let expected_ret = if let Some(proto) = prototype {
-                self.resolve_signature(proto, &None, resolving);
+                self.resolve_signature(proto, None, resolving);
                 self.register_prototype_args(proto);
                 self.return_type = Some(proto.ty);
                 Some(proto.ty)
@@ -511,33 +508,36 @@ impl Analyzer {
     fn requirement_type(
         &mut self,
         ty: Type,
-        cp: &Rc<RefCell<SyntaxCompositeType>>,
+        cp: CompositeId,
         resolving: &mut HashSet<Symbol>,
     ) -> Type {
         // Nested tuple and generic arguments also have mutable occurrence IDs.
         let local = self.substitute_type(&ty, &HashMap::new());
-        self.resolve_type(&local, &Some(cp.clone()), resolving);
+        self.resolve_type(&local, Some(cp), resolving);
         local
     }
 
     fn check_conformance(
         &mut self,
-        cp: &Rc<RefCell<SyntaxCompositeType>>,
+        cp: CompositeId,
         resolving: &mut HashSet<Symbol>,
         span: SimpleSpan,
     ) -> Result<(), Vec<Diagnostic>> {
-        let protocols = cp.borrow().conformances.to_vec();
+        let cp_name = self.type_store.composite(cp).name;
+        let protocols = self.type_store.composite(cp).conformances.clone();
 
-        for protocol in &protocols {
+        for pid in protocols {
+            let (proto_name, associated_types, req_methods) = {
+                let p = self.type_store.protocol(pid);
+                (p.name, p.associated_types.clone(), p.methods.clone())
+            };
             let mut missing = false;
-            for name in &protocol.borrow().associated_types {
-                if !cp.borrow().types.contains_key(name) {
+            for name in associated_types {
+                if !self.type_store.composite(cp).types.contains_key(&name) {
                     missing = true;
                     self.push_decl_err(
                         format!(
-                            "{} is missing associated type {name} required by {}",
-                            cp.borrow().name,
-                            protocol.borrow().name
+                            "{cp_name} is missing associated type {name} required by {proto_name}"
                         ),
                         span,
                     );
@@ -546,9 +546,10 @@ impl Analyzer {
             if missing {
                 continue;
             }
-            for required_method in &protocol.borrow().methods {
-                let provided_method = cp
-                    .borrow()
+            for required_method in req_methods {
+                let provided_method = self
+                    .type_store
+                    .composite(cp)
                     .methods
                     .iter()
                     .find(|(name, _)| name.as_str() == required_method.name.as_str())
@@ -557,8 +558,7 @@ impl Analyzer {
                     self.errors.push(Diagnostic::error(
                         span,
                         format!(
-                            "Method not found in struct {}: {}",
-                            cp.borrow().name,
+                            "Method not found in struct {cp_name}: {}",
                             required_method.name
                         ),
                     ));
@@ -605,8 +605,10 @@ impl Analyzer {
                             span,
                             format!(
                                 "Type mismatch: expected {}, found {}",
-                                required.get_kind(&self.type_store),
-                                provided.get_kind(&self.type_store)
+                                self.type_store
+                                    .describe(required.get_kind(&self.type_store)),
+                                self.type_store
+                                    .describe(provided.get_kind(&self.type_store))
                             ),
                         ));
                     }
@@ -668,19 +670,18 @@ impl Analyzer {
             TypeKind::UnresolvedLiteral(LiteralType::Bool) => "ExpressibleByBooleanLiteral",
             _ => return false,
         };
-        let TypeKind::Composite(def) = target else {
+        let TypeKind::Composite(cid) = target else {
             return false;
         };
+        let def = self.type_store.composite(cid);
         if !def
-            .borrow()
             .conformances
             .iter()
-            .any(|p| p.borrow().name.as_str() == protocol)
+            .any(|&p| self.type_store.protocol(p).name.as_str() == protocol)
         {
             return false;
         }
         let Some(inner_ty) = def
-            .borrow()
             .methods
             .iter()
             .find(|(name, f)| name.as_str() == "init" && f.params.len() == 1)
@@ -811,13 +812,13 @@ impl Analyzer {
                         self.type_store.set(ty.get_id(), expr.ty.get_id());
                     } else {
                         // An explicit type was provided. Check if the initializer can be coerced.
-                        self.resolve_type(ty, &None, resolving);
+                        self.resolve_type(ty, None, resolving);
                         self.check_expected(expr, *ty, resolving);
                         self.default_unresolved_in_expr(expr);
                     }
                 } else {
                     // A declaration without an initializer must have an explicit type.
-                    self.resolve_type(ty, &None, resolving);
+                    self.resolve_type(ty, None, resolving);
                     if ty.get_kind(&self.type_store) == &TypeKind::Unknown {
                         self.errors.push(Diagnostic::error(
                             ty.span,
@@ -835,7 +836,7 @@ impl Analyzer {
                         format!("Redeclaration of variable: {}", uncomp_composite_ty.name),
                     )]);
                 };
-                let TypeKind::Composite(cp) = owner.get_kind(&self.type_store).clone() else {
+                let TypeKind::Composite(cp) = *owner.get_kind(&self.type_store) else {
                     return Err(vec![Diagnostic::error(
                         stmt.span,
                         format!("Redeclaration of variable: {}", uncomp_composite_ty.name),
@@ -844,7 +845,14 @@ impl Analyzer {
                 self.symbol_table.enter_scope();
                 self.symbol_table
                     .add_symbol(Symbol::intern("Self"), Binding::Type(owner));
-                for (&name, &ty) in &cp.borrow().types {
+                let member_types: Vec<_> = self
+                    .type_store
+                    .composite(cp)
+                    .types
+                    .iter()
+                    .map(|(&name, &ty)| (name, ty))
+                    .collect();
+                for (name, ty) in member_types {
                     self.symbol_table.add_symbol(name, Binding::Type(ty));
                 }
                 let result: Result<(), Vec<Diagnostic>> = (|| {
@@ -857,13 +865,13 @@ impl Analyzer {
                 })();
                 self.symbol_table.exit_scope();
                 result?;
-                self.check_conformance(&cp, resolving, stmt.span)?;
+                self.check_conformance(cp, resolving, stmt.span)?;
             }
             StmtKind::Expr(expr) => {
                 self.analyze_expr(expr, resolving);
             }
             StmtKind::Prototype(proto) => {
-                self.resolve_signature(proto, &None, resolving);
+                self.resolve_signature(proto, None, resolving);
             }
             StmtKind::Type(_, (name, _), params) => {
                 if params.is_empty()
@@ -921,12 +929,12 @@ impl Analyzer {
                     ));
                 }
                 let ty = if matches!(ty.get_kind(&self.type_store), TypeKind::Named(_)) {
-                    *self.resolve_type(&ty, &None, resolving)
+                    *self.resolve_type(&ty, None, resolving)
                 } else {
                     ty
                 };
-                if let TypeKind::Composite(def) = ty.get_kind(&self.type_store).clone() {
-                    let id = self.type_store.add(TypeKind::TypeValue(def));
+                if let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store) {
+                    let id = self.type_store.add(TypeKind::TypeValue(cid));
                     self.type_store.set(expr.ty.get_id(), id);
                 } else {
                     self.type_store.set(expr.ty.get_id(), ty.get_id());
@@ -939,7 +947,7 @@ impl Analyzer {
                     ));
                 }
                 let ty = if matches!(ty.get_kind(&self.type_store), TypeKind::Named(_)) {
-                    *self.resolve_type(&ty, &None, resolving)
+                    *self.resolve_type(&ty, None, resolving)
                 } else {
                     ty
                 };
@@ -1013,9 +1021,9 @@ impl Analyzer {
             },
             ExprKind::Literal(syntax::ast::Literal::Str(text)) => {
                 if let Some(ty) = self.lookup_type(&Symbol::intern("String"))
-                    && let TypeKind::Composite(def) = ty.get_kind(&self.type_store).clone()
+                    && let TypeKind::Composite(cid) = *ty.get_kind(&self.type_store)
                     && let Some(storage) =
-                        self.resolve_member_type(&def, Symbol::intern("Storage"), resolving)
+                        self.resolve_member_type(cid, Symbol::intern("Storage"), resolving)
                 {
                     let bytes = Expr {
                         kind: ExprKind::Literal(syntax::ast::Literal::Str(std::mem::take(text))),
@@ -1030,7 +1038,7 @@ impl Analyzer {
             }
             ExprKind::Literal(lit) => {
                 let literal_type = lit.literal_type(expr.span, &mut self.type_store);
-                self.resolve_type(&literal_type, &None, resolving);
+                self.resolve_type(&literal_type, None, resolving);
                 self.type_store.set(expr.ty.get_id(), literal_type.get_id());
             }
             ExprKind::Variable(name) => {
@@ -1101,7 +1109,7 @@ impl Analyzer {
                     syntax::ast::UnaryOp::Neg | syntax::ast::UnaryOp::Pos => {
                         let operand = op.rhs.ty.get_kind(&self.type_store);
                         if matches!(operand, TypeKind::UnresolvedLiteral(LiteralType::Float))
-                            || matches!(operand, TypeKind::Composite(def) if def.borrow().name.as_str() == "Float")
+                            || matches!(operand, TypeKind::Composite(cid) if self.type_store.composite(*cid).name.as_str() == "Float")
                         {
                             "Float"
                         } else {
@@ -1322,10 +1330,11 @@ impl Analyzer {
         }
         let lhs_ty = lhs.ty;
         match self.type_store.get(lhs_ty.get_id()).clone() {
-            TypeKind::Composite(composite_type) => {
-                let name = composite_type.borrow().name;
+            TypeKind::Composite(cid) => {
+                let def = self.type_store.composite(cid);
+                let name = def.name;
                 let member = field_name.as_str();
-                if !composite_type.borrow().cases.is_empty() {
+                if !def.cases.is_empty() {
                     self.report_error_and_set_invalid(
                         "Invalid access expression: Use match to access an enum payload",
                         expr,
@@ -1341,8 +1350,9 @@ impl Analyzer {
                 if let Some(element) = array_element
                     && member == "[]"
                     && self.type_store.requires_drop(element)
-                    && let Some((_, method)) = composite_type
-                        .borrow()
+                    && let Some((_, method)) = self
+                        .type_store
+                        .composite(cid)
                         .methods
                         .iter()
                         .find(|(n, _)| n == field_name)
@@ -1355,19 +1365,23 @@ impl Analyzer {
                     );
                     return;
                 }
-                if let Some((_, field_ty, _)) = composite_type
-                    .borrow()
+                if let Some(field_ty) = self
+                    .type_store
+                    .composite(cid)
                     .fields
                     .iter()
                     .find(|(n, _, _)| n == field_name)
+                    .map(|(_, ty, _)| *ty)
                 {
-                    self.resolve_type(field_ty, &None, resolving);
+                    self.resolve_type(&field_ty, None, resolving);
                     self.type_store.set(expr.ty.get_id(), field_ty.get_id());
-                } else if let Some((_, method_ty)) = composite_type
-                    .borrow()
+                } else if let Some(method_ty) = self
+                    .type_store
+                    .composite(cid)
                     .methods
                     .iter()
                     .find(|f| f.0 == *field_name)
+                    .map(|(_, m)| m.clone())
                 {
                     if !method_ty.is_pub {
                         self.report_error_and_set_invalid(
@@ -1375,7 +1389,7 @@ impl Analyzer {
                             expr,
                         );
                     } else {
-                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty.clone()));
+                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty));
                         self.type_store.set(expr.ty.get_id(), fn_ty);
                     }
                 } else {
@@ -1387,27 +1401,24 @@ impl Analyzer {
                     self.report_error_and_set_invalid(msg, expr);
                 }
             }
-            TypeKind::TypeValue(composite_def) => {
-                if !composite_def.borrow().cases.is_empty() {
+            TypeKind::TypeValue(cid) => {
+                let def = self.type_store.composite(cid);
+                let name = def.name;
+                if !def.cases.is_empty() {
                     self.report_error_and_set_invalid(
                         "Invalid access expression: Use match to access an enum payload",
                         expr,
                     );
-                } else if composite_def
-                    .borrow()
-                    .fields
-                    .iter()
-                    .any(|f| f.0 == *field_name)
-                {
+                } else if def.fields.iter().any(|f| f.0 == *field_name) {
                     self.report_error_and_set_invalid(
                         "Invalid access expression: Cannot access a non static field",
                         expr,
                     );
-                } else if let Some((_, method_ty)) = composite_def
-                    .borrow()
+                } else if let Some(method_ty) = def
                     .methods
                     .iter()
                     .find(|f| f.0 == *field_name)
+                    .map(|(_, m)| m.clone())
                 {
                     if !method_ty.is_static {
                         self.report_error_and_set_invalid(
@@ -1415,19 +1426,14 @@ impl Analyzer {
                             expr,
                         );
                     } else {
-                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty.clone()));
+                        let fn_ty = self.type_store.add(TypeKind::Function(method_ty));
                         self.type_store.set(expr.ty.get_id(), fn_ty);
                     }
-                } else if let Some(ty) =
-                    self.resolve_member_type(&composite_def, *field_name, resolving)
-                {
+                } else if let Some(ty) = self.resolve_member_type(cid, *field_name, resolving) {
                     self.type_store.set(expr.ty.get_id(), ty.get_id());
                 } else {
                     self.report_error_and_set_invalid(
-                        format!(
-                            "Field not found in struct {}: {field_name}",
-                            composite_def.borrow().name
-                        ),
+                        format!("Field not found in struct {name}: {field_name}"),
                         expr,
                     );
                 }
@@ -1522,18 +1528,24 @@ impl Analyzer {
             }
         }
         let mut concrete = self.lookup_type(&inst.name).ok_or_else(missing)?;
-        let base = concrete
+        let base_id = concrete
             .get_kind(&self.type_store)
             .composite()
-            .cloned()
             .ok_or_else(missing)?;
-        if base.borrow().name.as_str() == "File" && !self.can_access_file_storage(span) {
+        if self.type_store.composite(base_id).name.as_str() == "File"
+            && !self.can_access_file_storage(span)
+        {
             return Err(crate::invalid(
                 span,
                 "Use File.openRead or File.openWrite to open a file",
             ));
         }
-        enums::check_constructor(&base.borrow(), case, inst.fields.len(), span)?;
+        enums::check_constructor(
+            self.type_store.composite(base_id),
+            case,
+            inst.fields.len(),
+            span,
+        )?;
         let mut analyzed = HashSet::new();
         let mut seen = HashSet::new();
         for (name, field) in &inst.fields {
@@ -1545,7 +1557,7 @@ impl Analyzer {
             }
         }
         if inst.generic_args.is_none()
-            && let Some(template) = base.borrow().template.clone()
+            && let Some(template) = self.type_store.composite(base_id).template.clone()
         {
             let params = template.generic_params.as_deref().unwrap_or_default();
             let field_types: HashMap<Symbol, Type> = template
@@ -1581,13 +1593,12 @@ impl Analyzer {
         if let Some(args) = inst.generic_args.take() {
             concrete = self.instantiate_struct(inst.name, &args, span)?;
         }
-        let def = concrete
+        let cid = concrete
             .get_kind(&self.type_store)
             .composite()
-            .cloned()
             .ok_or_else(missing)?;
-        inst.name = def.borrow().name;
-        let fields = def.borrow().fields.clone();
+        inst.name = self.type_store.composite(cid).name;
+        let fields = self.type_store.composite(cid).fields.clone();
         for (name, field) in &mut inst.fields {
             let Some((_, ty, _)) = fields.iter().find(|(key, _, _)| key == name) else {
                 return Err(Diagnostic::error(
@@ -1613,16 +1624,16 @@ impl Analyzer {
         let generic_struct_type = self
             .lookup_type(&name)
             .ok_or_else(|| Diagnostic::error(span, format!("Struct not found: {name}")))?;
-        let generic_struct_def = generic_struct_type
+        let cid = generic_struct_type
             .get_kind(&self.type_store)
             .composite()
-            .cloned()
             .ok_or_else(|| Diagnostic::error(span, format!("Type is not generic: {name}")))?;
 
-        let def = generic_struct_def.borrow();
-        let template = def
+        let template = self
+            .type_store
+            .composite(cid)
             .template
-            .as_ref()
+            .clone()
             .ok_or_else(|| Diagnostic::error(span, format!("Type is not generic: {name}")))?;
         let generic_params = template.generic_params.as_ref().unwrap();
         let args = self.resolve_arguments(generic_params, generic_args, span)?;
@@ -1631,7 +1642,7 @@ impl Analyzer {
             return Ok(Type::new(*id, span));
         }
 
-        let (concrete, stmt) = self.build_struct(template, generic_args, cache_key.1, span);
+        let (concrete, stmt) = self.build_struct(&template, generic_args, cache_key.1, span);
         self.pending_stmts.push((stmt, Some(concrete)));
         Ok(concrete)
     }
@@ -1806,22 +1817,22 @@ impl Analyzer {
 
     fn resolve_member_type(
         &mut self,
-        owner: &Rc<RefCell<SyntaxCompositeType>>,
+        owner: CompositeId,
         name: Symbol,
         resolving: &mut HashSet<Symbol>,
     ) -> Option<Type> {
-        let ty = owner.borrow().types.get(&name).copied()?;
+        let ty = self.type_store.composite(owner).types.get(&name).copied()?;
         if self.aliases.contains_key(&ty.get_id()) {
             return Some(self.resolve_alias(ty, &[], ty.span, resolving));
         }
-        self.resolve_type(&ty, &Some(owner.clone()), resolving);
+        self.resolve_type(&ty, Some(owner), resolving);
         Some(ty)
     }
 
     fn resolve_type<'a>(
         &mut self,
         ty: &'a Type,
-        self_struct_def: &Option<Rc<RefCell<SyntaxCompositeType>>>,
+        self_struct_def: Option<CompositeId>,
         resolving: &mut HashSet<Symbol>,
     ) -> &'a Type {
         let current_type_kind = self.type_store.get(ty.get_id()).clone();
@@ -1829,7 +1840,7 @@ impl Analyzer {
             TypeKind::Named(name) => {
                 let resolved_id = if name.as_str() == "Self" {
                     if let Some(ct) = self_struct_def {
-                        self.type_store.add(TypeKind::Composite(ct.clone()))
+                        self.type_store.add(TypeKind::Composite(ct))
                     } else if let Some(owner) = self.lookup_type(&name) {
                         owner.get_id()
                     } else {
@@ -1840,7 +1851,7 @@ impl Analyzer {
                         .get_id()
                     }
                 } else if let Some(owner) = self_struct_def
-                    && let Some(member) = { owner.borrow().types.get(&name).copied() }
+                    && let Some(member) = self.type_store.composite(owner).types.get(&name).copied()
                 {
                     self.resolve_alias(member, &[], ty.span, resolving).get_id()
                 } else if resolving.contains(&name) {

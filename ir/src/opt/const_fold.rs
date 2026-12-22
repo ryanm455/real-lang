@@ -39,9 +39,9 @@ fn is_primitive_scalar(ty: Type, store: &TypeStorage) -> bool {
 fn is_scalar_wrapper(ty: Type, store: &TypeStorage) -> bool {
     matches!(
         ty.get_kind(store),
-        TypeKind::Composite(def)
+        TypeKind::Composite(id)
             if {
-                let d = def.borrow();
+                let d = store.composite(*id);
                 d.cases.is_empty() && d.fields.len() == 1 && is_primitive_scalar(d.fields[0].1, store)
             }
     )
@@ -57,12 +57,10 @@ fn const_size_of(ty: Type, store: &TypeStorage) -> Option<i64> {
         TypeKind::Builtin(BuiltinType::Bool | BuiltinType::Int(8)) => Some(1),
         TypeKind::Builtin(BuiltinType::Int(64) | BuiltinType::Float(64)) => Some(8),
         TypeKind::Nil => Some(0),
-        TypeKind::Composite(def) => {
-            let d = def.borrow();
+        TypeKind::Composite(id) => {
+            let d = store.composite(*id);
             if d.cases.is_empty() && d.fields.len() == 1 {
-                let inner = d.fields[0].1;
-                drop(d);
-                const_size_of(inner, store).filter(|&sz| sz > 0)
+                const_size_of(d.fields[0].1, store).filter(|&sz| sz > 0)
             } else {
                 None
             }

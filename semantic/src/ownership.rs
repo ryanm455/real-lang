@@ -357,19 +357,12 @@ impl<'a> Ownership<'a> {
                 emit(Expr::new(ExprKind::DropClosure(Box::new(value)), nil, span));
                 return Ok(());
             }
-            TypeKind::Composite(def) => {
+            TypeKind::Composite(cid) => {
                 path.push(id);
-                let (cases, fields, has_destructor) = {
-                    let d = def.borrow();
-                    (
-                        d.cases.clone(),
-                        d.fields
-                            .iter()
-                            .map(|(n, ty, _)| (*n, *ty))
-                            .collect::<Vec<_>>(),
-                        d.has_destructor(),
-                    )
-                };
+                let d = self.store.composite(cid);
+                let cases = d.cases.clone();
+                let fields: Vec<_> = d.fields.iter().map(|(n, ty, _)| (*n, *ty)).collect();
+                let has_destructor = d.has_destructor(self.store);
                 if !cases.is_empty() {
                     // The payload slots overlap. Dispatch by tag before projecting any field.
                     let nil = self.store.nil(span);
@@ -456,9 +449,10 @@ impl<'a> Ownership<'a> {
     fn check_write(&self, target: &Expr) -> Result<()> {
         let mut current = target;
         while let ExprKind::Access(base, field) = &current.kind {
-            if let Some(def) = base.ty.get_kind(self.store).composite()
-                && !def
-                    .borrow()
+            if let Some(id) = base.ty.get_kind(self.store).composite()
+                && !self
+                    .store
+                    .composite(id)
                     .fields
                     .iter()
                     .any(|(name, _, mutable)| name == field && *mutable)
@@ -769,7 +763,7 @@ impl<'a> Ownership<'a> {
             loans,
             true,
         )?;
-        let TypeKind::Composite(def) = m.subject.ty.get_kind(self.store).clone() else {
+        let TypeKind::Composite(cid) = *m.subject.ty.get_kind(self.store) else {
             return Err(invalid(span, "Expected enum subject"));
         };
         let before = self.bindings.clone();
@@ -778,8 +772,9 @@ impl<'a> Ownership<'a> {
             self.bindings.clone_from(&before);
             let mut arm_flag = None;
             if let Some(name) = &mut arm.binding {
-                let ty = def
-                    .borrow()
+                let ty = self
+                    .store
+                    .composite(cid)
                     .fields
                     .iter()
                     .find(|(n, _, _)| *n == arm.case)
