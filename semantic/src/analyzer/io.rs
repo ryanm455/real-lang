@@ -1,0 +1,39 @@
+//! Compiler-private bridge used only by the standard library's text I/O.
+use super::*;
+
+impl Analyzer {
+    pub(super) fn add_io_builtins(
+        &mut self,
+        raw_pointer: Type,
+        int64: Type,
+        byte: Type,
+        boolean: Type,
+        builtin: &Rc<RefCell<SyntaxCompositeType>>,
+    ) {
+        for (name, parameters, result) in [
+            ("io_null", vec![], raw_pointer),
+            ("io_is_null", vec![("stream", raw_pointer)], boolean),
+            (
+                "io_open",
+                vec![("path", raw_pointer), ("mode", raw_pointer)],
+                raw_pointer,
+            ),
+            ("io_stdin_byte", vec![], int64),
+            ("io_file_byte", vec![("stream", raw_pointer)], int64),
+            (
+                "io_write_byte",
+                vec![("stream", raw_pointer), ("byte", byte)],
+                boolean,
+            ),
+            ("io_close", vec![("stream", raw_pointer)], boolean),
+        ] {
+            self.add_builtin_method(name, parameters, result, builtin);
+        }
+    }
+
+    pub(super) fn can_access_file_storage(&self, span: SimpleSpan) -> bool {
+        // Names from the bundled standard library are scoped separately from
+        // the entry file; a user file named like the internal file is not trusted.
+        span.file_id == FileId::new("<std/io.rl>") && span.file_id != self.file_id
+    }
+}

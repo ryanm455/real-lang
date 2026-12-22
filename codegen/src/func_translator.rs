@@ -1,5 +1,6 @@
 mod buffers;
 mod enums;
+mod io;
 use cranelift::prelude::IntCC;
 use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
 use cranelift_module::Module;
@@ -362,6 +363,9 @@ impl<'a> FunctionTranslator<'a> {
             }
         };
 
+        if func_name.as_str().starts_with("Builtin_io_") {
+            return self.io_builtin(func_name.as_str(), &arg_values, callee.span);
+        }
         match (func_name.as_str(), arg_values.as_slice()) {
             ("Builtin_write_byte", [byte]) => {
                 // C putchar accepts an unsigned byte promoted to int, including NUL.
