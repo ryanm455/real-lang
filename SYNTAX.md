@@ -420,4 +420,4 @@ A binding such as `let flag = !false;` gets its type from the initializer. Param
 
 ## Reading older examples
 
-Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
+Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign calls use a separate [platform calling convention](docs/FOREIGN_ABI.md); only explicitly supported values can cross the boundary. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
