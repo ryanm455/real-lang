@@ -541,6 +541,22 @@ non-cryptographic collection hashes.
   shifts the dense entries and rebuilds the bucket table to preserve
   order and keep colliding keys reachable.
 
+## Console input and text files
+
+`readLine() -> Result<String?, IOError>` reads one line of UTF-8 from standard input. A newline is not part of the returned text: it removes the trailing LF and an adjacent CR, if present. A blank line is `ok(some(""))`, end-of-file before any bytes is `ok(none())`, and a final line without a newline is still returned. Malformed UTF-8 returns `err(invalidUtf8)` after consuming that line; the next call can read the following line. See [the native example](examples/io.rl).
+
+`File.openRead(path)` opens an existing file, while `File.openWrite(path)` creates or truncates it. Open returns `Result<File, IOError>`. Paths are UTF-8 strings passed to the native filesystem; a path containing NUL is rejected rather than silently shortened. The handle is move-only and its storage cannot be accessed from user code.
+
+These methods require a mutable binding because they change the open stream:
+
+| Operation | Result |
+| --- | --- |
+| `file.readText()` | Remaining file contents as a valid UTF-8 `String`, or a read or encoding error. A file at EOF returns the empty string. |
+| `file.writeText(text)` | Number of UTF-8 bytes accepted by the stream, or a write error. This is buffered; a failed operation can leave a partial write. |
+| `file.close()` | `Result<FileClosed, IOError>`, reporting a flush or close error. The handle is closed even on failure and must not be reused. |
+
+`IOError` cases are `invalidPath`, `openFailed`, `closed`, `wrongMode`, `readFailed`, `writeFailed`, `closeFailed` and `invalidUtf8`. Opening, reading or writing can fail without trapping. A still-open file is closed at scope exit, including an early return; this cleanup cannot report a flush error, so call `close()` explicitly when that can affect correctness. This is a synchronous text API; binary reads, appended writes, seeking and filesystem durability guarantees are outside it.
+
 ## Type inference
 
 A binding such as `let flag = !false;` gets its type from the initializer. Parameters still need annotations. An omitted function result means `Nil`. For a declared result such as `-> Int`, all paths must return a compatible value. See the [inference rules](docs/TYPE_SYSTEM_GUIDE.md#inference-and-coercion-rules) for literal conversions and operators.

@@ -3,6 +3,7 @@ mod arrays;
 mod declarations;
 mod enums;
 mod generics;
+mod io;
 use errors::{FileId, Located, SemanticError, SimpleSpan};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -184,7 +185,9 @@ impl Analyzer {
         );
         let float_ty = self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
-        self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
+        let raw_pointer =
+            self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
+        self.add_io_builtins(raw_pointer, int64_ty, byte, bool_ty, &builtin_ty_rc);
         let void = self.add_builtin_type("Void", BuiltinType::Void, &builtin_ty_rc);
         self.add_builtin_method("write_byte", vec![("byte", byte)], void, &builtin_ty_rc);
 
@@ -1332,6 +1335,19 @@ impl Analyzer {
             );
             return;
         }
+        if !self.can_access_file_storage(expr.span)
+            && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
+            && def.borrow().name.as_str() == "File"
+            && matches!(field_name.as_str(), "handle" | "writable")
+        {
+            self.report_error_and_set_invalid(
+                SemanticError::InvalidAccessExpression {
+                    message: "File storage is private".into(),
+                },
+                expr,
+            );
+            return;
+        }
         if !self.type_store.is_stdlib_file(expr.span.file_id)
             && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
             && matches!(
@@ -1640,6 +1656,12 @@ impl Analyzer {
             return Err(missing());
         };
         let base = base.clone();
+        if base.borrow().name.as_str() == "File" && !self.can_access_file_storage(span) {
+            return Err(enums::invalid(
+                span,
+                "Use File.openRead or File.openWrite to open a file",
+            ));
+        }
         enums::check_constructor(&base.borrow(), case, inst.fields.len(), span)?;
         let mut analyzed = HashSet::new();
         let mut seen = HashSet::new();
