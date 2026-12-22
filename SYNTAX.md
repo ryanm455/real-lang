@@ -2,6 +2,42 @@
 
 The examples below compile and run on Linux. The build embeds [the standard library](std/).
 
+## Modules
+
+Pass one entry file to the compiler. Its containing directory is the project root,
+regardless of the working directory. The entry file runs its top-level statements:
+
+```real-lang
+// main.rl
+import {sum, Pair} from maths::pair;
+let p = new Pair { left: 20, right: 22 };
+print(sum(p));
+```
+
+```real-lang
+// maths/pair.rl
+pub struct Pair { let left: Int; let right: Int; }
+pub fn sum(value: Pair) -> Int { ret value.left + value.right; }
+```
+
+An import goes before all declarations and statements. Each `::` component
+is a directory or the final file stem; `maths::pair` loads `maths/pair.rl`.
+Paths are always relative to the entry root, and a symlink cannot lead outside it.
+A module is loaded once, even if several files import it. Cycles are rejected.
+
+Only top-level declarations marked `pub` can be imported. The import lists
+names explicitly and binds them without a prefix; names are not re-exported.
+Public functions, structs, enums, protocols and type aliases can cross file
+boundaries, including generic declarations. Private source declarations can
+reuse names in different modules, but each imported name must be unique in
+the importing file. There are no wildcard imports or aliases for import names.
+The embedded standard library remains available in each file; its intrinsics
+cannot be named by any user source.
+
+An imported file only declares functions with bodies, types and protocols.
+Put executable top-level code, globals and foreign function declarations in
+the entry file. Linking still starts at its generated entry point.
+
 ## Functions, bindings and conditions
 
 ```real-lang
@@ -313,6 +349,25 @@ fn take<T>(consuming choice: Choice<T>) -> T {
 
 A temporary subject is consumed automatically. When an arm finishes, the compiler releases any owned payload that the arm did not move. An enum is copyable only if every possible payload is copyable, even when the current case is empty.
 
+### Recoverable errors
+
+[Result<T, E>](std/result.rl) is the standard enum for an operation that can fail in an expected way. `Result.ok(value)` carries a success of type `T`; `Result.err(error)` carries a failure of type `E`. Give an uninferrable type argument through the surrounding type (for example, `let r: Result<Int, String> = Result.ok(42);`) or write both arguments explicitly: `Result.ok::<Int, String>(42)`.
+
+Handle both cases with an exhaustive `match`. To propagate a failure, return it from the `err` arm and do the next operation only in the `ok` arm:
+
+```real-lang
+fn narrow(input: Result<Int, String>) -> Result<Int, String> {
+    ret match input {
+        ok(value) => checkLimit(value),
+        err(error) => Result.err(error),
+    };
+}
+```
+
+Here `checkLimit` is another fallible function with the same result type. When the caller uses a different error type, call an ordinary conversion function in the `err` arm, such as `err(error) => Result.err(toPublicError(error))`. There is no automatic conversion between different result types or between `Result` and `Optional`, and no implicit propagation or exception handling.
+
+Ordinary ownership rules apply. A named result is borrowed by default in a match. Take ownership and use `match consuming` to forward a move-only payload. An unused owned payload is cleaned up on either path. In the [port example](examples/result.rl), a missing or invalid port returns a failure value and the programme continues. A runtime trap, such as indexing an array out of bounds, terminates execution instead; it is not a `Result.err` and cannot be recovered with `match`.
+
 ## Arrays and strings
 
 ```real-lang
@@ -364,6 +419,34 @@ Assignment and `clone()` share a buffer for strings and arrays of copyable eleme
 An array containing a unique resource moves on assignment. You can borrow an element to read its fields or call a read-only method. Moving it out by indexing, cloning the array and calling functional `push` are rejected. Indexed replacement drops the old value. The final owner releases live elements in reverse order.
 
 `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
+
+### Searching, editing and slicing arrays
+
+```real-lang
+let mut names = ["Ada", "Lin"];
+names.insert(1, "Zoë");
+let first = names.firstIndex("Lin"); // Optional.some(2)
+let removed = names.remove(0);      // "Ada"
+let tail = names.pop();             // Optional.some("Lin")
+let snapshot = names.slice(0, 1);   // ["Zoë"]
+```
+
+- `contains(item)` and `firstIndex(item)` compare in order and require only
+  `Element: Equatable`. An absent value returns `false` or `Optional.none()`,
+  respectively. Indices are zero based.
+- `insert(index, item)` accepts an index from zero to the length, inclusive,
+  consumes the item, and shifts later elements right. `remove(index)` accepts
+  only a live index, shifts later elements left, and returns the removed owned
+  value. `pop()` returns the last owned value wrapped in `Optional.some`, or
+  `Optional.none()` without mutating an empty array. Invalid indices trap.
+- Mutations reuse unique storage with enough capacity. Shared buffers detach
+  before mutation. Removal does not shrink capacity. Insert, remove and pop
+  do not require `Copyable` or `Equatable`.
+- `slice(start, end)` is half open and requires `Element: Copyable`. Valid
+  endpoints satisfy `0 <= start <= end <= len()`; equal endpoints yield an
+  empty array. The result owns a new outer buffer, so it can outlive the source
+  and be written independently, with ordinary copy-on-write sharing of nested
+  arrays and strings.
 
 ### Iteration
 
@@ -421,3 +504,33 @@ A binding such as `let flag = !false;` gets its type from the initializer. Param
 ## Reading older examples
 
 Some historical fixtures use lowercase primitive names, pointer syntax and imports. They describe earlier versions of the language. For new programs, start with the examples above. Use `--parse-only` to check grammar and `--analyze-only` to check types and inspect desugaring. Native functions can pass and return tuples and multi-field records. Foreign functions currently require scalar arguments and scalar or `Nil` results. See the [pipeline guide](docs/COMPILER_DESIGN_NOTES.md).
+
+## Type aliases
+
+`type Name = Type;` introduces another spelling for the same type; it does
+not create a new representation or a new generic specialization. Declarations
+in a scope may refer to aliases declared later in that scope. An inner alias
+can shadow an outer name, but a previously declared alias still uses the names
+from its declaration scope.
+
+```real-lang
+type Number = Int;
+type Bag<T> = Array<T>;
+type Pair<T> = (T, T);
+
+struct Owner<T> {
+    type Item = T;
+    type With<U> = (Item, U);
+    let value: Item;
+}
+
+let numbers: Bag<Number> = [1, 2];
+let pair: Owner<Int>.With<Bool> = (1, true);
+```
+
+Alias parameters are unbounded names; any constraints on the target type
+are checked when the alias is applied. Arguments are explicit when naming an
+alias. An alias whose structure exposes a function type parameter (for example
+`Bag<T>`) can participate in generic argument inference. The compiler does not
+infer arguments by reversing associated type projections. Use the original type
+name in a `new` expression.

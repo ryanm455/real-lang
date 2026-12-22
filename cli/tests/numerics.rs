@@ -109,6 +109,10 @@ fn invalid_integer_division_and_shift_trap_at_runtime() {
 #[test]
 fn machine_float_storage_and_implicit_mixed_arithmetic_stay_hidden() {
     assert_error("let x = (1.0).value;", "Primitive storage is private");
+    assert_error(
+        "let x = new Float { value: 1.0 };",
+        "Use a literal to initialize Float",
+    );
     assert_error("let x: Builtin.Float64 = 1.0;", "Builtin is private");
     assert_error("let x = 1.0 + 2;", "Type mismatch");
     assert_error("let x = 1e999;", "Invalid token");
