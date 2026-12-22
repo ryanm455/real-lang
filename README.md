@@ -67,6 +67,8 @@ The [language design](docs/LANGUAGE_DESIGN.md) records the agreed goals, ownersh
 
 ## Roadmap
 
+See the [agent-first roadmap](docs/AGENT_FIRST_ROADMAP.md) for diagnostics, proposed syntax, and how to measure tested-edit cost.
+
 Follow the [GitHub roadmap](https://github.com/ryanm455/real-lang/issues/8) for live status and acceptance criteria. The runnable language milestones below and [generic copyability and builtin isolation](https://github.com/ryanm455/real-lang/issues/27) are complete on `cranelift`. The runnable greeting builds on [loop control and expression evaluation](https://github.com/ryanm455/real-lang/issues/13) and [iteration](https://github.com/ryanm455/real-lang/issues/14).
 
 **Runnable milestone** — [greet-users.rl](examples/greet-users.rl) loops over users, filters by age and prints a greeting with each matching name, entirely in Real.
