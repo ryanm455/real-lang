@@ -235,15 +235,18 @@ impl Desugarer {
             ExprKind::Call(call_expr) => {
                 let callee = self.desugar_expr(*call_expr.callee)?;
 
-                let fn_ty = match self.type_store.get(callee.ty.get_id()) {
-                    TypeKind::Function(fn_ty) => Ok(fn_ty.clone()),
-                    _ => Err(Located::new(
-                        SemanticError::InvalidCallExpression {
-                            message: format!("LHS is not callable saw type: {}", callee.ty),
-                        },
-                        callee.span,
-                    )),
-                }?;
+                let fn_ty = callee
+                    .ty
+                    .get_kind(&self.type_store)
+                    .signature(callee.span)
+                    .ok_or_else(|| {
+                        Located::new(
+                            SemanticError::InvalidCallExpression {
+                                message: format!("LHS is not callable saw type: {}", callee.ty),
+                            },
+                            callee.span,
+                        )
+                    })?;
 
                 let mut args = call_expr
                     .args
@@ -354,7 +357,7 @@ impl Desugarer {
                     span: expr.span,
                 })
             }
-            ExprKind::Literal(_) | ExprKind::Variable(_) => Ok(expr),
+            ExprKind::Literal(_) | ExprKind::Variable(_) | ExprKind::FunctionValue(_) => Ok(expr),
             ExprKind::Tuple(exprs) => Ok(Expr {
                 kind: ExprKind::Tuple(
                     exprs

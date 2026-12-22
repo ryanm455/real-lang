@@ -731,7 +731,15 @@ UnaryOp: UnaryOp = {
 };
 
 Type: Type = {
-    <inner:Type> "?" <end:@R> => {
+    <start:@L> "fn" "(" <params:Comma<Type>> ")" "->" <ret:Type> <end:@R> => {
+        let id = type_store.add(TypeKind::Callable(params.into_iter().map(|t| t.get_id()).collect(), ret.get_id()));
+        Type::new(id, SimpleSpan::new(start, end, file_id))
+    },
+    DataType,
+};
+
+DataType: Type = {
+    <inner:DataType> "?" <end:@R> => {
         let base = type_store.add(TypeKind::Named(Symbol::intern("Optional")));
         let id = type_store.add(TypeKind::GenericInstance(base, vec![inner.get_id()]));
         Type::new(id, SimpleSpan::new(inner.span.start, end, file_id))

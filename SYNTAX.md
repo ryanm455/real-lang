@@ -464,3 +464,20 @@ alias. An alias whose structure exposes a function type parameter (for example
 `Bag<T>`) can participate in generic argument inference. The compiler does not
 infer arguments by reversing associated type projections. Use the original type
 name in a `new` expression.
+## Function values
+
+A named, non-generic function with borrowed parameters can be used as a
+value. The type `fn(Int) -> Int` describes its parameter and result types,
+not the declaration name. A callback can be called, returned or passed to
+another function. Use `Nil` for a function with no result.
+
+```real-lang
+fn double(x: Int) -> Int { ret x * 2; }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { ret f(x); }
+let transform: fn(Int) -> Int = double;
+print("\(apply(transform, 5))");
+```
+
+Capturing local functions are currently callable by name only. This initial
+callable ABI does not erase mutable or consuming argument modes into a
+borrowed-parameter type.

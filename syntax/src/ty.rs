@@ -82,6 +82,7 @@ pub enum TypeKind {
 
     // Function type
     Function(Rc<FunctionType>),
+    Callable(Vec<TypeId>, TypeId),
 
     // Alias or invalid types
     Named(Symbol),
@@ -126,6 +127,10 @@ impl Hash for TypeKind {
                 args.hash(state);
             }
             Self::Function(f) => f.hash(state),
+            Self::Callable(params, ret) => {
+                params.hash(state);
+                ret.hash(state);
+            }
             Self::Named(s) => s.hash(state),
             Self::Access(obj, field) => {
                 obj.hash(state);
@@ -140,6 +145,28 @@ impl Hash for TypeKind {
 }
 
 impl TypeKind {
+    pub fn signature(&self, span: SimpleSpan) -> Option<Rc<FunctionType>> {
+        match self {
+            Self::Function(def) => Some(def.clone()),
+            Self::Callable(params, result) => Some(Rc::new(FunctionType {
+                modes: vec![crate::ast::ParamMode::Borrow; params.len()],
+                borrows_result: false,
+                buffer_op: None,
+                params: params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| (Symbol::intern(&i.to_string()), Type::new(id, span)))
+                    .collect(),
+                return_type: Type::new(*result, span),
+                is_static: true,
+                is_pub: false,
+                parent: None,
+                name: Symbol::intern("fn"),
+            })),
+            _ => None,
+        }
+    }
+
     pub fn is_composite_instance(&self) -> bool {
         matches!(self, TypeKind::CompositeInstance(_))
     }
@@ -381,6 +408,7 @@ impl std::fmt::Display for TypeKind {
             Self::Function(func) => {
                 write!(f, "{}", func)
             }
+            Self::Callable(..) => write!(f, "function value"),
             Self::Named(s) => write!(f, "{}", s),
             Self::Access(obj_id, field) => write!(f, "TypeId({}).{}", obj_id, field),
             Self::Unknown => write!(f, "Unknown"),
@@ -408,6 +436,9 @@ impl fmt::Debug for TypeKind {
                 .field(args)
                 .finish(),
             Self::Function(func) => f.debug_tuple("Function").field(func).finish(),
+            Self::Callable(params, ret) => {
+                f.debug_tuple("Callable").field(params).field(ret).finish()
+            }
             Self::Named(s) => f.debug_tuple("Named").field(s).finish(),
             Self::Access(obj_id, field) => {
                 f.debug_tuple("Access").field(obj_id).field(field).finish()

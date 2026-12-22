@@ -117,6 +117,7 @@ pub enum ExprKind {
     Temporary(Box<Expr>, Symbol, Vec<Expr>),
     Literal(Literal),
     Variable(Symbol),
+    FunctionValue(Symbol),
     Array(Vec<Expr>),
     Tuple(Vec<Expr>),
     UnaryOp(UnaryOpExpr),
@@ -394,6 +395,7 @@ impl fmt::Display for ExprKind {
             ExprKind::Literal(literal) => write!(f, "{}", literal),
             ExprKind::Temporary(value, _, _) => write!(f, "temporary({value})"),
             ExprKind::Copy(value) => write!(f, "copy({value})"),
+            ExprKind::FunctionValue(name) => write!(f, "{name}"),
             ExprKind::Variable(symbol) => write!(f, "{}", symbol),
             ExprKind::Array(exprs) => write!(
                 f,
