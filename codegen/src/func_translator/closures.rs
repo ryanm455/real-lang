@@ -14,13 +14,14 @@ impl FunctionTranslator<'_> {
         code: Value,
         environment: Value,
         destructor: Value,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
-        let addr = self.allocate(&layout);
+        let addr = self.alloc_or(dest, &layout);
         for ((_, offset, _), value) in layout.fields.iter().zip([code, environment, destructor]) {
             self.builder
                 .ins()
-                .store(MemFlags::new(), value, addr, *offset as i32);
+                .store(MemFlags::trusted(), value, addr, *offset as i32);
         }
         Ok(addr)
     }
@@ -29,6 +30,7 @@ impl FunctionTranslator<'_> {
         &mut self,
         name: Symbol,
         expr: &ast::Expr,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         if self.fn_env.foreign.contains_key(&name) {
             return Err(unsupported(
@@ -38,7 +40,7 @@ impl FunctionTranslator<'_> {
         }
         let code = self.function_address(name, expr.span)?;
         let nil = self.null();
-        self.write_callable(expr, code, nil, nil)
+        self.write_callable(expr, code, nil, nil, dest)
     }
 
     pub(super) fn make_closure_value(
@@ -48,6 +50,7 @@ impl FunctionTranslator<'_> {
         environment: ty::Type,
         destructor: Symbol,
         expr: &ast::Expr,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&environment, self.store)?;
         let one = self.builder.ins().iconst(types::I64, 1);
@@ -60,7 +63,7 @@ impl FunctionTranslator<'_> {
         }
         let code = self.function_address(name, expr.span)?;
         let destructor = self.function_address(destructor, expr.span)?;
-        self.write_callable(expr, code, addr, destructor)
+        self.write_callable(expr, code, addr, destructor, dest)
     }
 
     pub(super) fn release_closure(&mut self, value: &ast::Expr) -> Result<Value, Diagnostic> {

@@ -24,27 +24,27 @@ impl FunctionTranslator<'_> {
                 if lane.ty == types::F64 {
                     return self.builder.ins().load(
                         types::F64,
-                        MemFlags::new(),
+                        MemFlags::trusted(),
                         storage,
-                        lane.offset as i32,
+                        lane.fields[0].internal_offset as i32,
                     );
                 }
                 let mut word = self.builder.ins().iconst(types::I64, 0);
                 for field in &lane.fields {
                     let mut bits = self.builder.ins().load(
                         field.ty,
-                        MemFlags::new(),
+                        MemFlags::trusted(),
                         storage,
-                        field.offset as i32,
+                        field.internal_offset as i32,
                     );
                     if field.ty != types::I64 {
                         bits = self.builder.ins().uextend(types::I64, bits);
                     }
-                    if field.offset != lane.offset {
+                    if field.abi_offset != lane.offset {
                         bits = self
                             .builder
                             .ins()
-                            .ishl_imm(bits, i64::from((field.offset - lane.offset) * 8));
+                            .ishl_imm(bits, i64::from((field.abi_offset - lane.offset) * 8));
                     }
                     word = self.builder.ins().bor(word, bits);
                 }
@@ -70,25 +70,31 @@ impl FunctionTranslator<'_> {
         let storage = self.allocate(layout);
         for (lane, &value) in aggregate.lanes.iter().zip(values) {
             if lane.ty == types::F64 {
-                self.builder
-                    .ins()
-                    .store(MemFlags::new(), value, storage, lane.offset as i32);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    value,
+                    storage,
+                    lane.fields[0].internal_offset as i32,
+                );
                 continue;
             }
             for field in &lane.fields {
                 let mut bits = value;
-                if field.offset != lane.offset {
+                if field.abi_offset != lane.offset {
                     bits = self
                         .builder
                         .ins()
-                        .ushr_imm(bits, i64::from((field.offset - lane.offset) * 8));
+                        .ushr_imm(bits, i64::from((field.abi_offset - lane.offset) * 8));
                 }
                 if field.ty != types::I64 {
                     bits = self.builder.ins().ireduce(field.ty, bits);
                 }
-                self.builder
-                    .ins()
-                    .store(MemFlags::new(), bits, storage, field.offset as i32);
+                self.builder.ins().store(
+                    MemFlags::trusted(),
+                    bits,
+                    storage,
+                    field.internal_offset as i32,
+                );
             }
         }
         storage

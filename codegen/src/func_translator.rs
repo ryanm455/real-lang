@@ -158,12 +158,20 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn translate_expr(&mut self, expr: &ast::Expr) -> Result<Value, Diagnostic> {
+        self.translate_expr_into(expr, None)
+    }
+
+    pub(super) fn translate_expr_into(
+        &mut self,
+        expr: &ast::Expr,
+        dest: Option<Value>,
+    ) -> Result<Value, Diagnostic> {
         match &expr.kind {
             ast::ExprKind::Sequence(effects, value) => {
                 for effect in effects {
                     self.translate_expr(effect)?;
                 }
-                self.translate_expr(value)
+                self.translate_expr_into(value, dest)
             }
             ast::ExprKind::Copy(value) => {
                 let source = self.translate_expr(value)?;
@@ -172,31 +180,36 @@ impl<'a> FunctionTranslator<'a> {
             }
             ast::ExprKind::BinOp(binop) => self.translate_binop(binop, expr.span),
             ast::ExprKind::UnaryOp(unaryop) => self.translate_unop(unaryop),
-            ast::ExprKind::Literal(lit) => self.translate_literal(lit, expr),
+            ast::ExprKind::Literal(ast::Literal::Str(s)) => {
+                self.string_bytes(expr, s.as_bytes(), dest)
+            }
+            ast::ExprKind::Literal(lit) => self.translate_literal(lit),
             ast::ExprKind::Call(call) => {
                 if let TypeKind::Function(f) = call.callee.ty.get_kind(self.store)
                     && let Some((op, element)) = f.buffer_op
                 {
                     return self.buffer_call(op, &element, &call.args, expr.span);
                 }
-                self.translate_call(&call.callee, &call.args, &expr.ty)
+                self.translate_call(&call.callee, &call.args, &expr.ty, dest)
             }
-            ast::ExprKind::Match(m) => self.translate_match(expr, m),
+            ast::ExprKind::Match(m) => self.translate_match(expr, m, dest),
             ast::ExprKind::Record(fields) => {
                 let layout = self.layouts.value(&expr.ty, self.store)?;
                 if !layout.cases.is_empty() {
-                    return self.translate_case(&layout, &fields[0]);
+                    return self.translate_case(&layout, &fields[0], dest);
                 }
-                self.translate_record(&expr.ty, fields.iter().map(|(_, field)| field))
+                self.translate_record(&expr.ty, fields.iter().map(|(_, field)| field), dest)
             }
-            ast::ExprKind::Tuple(items) => self.translate_record(&expr.ty, items.iter()),
-            ast::ExprKind::FunctionValue(name) => self.make_function_value(*name, expr),
+            ast::ExprKind::Tuple(items) => self.translate_record(&expr.ty, items.iter(), dest),
+            ast::ExprKind::FunctionValue(name) => self.make_function_value(*name, expr, dest),
             ast::ExprKind::ClosureValue {
                 function,
                 captures,
                 environment,
                 destructor,
-            } => self.make_closure_value(*function, captures, *environment, *destructor, expr),
+            } => {
+                self.make_closure_value(*function, captures, *environment, *destructor, expr, dest)
+            }
             ast::ExprKind::DropClosure(value) => self.release_closure(value),
             ast::ExprKind::Variable(var) => match self.resolve_var(var, expr.span)? {
                 Binding::Local(local) => Ok(self.builder.use_var(local)),
@@ -206,9 +219,9 @@ impl<'a> FunctionTranslator<'a> {
                 }
             },
             ast::ExprKind::Access(lvalue, field) => self.translate_field_access(lvalue, field),
-            ast::ExprKind::Array(items) => self.array_literal(expr, items),
+            ast::ExprKind::Array(items) => self.array_literal(expr, items, dest),
             ast::ExprKind::Ternary { cond, then, r#else } => {
-                self.translate_conditional(expr, cond, then, r#else)
+                self.translate_conditional(expr, cond, then, r#else, dest)
             }
             i => Err(unsupported(
                 expr.span,
@@ -249,16 +262,12 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    fn translate_literal(
-        &mut self,
-        lit: &ast::Literal,
-        expr: &ast::Expr,
-    ) -> Result<Value, Diagnostic> {
+    fn translate_literal(&mut self, lit: &ast::Literal) -> Result<Value, Diagnostic> {
         Ok(match lit {
             ast::Literal::Int(i) => self.builder.ins().iconst(types::I64, *i),
             ast::Literal::Float(i) => self.builder.ins().f64const(i.into_inner()),
             ast::Literal::Nil => self.null(),
-            ast::Literal::Str(s) => return self.string_bytes(expr, s.as_bytes()),
+            ast::Literal::Str(_) => unreachable!("handled in translate_expr_into"),
             ast::Literal::Bool(b) => self.builder.ins().iconst(types::I8, i64::from(*b)),
         })
     }
@@ -301,11 +310,78 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
+    fn produces_fresh_slot(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Sequence(_, inner) | ast::ExprKind::Temporary(inner, _, _) => {
+                self.produces_fresh_slot(inner)
+            }
+            ast::ExprKind::Copy(_)
+            | ast::ExprKind::Record(_)
+            | ast::ExprKind::Tuple(_)
+            | ast::ExprKind::Array(_)
+            | ast::ExprKind::Literal(ast::Literal::Str(_))
+            | ast::ExprKind::Match(_)
+            | ast::ExprKind::Ternary { .. }
+            | ast::ExprKind::FunctionValue(_)
+            | ast::ExprKind::ClosureValue { .. } => true,
+            ast::ExprKind::Call(call) => !matches!(
+                call.callee.ty.get_kind(self.store),
+                TypeKind::Function(f)
+                    if matches!(f.buffer_op, Some((syntax::ty::BufferOp::Load, _)))
+            ),
+            _ => false,
+        }
+    }
+
+    fn can_pass_without_snapshot(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Variable(name) => self.value_env.lookup(name).is_some(),
+            ast::ExprKind::Access(base, _)
+            | ast::ExprKind::Sequence(_, base)
+            | ast::ExprKind::Temporary(base, _, _) => self.can_pass_without_snapshot(base),
+            _ => self.produces_fresh_slot(expr),
+        }
+    }
+
+    fn root_local(expr: &ast::Expr) -> Option<Symbol> {
+        match &expr.kind {
+            ast::ExprKind::Variable(name) => Some(*name),
+            ast::ExprKind::Access(base, _)
+            | ast::ExprKind::Sequence(_, base)
+            | ast::ExprKind::Temporary(base, _, _) => Self::root_local(base),
+            _ => None,
+        }
+    }
+
+    fn has_conflicting_mutate_arg(
+        args: &[ast::Expr],
+        captures: usize,
+        params: &[ast::Param],
+        current: usize,
+        arg: &ast::Expr,
+    ) -> bool {
+        let Some(root) = Self::root_local(arg) else {
+            return true;
+        };
+        args.iter().enumerate().any(|(other_index, other)| {
+            if other_index == current {
+                return false;
+            }
+            let other_mode = other_index
+                .checked_sub(captures)
+                .and_then(|i| params.get(i))
+                .map(|p| p.mode);
+            other_mode == Some(ast::ParamMode::Mutate)
+                && Self::root_local(other).is_none_or(|other_root| other_root == root)
+        })
+    }
+
     fn translate_call(
         &mut self,
         callee: &ast::Expr,
         args: &[ast::Expr],
         result_ty: &ty::Type,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let is_indirect = matches!(callee.ty.get_kind(self.store), TypeKind::Callable(..));
         let func_name = if is_indirect {
@@ -322,7 +398,7 @@ impl<'a> FunctionTranslator<'a> {
         let foreign_result = foreign.as_ref().and_then(|abi| abi.result.as_ref());
         let result = self.layouts.get(result_ty, self.store)?;
         let destination =
-            (result.indirect() && foreign_result.is_none()).then(|| self.allocate(&result));
+            (result.indirect() && foreign_result.is_none()).then(|| self.alloc_or(dest, &result));
         let indirect_target = is_indirect.then(|| self.eval_arg(callee)).transpose()?;
         let mut arg_values = Vec::new();
         arg_values.extend(destination);
@@ -353,6 +429,20 @@ impl<'a> FunctionTranslator<'a> {
                     addr
                 }
                 Some(ast::ParamMode::Mutate) => value,
+                _ if !layout.indirect() || self.produces_fresh_slot(arg) => value,
+                Some(ast::ParamMode::Consume)
+                    if self.can_pass_without_snapshot(arg)
+                        && !Self::has_conflicting_mutate_arg(
+                            args,
+                            captures,
+                            &signature.params,
+                            index,
+                            arg,
+                        ) =>
+                {
+                    value
+                }
+                None | Some(ast::ParamMode::Borrow) if self.can_pass_without_snapshot(arg) => value,
                 _ => self.snapshot(value, &layout),
             };
             arg_values.push(value);
@@ -391,6 +481,10 @@ impl<'a> FunctionTranslator<'a> {
         Ok(destination.or(returned).unwrap_or_else(|| self.null()))
     }
 
+    pub(super) fn alloc_or(&mut self, dest: Option<Value>, layout: &Layout) -> Value {
+        dest.unwrap_or_else(|| self.allocate(layout))
+    }
+
     fn allocate(&mut self, layout: &Layout) -> Value {
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -402,7 +496,7 @@ impl<'a> FunctionTranslator<'a> {
 
     fn read_at(&mut self, addr: Value, layout: &Layout) -> Value {
         match layout.scalar {
-            Some(ty) => self.builder.ins().load(ty, MemFlags::new(), addr, 0),
+            Some(ty) => self.builder.ins().load(ty, MemFlags::trusted(), addr, 0),
             None => addr,
         }
     }
@@ -417,10 +511,12 @@ impl<'a> FunctionTranslator<'a> {
                 layout.align,
                 layout.align,
                 false,
-                MemFlags::new(),
+                MemFlags::trusted(),
             );
         } else {
-            self.builder.ins().store(MemFlags::new(), value, addr, 0);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), value, addr, 0);
         }
     }
 
@@ -437,6 +533,7 @@ impl<'a> FunctionTranslator<'a> {
         &mut self,
         ty: &ty::Type,
         mut values: impl ExactSizeIterator<Item = &'b ast::Expr>,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(ty, self.store)?;
         if layout.fields.len() != values.len() {
@@ -448,11 +545,13 @@ impl<'a> FunctionTranslator<'a> {
         if layout.scalar.is_some() {
             return self.translate_expr(values.next().unwrap());
         }
-        let storage = self.allocate(&layout);
+        let storage = self.alloc_or(dest, &layout);
         for ((_, offset, field), expr) in layout.fields.iter().zip(values) {
-            let value = self.translate_expr(expr)?;
             let addr = self.field_addr(storage, *offset);
-            self.write_at(addr, value, field);
+            let value = self.translate_expr_into(expr, field.indirect().then_some(addr))?;
+            if value != addr {
+                self.write_at(addr, value, field);
+            }
         }
         Ok(storage)
     }
@@ -564,12 +663,21 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn translate_let(&mut self, var_name: &Symbol, value: &ast::Expr) -> Result<(), Diagnostic> {
-        let mut val = self.translate_expr(value)?;
-        // An ownership copy already produced independent inline storage.
-        if !matches!(value.kind, ast::ExprKind::Copy(_)) {
-            let layout = self.layouts.value(&value.ty, self.store)?;
-            val = self.snapshot(val, &layout);
-        }
+        let layout = self.layouts.value(&value.ty, self.store)?;
+        let val = if layout.indirect() {
+            if self.produces_fresh_slot(value) {
+                self.translate_expr_into(value, None)?
+            } else {
+                let slot = self.allocate(&layout);
+                let val = self.translate_expr_into(value, Some(slot))?;
+                if val != slot {
+                    self.write_at(slot, val, &layout);
+                }
+                slot
+            }
+        } else {
+            self.translate_expr(value)?
+        };
         self.define_local(*var_name, val);
         Ok(())
     }
@@ -585,24 +693,16 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn finish_result_slot(&mut self, end: Block, slot: Option<Value>, layout: &Layout) -> Value {
-        self.builder.seal_block(end);
-        self.builder.switch_to_block(end);
-        match slot {
-            Some(slot) => self.read_at(slot, layout),
-            None => self.null(),
-        }
-    }
-
     fn translate_conditional(
         &mut self,
         expr: &ast::Expr,
         cond: &ast::Expr,
         then: &ast::Expr,
         other: &ast::Expr,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.get(&expr.ty, self.store)?;
-        let slot = (layout.size > 0).then(|| self.allocate(&layout));
+        let slot = layout.indirect().then(|| self.alloc_or(dest, &layout));
         let then_bb = self.builder.create_block();
         let else_bb = self.builder.create_block();
         let end_bb = self.builder.create_block();
@@ -610,16 +710,41 @@ impl<'a> FunctionTranslator<'a> {
         self.builder
             .ins()
             .brif(condition, then_bb, &[], else_bb, &[]);
-        for (block, arm) in [(then_bb, then), (else_bb, other)] {
-            self.builder.seal_block(block);
-            self.builder.switch_to_block(block);
-            let value = self.translate_expr(arm)?;
-            if let Some(slot) = slot {
-                self.write_at(slot, value, &layout);
+        if let Some(ty) = layout.scalar {
+            let merged = self.builder.append_block_param(end_bb, ty);
+            for (block, arm) in [(then_bb, then), (else_bb, other)] {
+                self.builder.seal_block(block);
+                self.builder.switch_to_block(block);
+                let value = self.translate_expr(arm)?;
+                self.builder.ins().jump(end_bb, &[value]);
             }
-            self.builder.ins().jump(end_bb, &[]);
+            self.builder.seal_block(end_bb);
+            self.builder.switch_to_block(end_bb);
+            Ok(merged)
+        } else if let Some(slot) = slot {
+            for (block, arm) in [(then_bb, then), (else_bb, other)] {
+                self.builder.seal_block(block);
+                self.builder.switch_to_block(block);
+                let value = self.translate_expr_into(arm, Some(slot))?;
+                if value != slot {
+                    self.write_at(slot, value, &layout);
+                }
+                self.builder.ins().jump(end_bb, &[]);
+            }
+            self.builder.seal_block(end_bb);
+            self.builder.switch_to_block(end_bb);
+            Ok(slot)
+        } else {
+            for (block, arm) in [(then_bb, then), (else_bb, other)] {
+                self.builder.seal_block(block);
+                self.builder.switch_to_block(block);
+                self.translate_expr(arm)?;
+                self.builder.ins().jump(end_bb, &[]);
+            }
+            self.builder.seal_block(end_bb);
+            self.builder.switch_to_block(end_bb);
+            Ok(self.null())
         }
-        Ok(self.finish_result_slot(end_bb, slot, &layout))
     }
 
     fn translate_logical_expr(
@@ -701,23 +826,28 @@ impl<'a> FunctionTranslator<'a> {
     fn finish_return(&mut self, values: &[Value]) {
         for &(var, addr) in &self.writebacks {
             let value = self.builder.use_var(var);
-            self.builder.ins().store(MemFlags::new(), value, addr, 0);
+            self.builder
+                .ins()
+                .store(MemFlags::trusted(), value, addr, 0);
         }
         self.builder.ins().return_(values);
     }
 
     fn translate_return(&mut self, expr: &Option<ast::Expr>) -> Result<(), Diagnostic> {
         let value = if let Some(expr) = expr {
-            let value = self.translate_expr(expr)?;
             if let Some(aggregate) = self.foreign_result.clone() {
+                let value = self.translate_expr(expr)?;
                 let layout = self.layouts.value(&expr.ty, self.store)?;
                 self.pack_foreign(value, &layout, &aggregate)
             } else if let Some(destination) = self.return_slot {
-                let layout = self.layouts.value(&expr.ty, self.store)?;
-                self.write_at(destination, value, &layout);
+                let value = self.translate_expr_into(expr, Some(destination))?;
+                if value != destination {
+                    let layout = self.layouts.value(&expr.ty, self.store)?;
+                    self.write_at(destination, value, &layout);
+                }
                 vec![]
             } else {
-                vec![value]
+                vec![self.translate_expr(expr)?]
             }
         } else {
             vec![]
@@ -800,7 +930,7 @@ impl<'a> FunctionTranslator<'a> {
     fn load_ptr(&mut self, base: Value, offset: i32) -> Value {
         self.builder
             .ins()
-            .load(self.ptr_type, MemFlags::new(), base, offset)
+            .load(self.ptr_type, MemFlags::trusted(), base, offset)
     }
 
     fn try_emit_if(

@@ -22,9 +22,10 @@ pub(crate) struct Lane {
     pub(crate) fields: Vec<Field>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
-    pub(crate) offset: u32,
+    pub(crate) internal_offset: u32,
+    pub(crate) abi_offset: u32,
     pub(crate) ty: Type,
 }
 
@@ -132,25 +133,24 @@ fn classify_value(
             "only x86-64 Linux System V aggregate calls are supported",
         ));
     }
-    if layout.size > 16 || layout.align > 8 {
+    let mut leaves = Vec::new();
+    let Some((c_size, c_align)) = collect_fields(layout, 0, 0, &mut leaves) else {
+        return Err(unsupported(
+            ty.span,
+            "expected a nonempty record or tuple of Int, Bool or Float leaves",
+        ));
+    };
+    if c_size > 16 || c_align > 8 {
         return Err(unsupported(
             ty.span,
             "only naturally aligned records of up to 16 bytes are supported",
         ));
     }
-
-    let mut leaves = Vec::new();
-    if !collect_fields(layout, 0, &mut leaves) {
-        return Err(unsupported(
-            ty.span,
-            "expected a nonempty record or tuple of Int, Bool or Float leaves",
-        ));
-    }
     let mut lanes = vec![];
-    for offset in (0..layout.size).step_by(8) {
+    for offset in (0..c_size).step_by(8) {
         let fields: Vec<_> = leaves
             .iter()
-            .filter(|f| f.offset / 8 == offset / 8)
+            .filter(|f| f.abi_offset / 8 == offset / 8)
             .cloned()
             .collect();
         let repr = match fields.as_slice() {
@@ -179,23 +179,129 @@ fn contains_callable(layout: &Layout) -> bool {
             .any(|(_, _, field)| contains_callable(field))
 }
 
-fn collect_fields(layout: &Layout, offset: u32, out: &mut Vec<Field>) -> bool {
+fn collect_fields(
+    layout: &Layout,
+    internal_base: u32,
+    c_base: u32,
+    out: &mut Vec<Field>,
+) -> Option<(u32, u8)> {
     if layout.has_buffers
         || !layout.cases.is_empty()
-        || !offset.is_multiple_of(u32::from(layout.align))
+        || !internal_base.is_multiple_of(u32::from(layout.align))
     {
-        return false;
+        return None;
     }
     if let Some(ty) = layout.scalar {
-        if !matches!(ty, types::I8 | types::I64 | types::F64) || offset % 8 + ty.bytes() > 8 {
-            return false;
+        let size = ty.bytes();
+        let align = size as u8;
+        if !matches!(ty, types::I8 | types::I64 | types::F64)
+            || !c_base.is_multiple_of(u32::from(align))
+            || c_base % 8 + size > 8
+        {
+            return None;
         }
-        out.push(Field { offset, ty });
-        return true;
+        out.push(Field {
+            internal_offset: internal_base,
+            abi_offset: c_base,
+            ty,
+        });
+        return Some((size, align));
     }
-    !layout.fields.is_empty()
-        && layout
-            .fields
-            .iter()
-            .all(|(_, field_offset, field)| collect_fields(field, offset + field_offset, out))
+    if layout.fields.is_empty() {
+        return None;
+    }
+    let mut c_cursor = 0u32;
+    let mut c_align = 1u8;
+    for (_, field_internal_offset, field) in &layout.fields {
+        let start = out.len();
+        let (child_c_size, child_c_align) = collect_fields(
+            field,
+            internal_base.checked_add(*field_internal_offset)?,
+            0,
+            out,
+        )?;
+        let child_c_offset = c_cursor.checked_next_multiple_of(u32::from(child_c_align))?;
+        let shift = c_base.checked_add(child_c_offset)?;
+        for leaf in &mut out[start..] {
+            leaf.abi_offset = leaf.abi_offset.checked_add(shift)?;
+            if leaf.abi_offset % 8 + leaf.ty.bytes() > 8 {
+                return None;
+            }
+        }
+        c_cursor = child_c_offset.checked_add(child_c_size)?;
+        c_align = c_align.max(child_c_align);
+    }
+    let c_size = c_cursor.checked_next_multiple_of(u32::from(c_align))?;
+    Some((c_size, c_align))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_fields_maps_reordered_internal_offsets_to_c_offsets() {
+        let bool_layout = std::rc::Rc::new(Layout::scalar(types::I8));
+        let float_layout = std::rc::Rc::new(Layout::scalar(types::F64));
+        let flags = std::rc::Rc::new(Layout {
+            size: 2,
+            align: 1,
+            fields: vec![
+                (Symbol::intern("a"), 0, bool_layout.clone()),
+                (Symbol::intern("b"), 1, bool_layout),
+            ],
+            ..Layout::default()
+        });
+        // Real packs `value` (align 8) at internal 0 and `flags` (align 1) at 8,
+        // while keeping declaration order `[flags, value]`.
+        let reading = Layout {
+            size: 16,
+            align: 8,
+            fields: vec![
+                (Symbol::intern("flags"), 8, flags),
+                (Symbol::intern("value"), 0, float_layout),
+            ],
+            ..Layout::default()
+        };
+        let mut leaves = Vec::new();
+        assert_eq!(collect_fields(&reading, 0, 0, &mut leaves), Some((16, 8)));
+        assert_eq!(
+            leaves,
+            vec![
+                Field {
+                    internal_offset: 8,
+                    abi_offset: 0,
+                    ty: types::I8,
+                },
+                Field {
+                    internal_offset: 9,
+                    abi_offset: 1,
+                    ty: types::I8,
+                },
+                Field {
+                    internal_offset: 0,
+                    abi_offset: 8,
+                    ty: types::F64,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_fields_uses_c_size_for_reordered_record() {
+        let bool_layout = std::rc::Rc::new(Layout::scalar(types::I8));
+        let int_layout = std::rc::Rc::new(Layout::scalar(types::I64));
+        let packed = Layout {
+            size: 16,
+            align: 8,
+            fields: vec![
+                (Symbol::intern("a"), 8, bool_layout.clone()),
+                (Symbol::intern("b"), 0, int_layout),
+                (Symbol::intern("c"), 9, bool_layout),
+            ],
+            ..Layout::default()
+        };
+        let mut leaves = Vec::new();
+        assert_eq!(collect_fields(&packed, 0, 0, &mut leaves), Some((24, 8)));
+    }
 }

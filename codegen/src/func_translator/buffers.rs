@@ -113,7 +113,7 @@ impl FunctionTranslator<'_> {
         let base = self.call_imported_val("malloc", &[size], self.ptr_type, span)?;
         self.builder.ins().trapz(base, TrapCode::User(1));
         let one = self.builder.ins().iconst(types::I64, 1);
-        self.builder.ins().store(MemFlags::new(), one, base, 0);
+        self.builder.ins().store(MemFlags::trusted(), one, base, 0);
         let data = self.builder.ins().iadd_imm(base, i64::from(HEADER));
         self.builder.ins().jump(done_bb, &[data]);
 
@@ -141,13 +141,24 @@ impl FunctionTranslator<'_> {
             self.buffer_ownership(BufferOp::Retain, ptr);
             return;
         }
+        if let Some(niche) = &layout.niche {
+            if !layout.has_buffers {
+                return;
+            }
+            let ptr = self.load_ptr(addr, niche.offset as i32);
+            self.emit_if(ptr, |this| this.retain_fields(addr, &layout.fields[0].2));
+            return;
+        }
         for (name, offset, field) in &layout.fields {
             if !field.has_buffers {
                 continue;
             }
             let child = self.field_addr(addr, *offset);
             if let Some(index) = layout.cases.iter().position(|case| case == name) {
-                let tag = self.builder.ins().load(types::I8, MemFlags::new(), addr, 0);
+                let tag = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MemFlags::trusted(), addr, 0);
                 let selected = self.builder.ins().icmp_imm(IntCC::Equal, tag, index as i64);
                 self.emit_if(selected, |this| this.retain_fields(child, field));
             } else {
@@ -160,7 +171,7 @@ impl FunctionTranslator<'_> {
         let owners = self
             .builder
             .ins()
-            .load(types::I64, MemFlags::new(), ptr, -HEADER);
+            .load(types::I64, MemFlags::trusted(), ptr, -HEADER);
         match op {
             BufferOp::IsUnique => self.builder.ins().icmp_imm(IntCC::Equal, owners, 1),
             BufferOp::Retain => {
@@ -173,7 +184,7 @@ impl FunctionTranslator<'_> {
                     this.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
                     this.builder
                         .ins()
-                        .store(MemFlags::new(), next, ptr, -HEADER);
+                        .store(MemFlags::trusted(), next, ptr, -HEADER);
                 });
                 self.null()
             }
@@ -196,7 +207,7 @@ impl FunctionTranslator<'_> {
                 self.trap_if_imm(next, IntCC::SignedLessThan, 0, TrapCode::IntegerOverflow);
                 self.builder
                     .ins()
-                    .store(MemFlags::new(), next, ptr, -HEADER);
+                    .store(MemFlags::trusted(), next, ptr, -HEADER);
                 let is_zero = self.builder.ins().icmp_imm(IntCC::Equal, next, 0);
                 self.builder.ins().jump(done_bb, &[is_zero]);
 
@@ -328,6 +339,7 @@ impl FunctionTranslator<'_> {
         &mut self,
         expr: &ast::Expr,
         items: &[ast::Expr],
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let TypeKind::Composite(def) = expr.ty.get_kind(self.store) else {
@@ -342,25 +354,33 @@ impl FunctionTranslator<'_> {
             self.buffer(count, &item, expr.span)?
         };
         for (i, expr) in items.iter().enumerate() {
-            let value = self.translate_expr(expr)?;
             let addr = self
                 .builder
                 .ins()
                 .iadd_imm(ptr, i as i64 * i64::from(item.size));
-            self.write_at(addr, value, &item);
+            if item.indirect() {
+                let value = self.translate_expr_into(expr, Some(addr))?;
+                if value != addr {
+                    self.write_at(addr, value, &item);
+                }
+            } else {
+                let value = self.translate_expr_into(expr, None)?;
+                self.write_at(addr, value, &item);
+            }
         }
-        self.finish_array(expr, &layout, ptr, count)
+        self.finish_array(expr, &layout, ptr, count, dest)
     }
 
     pub(super) fn string_bytes(
         &mut self,
         expr: &ast::Expr,
         bytes: &[u8],
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
         let layout = self.layouts.value(&expr.ty, self.store)?;
         let count = self.builder.ins().iconst(types::I64, bytes.len() as i64);
         let ptr = self.immortal_buffer(bytes, expr.span)?;
-        self.finish_array(expr, &layout, ptr, count)
+        self.finish_array(expr, &layout, ptr, count, dest)
     }
 
     fn finish_array(
@@ -369,8 +389,9 @@ impl FunctionTranslator<'_> {
         layout: &Layout,
         ptr: Value,
         count: Value,
+        dest: Option<Value>,
     ) -> Result<Value, Diagnostic> {
-        let result = self.allocate(layout);
+        let result = self.alloc_or(dest, layout);
         for (name, offset, _) in &layout.fields {
             let value = match name.as_str() {
                 "count" | "reserved" => count,
@@ -384,7 +405,7 @@ impl FunctionTranslator<'_> {
             };
             self.builder
                 .ins()
-                .store(MemFlags::new(), value, result, *offset as i32);
+                .store(MemFlags::trusted(), value, result, *offset as i32);
         }
         Ok(result)
     }

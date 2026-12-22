@@ -8,6 +8,13 @@ pub(crate) struct Layouts {
     active: HashSet<ty::TypeId>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct NicheTag {
+    pub payload_case: Symbol,
+    pub empty_case: Symbol,
+    pub offset: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Layout {
     pub size: u32,
@@ -15,6 +22,7 @@ pub(crate) struct Layout {
     // None denotes an inline aggregate, or Nil when size is zero.
     pub scalar: Option<Type>,
     pub cases: Vec<Symbol>,
+    pub niche: Option<NicheTag>,
     pub has_buffers: bool,
     pub array_storage: Option<u32>,
     pub callable: bool,
@@ -24,6 +32,21 @@ pub(crate) struct Layout {
 impl Layout {
     pub fn indirect(&self) -> bool {
         self.scalar.is_none() && self.size != 0
+    }
+
+    pub fn niche_offset(&self) -> Option<u32> {
+        if self.array_storage.is_some() {
+            return self.array_storage;
+        }
+        if self.callable {
+            return Some(0);
+        }
+        if !self.cases.is_empty() {
+            return None;
+        }
+        self.fields
+            .iter()
+            .find_map(|(_, off, f)| f.niche_offset().map(|n| off + n))
     }
 
     pub fn field(&self, name: &Symbol, span: SimpleSpan) -> Result<(u32, &Rc<Layout>), Diagnostic> {
@@ -43,8 +66,30 @@ impl Layout {
         }
     }
 
-    /// One byte of discriminant followed by a shared, aligned payload slot.
+    /// One byte of discriminant followed by a shared, aligned payload slot,
+    /// or a null-pointer niche when a two-case enum has a single non-null payload.
     fn tagged(cases: Vec<Symbol>, members: Vec<(Symbol, Rc<Layout>)>) -> Option<Self> {
+        if cases.len() == 2
+            && members.len() == 1
+            && let Some(niche_off) = members[0].1.niche_offset()
+        {
+            let (payload_case, payload_layout) = members.into_iter().next().unwrap();
+            let empty_case = *cases.iter().find(|c| **c != payload_case).unwrap();
+            return Some(Self {
+                size: payload_layout.size,
+                align: payload_layout.align,
+                scalar: None,
+                cases,
+                niche: Some(NicheTag {
+                    payload_case,
+                    empty_case,
+                    offset: niche_off,
+                }),
+                has_buffers: payload_layout.has_buffers,
+                fields: vec![(payload_case, 0, payload_layout)],
+                ..Self::default()
+            });
+        }
         let align = members.iter().map(|(_, f)| f.align).max().unwrap_or(1);
         let offset = u32::from(align);
         let payload = members.iter().map(|(_, f)| f.size).max().unwrap_or(0);
@@ -68,22 +113,31 @@ impl Layout {
     }
 
     fn record(members: Vec<(Symbol, Rc<Layout>)>) -> Option<Self> {
+        let mut order: Vec<usize> = (0..members.len()).collect();
+        // Pack larger alignments first while keeping `fields` in declaration order.
+        order.sort_by_key(|&i| std::cmp::Reverse(members[i].1.align));
+        let mut offsets = vec![0u32; members.len()];
         let mut size = 0u32;
         let mut align = 1u8;
-        let mut fields = Vec::new();
         let mut has_buffers = false;
-        for (name, field) in members {
+        for i in order {
+            let field = &members[i].1;
             let offset = size.checked_next_multiple_of(field.align.into())?;
+            offsets[i] = offset;
             size = offset.checked_add(field.size)?;
             align = align.max(field.align);
             has_buffers |= field.has_buffers;
-            fields.push((name, offset, field));
         }
         // Use a byte for an empty value so that it remains distinct from Nil.
         size = size.max(1).checked_next_multiple_of(align.into())?;
         if size > i32::MAX as u32 {
             return None;
         }
+        let fields: Vec<_> = members
+            .into_iter()
+            .zip(offsets)
+            .map(|((name, field), offset)| (name, offset, field))
+            .collect();
         let scalar = match fields.as_slice() {
             [(_, _, field)] => field.scalar,
             _ => None,
@@ -228,11 +282,64 @@ mod tests {
         let flag = Rc::new(Layout::scalar(types::I8));
         let int = Rc::new(Layout::scalar(types::I64));
         let inner = Rc::new(record(vec![flag.clone(), int, flag.clone()]));
-        assert_eq!((inner.size, inner.align), (24, 8));
-        assert_eq!(inner.fields[1].1, 8);
-        assert_eq!(inner.fields[2].1, 16);
+        assert_eq!((inner.size, inner.align), (16, 8));
+        assert_eq!(inner.fields[0].1, 8);
+        assert_eq!(inner.fields[1].1, 0);
+        assert_eq!(inner.fields[2].1, 9);
         let outer = record(vec![flag.clone(), inner, flag]);
-        assert_eq!((outer.size, outer.align), (40, 8));
-        assert_eq!(outer.fields[2].1, 32);
+        assert_eq!((outer.size, outer.align), (24, 8));
+        assert_eq!(outer.fields[0].1, 16);
+        assert_eq!(outer.fields[1].1, 0);
+        assert_eq!(outer.fields[2].1, 17);
+    }
+
+    #[test]
+    fn field_reordering_preserves_declaration_order() {
+        let a = Symbol::intern("a");
+        let b = Symbol::intern("b");
+        let c = Symbol::intern("c");
+        let d = Symbol::intern("d");
+        let flag = Rc::new(Layout::scalar(types::I8));
+        let int = Rc::new(Layout::scalar(types::I64));
+        let layout = Layout::record(vec![
+            (a, flag.clone()),
+            (b, int.clone()),
+            (c, flag),
+            (d, int),
+        ])
+        .unwrap();
+        assert_eq!((layout.size, layout.align), (24, 8));
+        let names_and_offsets: Vec<_> = layout.fields.iter().map(|(n, o, _)| (*n, *o)).collect();
+        assert_eq!(names_and_offsets, vec![(a, 16), (b, 0), (c, 17), (d, 8)]);
+    }
+
+    #[test]
+    fn optional_buffer_uses_niche_and_nested_stays_tagged() {
+        let int = Rc::new(Layout::scalar(types::I64));
+        let mut buffer = Layout::record(vec![
+            (Symbol::intern("count"), int.clone()),
+            (Symbol::intern("reserved"), int.clone()),
+            (Symbol::intern("storage"), int),
+        ])
+        .unwrap();
+        buffer.has_buffers = true;
+        buffer.array_storage = Some(16);
+        let buffer = Rc::new(buffer);
+
+        let some = Symbol::intern("Some");
+        let none = Symbol::intern("None");
+        let opt = Rc::new(Layout::tagged(vec![none, some], vec![(some, buffer)]).unwrap());
+        assert_eq!((opt.size, opt.align), (24, 8));
+        assert!(opt.has_buffers);
+        let niche = opt.niche.as_ref().expect("expected niche optimization");
+        assert_eq!(niche.payload_case, some);
+        assert_eq!(niche.empty_case, none);
+        assert_eq!(niche.offset, 16);
+        assert_eq!(opt.fields[0].1, 0);
+
+        let nested = Layout::tagged(vec![none, some], vec![(some, opt)]).unwrap();
+        assert!(nested.niche.is_none());
+        assert_eq!((nested.size, nested.align), (32, 8));
+        assert_eq!(nested.fields[0].1, 8);
     }
 }
