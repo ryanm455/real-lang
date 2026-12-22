@@ -25,6 +25,10 @@ struct Args {
     #[clap(long)]
     locked: bool,
 
+    /// Generate public API Markdown, without building or updating the lock file.
+    #[clap(long)]
+    emit_docs: bool,
+
     // Emit IR
     #[clap(short, long)]
     emit_ir: bool,
@@ -139,6 +143,28 @@ fn main() {
         .map(|project| &project.entry)
         .or(args.input.as_ref())
         .unwrap();
+    if args.emit_docs {
+        if args.emit_ir || args.parse_only || args.analyze_only {
+            eprintln!(
+                "--emit-docs cannot be combined with --emit-ir, --parse-only or --analyze-only"
+            );
+            std::process::exit(2);
+        }
+        let documentation =
+            cli::generate_api_docs(input, project.as_ref()).unwrap_or_else(|diagnostics| {
+                eprint!("{}", cli::diagnostics(diagnostics));
+                std::process::exit(1);
+            });
+        if let Some(path) = &args.output {
+            if let Err(error) = fs::write(path, documentation) {
+                eprintln!("Cannot write API documentation {}: {error}", path.display());
+                std::process::exit(1);
+            }
+        } else {
+            print!("{documentation}");
+        }
+        return;
+    }
     let output_path = args.output.unwrap_or_else(|| {
         input.with_extension(if cfg!(target_os = "windows") {
             "exe"

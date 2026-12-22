@@ -17,6 +17,7 @@ use syntax::{
 
 use crate::{
     Diagnostics, LEXICAL, ReportTy, SourceMap,
+    api_docs::ApiDocs,
     packages::{self, Project},
 };
 
@@ -33,6 +34,7 @@ pub(super) struct ParsedProgram {
     pub statements: Vec<Stmt>,
     pub types: TypeStorage,
     pub sources: SourceMap,
+    pub documentation: Option<ApiDocs>,
 }
 
 pub(super) fn load(
@@ -42,6 +44,7 @@ pub(super) fn load(
     sources: SourceMap,
     verbose: bool,
     project: Option<&Project>,
+    document: bool,
 ) -> Result<ParsedProgram, Diagnostics> {
     let mut loader = Loader {
         root: PathBuf::new(),
@@ -53,6 +56,7 @@ pub(super) fn load(
         statements: Vec::new(),
         project,
         next_module: 0,
+        documentation: document.then(ApiDocs::default),
     };
     if let Err(report) = loader.entry(path, display) {
         return Err((vec![*report], loader.sources));
@@ -61,6 +65,7 @@ pub(super) fn load(
         statements: loader.statements,
         types: loader.types,
         sources: loader.sources,
+        documentation: loader.documentation,
     })
 }
 
@@ -68,6 +73,7 @@ struct Loader<'project> {
     root: PathBuf,
     project: Option<&'project Project>,
     next_module: usize,
+    documentation: Option<ApiDocs>,
     types: TypeStorage,
     sources: SourceMap,
     verbose: bool,
@@ -88,6 +94,16 @@ fn report(span: SimpleSpan, message: impl Into<String>) -> ImportError {
 }
 
 impl Loader<'_> {
+    fn document(&mut self, module: Option<&str>, package: Option<&str>, unit: &SourceUnit) {
+        if let Some(docs) = &mut self.documentation
+            && self
+                .project
+                .is_none_or(|project| package == Some(project.root_name.as_str()))
+        {
+            docs.record(module, &unit.statements, &self.types);
+        }
+    }
+
     fn read_file(
         &mut self,
         path: &Path,
@@ -115,6 +131,8 @@ impl Loader<'_> {
     fn entry(&mut self, path: &Path, display: &'static str) -> Result<(), ImportError> {
         let span = SimpleSpan::dummy(FileId::new(display));
         let mut unit = self.read_file(path, display, span)?;
+        let package = self.project.map(|project| project.root_name.as_str());
+        self.document(None, package, &unit);
         if !unit.imports.is_empty() {
             let canonical = path
                 .canonicalize()
@@ -136,7 +154,6 @@ impl Loader<'_> {
                     }
                 }
             }
-            let package = self.project.map(|project| project.root_name.as_str());
             let names = self.include_imports(&unit.imports, &declared, package)?;
             resolve_names(&mut unit.statements, &declared, &names, &mut self.types);
             self.stack.pop();
@@ -265,6 +282,7 @@ impl Loader<'_> {
         let module_id = self.next_module;
         self.next_module += 1;
         let mut unit = self.read_file(path, display, imported_at)?;
+        self.document(Some(module), package, &unit);
         let mut local = Names::new();
         let mut exports = Exports::new();
         for statement in &unit.statements {

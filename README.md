@@ -37,6 +37,8 @@ Hello, Ada!
 Hello, Zoë!
 ```
 
+Generate a public [API reference](docs/API_DOCUMENTATION.md) with `--emit-docs`.
+
 ## Testing
 
 ```sh

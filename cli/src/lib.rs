@@ -5,6 +5,7 @@ use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
 use std::{collections::HashMap, path::Path};
 
+mod api_docs;
 mod modules;
 pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
@@ -85,6 +86,56 @@ fn compile(
     parse_only: bool,
     analyze_only: bool,
 ) -> Result<Option<Compiler>, Diagnostics> {
+    let (file, program) = load_program(file_name, project, verbose, false)?;
+    let mut combined_ast = program.statements;
+    let mut type_store = program.types;
+    let sources_map = program.sources;
+
+    if parse_only {
+        for stmt in combined_ast {
+            println!("{}", stmt);
+        }
+        return Ok(None);
+    }
+
+    if verbose {
+        println!(
+            "{} {}Running Semantic Analysis & Transformations",
+            style("[2/3]").bold().dim(),
+            SEMANTIC
+        );
+    }
+
+    type_store =
+        semantic_processing(&mut combined_ast, file, type_store, analyze_only).map_err(|errs| {
+            let reports = errs
+                .into_iter()
+                .map(|err| err.to_diagnostic_report())
+                .collect::<Vec<_>>();
+            (reports, sources_map.clone())
+        })?;
+
+    if analyze_only {
+        return Ok(None);
+    }
+
+    if verbose {
+        println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
+    }
+
+    let mut compiler = Compiler::new(opt_level, verbose, file, type_store);
+    compiler
+        .compile(combined_ast)
+        .map_err(|err| (vec![err.to_diagnostic_report()], sources_map))?;
+    Ok(Some(compiler))
+}
+
+fn load_program(
+    file_name: &Path,
+    project: Option<&packages::Project>,
+    verbose: bool,
+    document: bool,
+) -> Result<(errors::FileId, modules::ParsedProgram), Diagnostics> {
     let mut type_store = TypeStorage::new();
     let mut combined_ast = Vec::new();
     let mut sources_map = HashMap::new();
@@ -126,53 +177,41 @@ fn compile(
         combined_ast.extend(ast);
     }
 
-    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose, project)?;
-    combined_ast.extend(user.statements);
-    let mut type_store = user.types;
-    let sources_map = user.sources;
-
-    if parse_only {
-        for stmt in combined_ast {
-            println!("{}", stmt);
-        }
-        return Ok(None);
-    }
-
-    if verbose {
-        println!(
-            "{} {}Running Semantic Analysis & Transformations",
-            style("[2/3]").bold().dim(),
-            SEMANTIC
-        );
-    }
-
-    type_store = semantic_processing(
-        &mut combined_ast,
-        errors::FileId::new(err_fn),
+    let mut user = modules::load(
+        &absolute,
+        err_fn,
         type_store,
-        analyze_only,
-    )
-    .map_err(|errs| {
-        let reports = errs
-            .into_iter()
-            .map(|err| err.to_diagnostic_report())
-            .collect::<Vec<_>>();
-        (reports, sources_map.clone())
-    })?;
+        sources_map,
+        verbose,
+        project,
+        document,
+    )?;
+    combined_ast.append(&mut user.statements);
+    user.statements = combined_ast;
+    Ok((errors::FileId::new(err_fn), user))
+}
 
-    if analyze_only {
-        return Ok(None);
-    }
-
-    if verbose {
-        println!("{} {}Compiling", style("[3/3]").bold().dim(), COMPILING);
-    }
-
-    let mut compiler = Compiler::new(opt_level, verbose, errors::FileId::new(err_fn), type_store);
-    compiler
-        .compile(combined_ast)
-        .map_err(|err| (vec![err.to_diagnostic_report()], sources_map))?;
-    Ok(Some(compiler))
+pub fn generate_api_docs(
+    file_name: &Path,
+    project: Option<&packages::Project>,
+) -> Result<String, Diagnostics> {
+    let (file, mut program) = load_program(file_name, project, false, true)?;
+    // Type-check the package but do not lower native code or print analysis logs.
+    semantic::analyzer::analysis(&mut program.statements, file, program.types).map_err(
+        |errors| {
+            (
+                errors
+                    .into_iter()
+                    .map(|error| error.to_diagnostic_report())
+                    .collect(),
+                program.sources,
+            )
+        },
+    )?;
+    Ok(program
+        .documentation
+        .expect("documentation was requested")
+        .render())
 }
 
 pub fn diagnostics((reports, sources): Diagnostics) -> String {
