@@ -676,13 +676,17 @@ An anonymous closure uses the same callable type. When argument and result
 types are known from context, the compiler supplies omitted annotations.
 If the result is not known, it is inferred from the first return and later
 returns must match; a closure with no return produces `Nil`.
+For a single expression, `fn(value) => expression` is shorthand for
+`fn(value) { ret expression; }`. The whole expression on the right is
+the result; use parentheses to call the closure itself immediately.
 
 ```real-lang
 fn incrementBy(amount: Int) -> fn(Int) -> Int {
-    ret fn(value) { ret value + amount; };
+    ret fn(value) => value + amount;
 }
 let plusTwo = incrementBy(2);
 print(plusTwo(4));
+print((fn(value: Int) => value * 2)(3));
 ```
 
 Closures capture local values by immutable snapshot. A capture must be
