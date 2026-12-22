@@ -331,6 +331,34 @@ An array containing a unique resource moves on assignment. You can borrow an ele
 
 `sizeOf::<T>()` returns the native inline size of a value, including padding and excluding separate heap allocations.
 
+### Searching, editing and slicing arrays
+
+```real-lang
+let mut names = ["Ada", "Lin"];
+names.insert(1, "Zoë");
+let first = names.firstIndex("Lin"); // Optional.some(2)
+let removed = names.remove(0);      // "Ada"
+let tail = names.pop();             // Optional.some("Lin")
+let snapshot = names.slice(0, 1);   // ["Zoë"]
+```
+
+- `contains(item)` and `firstIndex(item)` compare in order and require only
+  `Element: Equatable`. An absent value returns `false` or `Optional.none()`,
+  respectively. Indices are zero based.
+- `insert(index, item)` accepts an index from zero to the length, inclusive,
+  consumes the item, and shifts later elements right. `remove(index)` accepts
+  only a live index, shifts later elements left, and returns the removed owned
+  value. `pop()` returns the last owned value wrapped in `Optional.some`, or
+  `Optional.none()` without mutating an empty array. Invalid indices trap.
+- Mutations reuse unique storage with enough capacity. Shared buffers detach
+  before mutation. Removal does not shrink capacity. Insert, remove and pop
+  do not require `Copyable` or `Equatable`.
+- `slice(start, end)` is half open and requires `Element: Copyable`. Valid
+  endpoints satisfy `0 <= start <= end <= len()`; equal endpoints yield an
+  empty array. The result owns a new outer buffer, so it can outlive the source
+  and be written independently, with ordinary copy-on-write sharing of nested
+  arrays and strings.
+
 ### Iteration
 
 ```real-lang

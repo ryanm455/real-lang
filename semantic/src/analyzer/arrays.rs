@@ -57,6 +57,9 @@ impl Analyzer {
         let op = match name {
             "allocate" => BufferOp::Allocate,
             "copy" => BufferOp::Copy,
+            "moveWithin" => BufferOp::MoveWithin,
+            "checkRange" => BufferOp::CheckRange,
+            "take" => BufferOp::Take,
             "load" | "duplicate" => BufferOp::Load,
             "retain" => BufferOp::Retain,
             "release" => BufferOp::Release,
@@ -95,8 +98,10 @@ impl Analyzer {
         let (params, result) = match op {
             BufferOp::Allocate => (vec![int], ptr),
             BufferOp::Copy => (vec![ptr, ptr, int], nil),
+            BufferOp::MoveWithin => (vec![ptr, int, int, int, int], nil),
+            BufferOp::CheckRange => (vec![int, int, int], nil),
             BufferOp::Store => (vec![ptr, int, int, value], nil),
-            BufferOp::Load | BufferOp::Destroy => (vec![ptr, int, int], value),
+            BufferOp::Load | BufferOp::Take | BufferOp::Destroy => (vec![ptr, int, int], value),
             BufferOp::Free | BufferOp::Retain => (vec![ptr], nil),
             BufferOp::Release | BufferOp::IsUnique => {
                 let flag = *self.symbol_table.lookup(&Symbol::intern("Bool"))?;
