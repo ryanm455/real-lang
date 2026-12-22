@@ -200,3 +200,53 @@ fn returned_closures_can_capture_their_match_arm_payload() {
         "17\n0\nowned\n",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn expression_closures_use_context_capture_and_ordinary_precedence() {
+    common::assert_stdout(
+        r#"
+        fn transform<T, U>(item: T, transform: fn(T) -> U) -> U {
+            ret transform(item);
+        }
+        fn make(amount: Int) -> fn(Int) -> fn() -> Int {
+            ret fn(value) => fn() => value * 2 + amount;
+        }
+        let offset = 3;
+        let calculated = [1, 2, 3].map(fn(value) => value * 2 + offset);
+        print(calculated.reduce(0, fn(acc, value) => acc + value));
+        print(transform(7, fn(value) => value > 2));
+        print(make(9)(2)());
+        print((fn(value: Int) -> Int => -value + 1)(3));
+        print((fn(value: Int) { ret value * 2; })(4));
+        "#,
+        "21\ntrue\n13\n-2\n8\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn expression_closures_compose_with_match_arms_and_return_nil() {
+    common::assert_stdout(
+        r#"
+        fn callback(value: Int?) -> fn() -> Int {
+            ret match value {
+                some(n) => fn() -> Int => n,
+                none => fn() -> Int => 0,
+            };
+        }
+        let log: fn(Int) -> Nil = fn(value) => print(value);
+        log(callback(Optional.some(6))());
+        log(callback(Optional.none::<Int>())());
+        "#,
+        "6\n0\n",
+    );
+}
+
+#[test]
+fn expression_closures_follow_block_closure_type_rules() {
+    common::assert_error(
+        "let f = fn(x) => x;",
+        "Cannot infer closure parameters without an expected fn type",
+    );
+}

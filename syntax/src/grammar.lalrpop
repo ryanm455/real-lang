@@ -331,6 +331,8 @@ ExprStmt: Stmt = {
 Expr: Expr = AssignExpr;
 
 AssignExpr: Expr = {
+    // The arrow form extends through infix and postfix operations.
+    Closure<ArrowClosureBody>,
     <lhs:OrExpr> <op:AssignmentOp> <rhs:AssignExpr> => Expr::binary(lhs, op, rhs, type_store),
     OrExpr,
 };
@@ -371,9 +373,9 @@ ClosureParam: Param = {
     },
 };
 
-PrimaryExpr: Expr = {
+Closure<Body>: Expr = {
     <start:@L> "fn" "(" <params:Comma<ClosureParam>> ")" <ret:("->" <Type>)?>
-        "{" <body:Stmt*> "}" <end:@R> => {
+        <body:Body> <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         let unknown = Type::new(type_store.add(TypeKind::Unknown), span);
         let prototype = Prototype {
@@ -388,6 +390,19 @@ PrimaryExpr: Expr = {
         // Give the expression a separate occurrence from the return type.
         Expr::untyped(ExprKind::Closure(Box::new(Function { prototype, body })), span, type_store)
     },
+};
+
+BlockClosureBody: Vec<Stmt> = "{" <Stmt*> "}";
+
+ArrowClosureBody: Vec<Stmt> = {
+    "=>" <value:AssignExpr> => {
+        let span = value.span;
+        vec![Stmt::new(StmtKind::Return(Some(value)), span)]
+    },
+};
+
+PrimaryExpr: Expr = {
+    Closure<BlockClosureBody>,
     <start:@L> "if" <cond:Expr> "{" <then:Expr> "}" "else" "{" <other:Expr> "}" <end:@R> => {
         let span = SimpleSpan::new(start, end, file_id);
         Expr::untyped(ExprKind::Ternary {
