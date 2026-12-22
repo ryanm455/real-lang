@@ -13,6 +13,7 @@ pub enum ResolvedType {
     Instance(Symbol),
     Tuple(Vec<ResolvedType>),
     Array(Box<ResolvedType>),
+    Callable(Vec<ResolvedType>, Box<ResolvedType>),
     Nil,
 }
 
@@ -119,6 +120,13 @@ impl TypeStorage {
                     .collect::<Option<_>>()?,
             ),
             TypeKind::Array(id) => ResolvedType::Array(Box::new(self.resolved(self.get(*id))?)),
+            TypeKind::Callable(params, ret) => ResolvedType::Callable(
+                params
+                    .iter()
+                    .map(|id| self.resolved(self.get(*id)))
+                    .collect::<Option<_>>()?,
+                Box::new(self.resolved(self.get(*ret))?),
+            ),
             _ => return None,
         })
     }
@@ -202,6 +210,15 @@ impl TypeStorage {
             }
             .into(),
             TypeKind::Array(id) => format!("Array<{}>", self.describe(self.get(*id))),
+            TypeKind::Callable(params, ret) => format!(
+                "fn({}) -> {}",
+                params
+                    .iter()
+                    .map(|id| self.describe(self.get(*id)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self.describe(self.get(*ret)),
+            ),
             _ => kind.to_string(),
         }
     }

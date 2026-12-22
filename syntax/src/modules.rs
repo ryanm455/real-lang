@@ -135,6 +135,12 @@ impl ModuleNames<'_> {
                     self.type_id(element);
                 }
             }
+            TypeKind::Callable(params, result) => {
+                for parameter in params {
+                    self.type_id(parameter);
+                }
+                self.type_id(result);
+            }
             TypeKind::GenericInstance(base, args) => {
                 self.type_id(base);
                 for arg in args {
@@ -288,7 +294,7 @@ impl ModuleNames<'_> {
     fn expression(&mut self, expr: &mut Expr) {
         self.ty(expr.ty);
         match &mut expr.kind {
-            ExprKind::Variable(name) => *name = self.rename(*name),
+            ExprKind::Variable(name) | ExprKind::FunctionValue(name) => *name = self.rename(*name),
             ExprKind::Literal(_) => {}
             ExprKind::Copy(inner) | ExprKind::Access(inner, _) => self.expression(inner),
             ExprKind::Temporary(inner, _, cleanup) => {

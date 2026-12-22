@@ -74,6 +74,7 @@ fn reports_failed_builds_and_assertions_but_runs_remaining_tests() {
         "tests/test_b_runtime.rl",
         r#"testAssert(false, "expected an item");"#,
     );
+    write(root, "tests/test_c_parse.rl", "let incomplete = ;");
     write(
         root,
         "tests/test_z_pass.rl",
@@ -84,11 +85,13 @@ fn reports_failed_builds_and_assertions_but_runs_remaining_tests() {
     assert_eq!(all.status.code(), Some(1), "{all:?}");
     assert_eq!(
         all.stdout,
-        b"FAILED tests/test_a_build.rl (build)\nFAILED tests/test_b_runtime.rl (run)\nok tests/test_z_pass.rl\n1 passed, 2 failed\n",
+        b"FAILED tests/test_a_build.rl (build)\nFAILED tests/test_b_runtime.rl (run)\nFAILED tests/test_c_parse.rl (build)\nok tests/test_z_pass.rl\n1 passed, 3 failed\n",
     );
     let stderr = String::from_utf8_lossy(&all.stderr);
     assert!(stderr.contains("tests/test_a_build.rl:"), "{stderr}");
     assert!(stderr.contains("notDeclared"), "{stderr}");
+    assert!(stderr.contains("tests/test_c_parse.rl:"), "{stderr}");
+    assert!(stderr.contains("Unexpected token"), "{stderr}");
     assert!(
         stderr.contains("tests/test_b_runtime.rl: exited with"),
         "{stderr}"

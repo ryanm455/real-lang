@@ -429,10 +429,17 @@ impl Ownership<'_> {
                 {
                     return Err(invalid(span, "Destructors are called automatically"));
                 }
-                let TypeKind::Function(f) = call.callee.ty.get_kind(self.store) else {
+                if matches!(call.callee.ty.get_kind(self.store), TypeKind::Callable(..)) {
+                    self.expr(&mut call.callee, false)?;
+                }
+                let Some(f) = call
+                    .callee
+                    .ty
+                    .get_kind(self.store)
+                    .signature(call.callee.span)
+                else {
                     return Err(invalid(span, "Expected a resolved function"));
                 };
-                let f = f.clone();
                 let base = self.loans.len();
                 for (index, arg) in call.args.iter_mut().enumerate() {
                     self.argument(
@@ -489,7 +496,7 @@ impl Ownership<'_> {
                     self.expr(item, true)?;
                 }
             }
-            ExprKind::Literal(_) => {}
+            ExprKind::Literal(_) | ExprKind::FunctionValue(_) => {}
             _ => return Err(invalid(span, "Unexpected expression after desugaring")),
         }
         Ok(())

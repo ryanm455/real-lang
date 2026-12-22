@@ -1176,6 +1176,20 @@ impl Analyzer {
         self.type_store.set(expr.ty.get_id(), invalid_id);
     }
 
+    fn analyze_callee(&mut self, callee: &mut Expr, resolving: &mut HashSet<Symbol>) {
+        // A direct call names a declaration; using that same name as an
+        // ordinary expression materializes a checked function address.
+        if let ExprKind::Variable(name) = callee.kind
+            && let Some(&ty) = self.symbol_table.lookup(&name)
+            && matches!(ty.get_kind(&self.type_store), TypeKind::Function(_))
+            && !self.function_templates.contains_key(&ty.get_id())
+        {
+            self.type_store.set(callee.ty.get_id(), ty.get_id());
+        } else {
+            self.analyze_expr(callee, resolving);
+        }
+    }
+
     fn analyze_expr<'a>(
         &mut self,
         expr: &'a mut Expr,
@@ -1249,6 +1263,31 @@ impl Analyzer {
                     } else {
                         new_ty
                     };
+                    if let TypeKind::Function(decl) = new_ty.get_kind(&self.type_store) {
+                        if decl.borrows_result
+                            || decl.buffer_op.is_some()
+                            || decl
+                                .modes
+                                .iter()
+                                .any(|m| *m != syntax::ast::ParamMode::Borrow)
+                        {
+                            self.report_error_and_set_invalid(
+                                SemanticError::InvalidOperation {
+                                    message: "Function values require borrowed parameters and an owned result".into(),
+                                },
+                                expr,
+                            );
+                            return &expr.ty;
+                        }
+                        let kind = TypeKind::Callable(
+                            decl.params.iter().map(|(_, ty)| ty.get_id()).collect(),
+                            decl.return_type.get_id(),
+                        );
+                        let id = self.type_store.add(kind);
+                        expr.kind = ExprKind::FunctionValue(*name);
+                        self.type_store.set(expr.ty.get_id(), id);
+                        return &expr.ty;
+                    }
                     self.type_store.set(expr.ty.get_id(), new_ty.get_id());
                 } else {
                     self.report_error_and_set_invalid(
@@ -1369,8 +1408,11 @@ impl Analyzer {
                         .set(expr.ty.get_id(), call_expr.callee.ty.get_id());
                     return &expr.ty;
                 }
-                let TypeKind::Function(function) =
-                    call_expr.callee.ty.get_kind(&self.type_store).clone()
+                let Some(function) = call_expr
+                    .callee
+                    .ty
+                    .get_kind(&self.type_store)
+                    .signature(call_expr.callee.span)
                 else {
                     self.report_error_and_set_invalid(
                         SemanticError::InvalidCallExpression {
@@ -2058,6 +2100,21 @@ impl Analyzer {
                     .add(TypeKind::Array(substituted_inner_ty.get_id()));
                 Type::new(new_id, ty.span)
             }
+            TypeKind::Callable(params, ret) => {
+                let params = params
+                    .into_iter()
+                    .map(|id| {
+                        self.substitute_type(&Type::new(id, ty.span), substitution_map)
+                            .get_id()
+                    })
+                    .collect();
+                let ret = self.substitute_type(&Type::new(ret, ty.span), substitution_map);
+                Type::new(
+                    self.type_store
+                        .add(TypeKind::Callable(params, ret.get_id())),
+                    ty.span,
+                )
+            }
             TypeKind::Tuple(inner_ty_ids) => {
                 let substituted_inner_tys: Vec<TypeId> = inner_ty_ids
                     .iter()
@@ -2379,6 +2436,11 @@ impl Analyzer {
                 let inner_ty = self.resolve_type(&inner_ty, self_struct_def, resolving);
                 let new_extern_id = self.type_store.add(TypeKind::Array(inner_ty.get_id()));
                 self.type_store.set(ty.get_id(), new_extern_id);
+            }
+            TypeKind::Callable(params, ret) => {
+                for id in params.into_iter().chain([ret]) {
+                    self.resolve_type(&Type::new(id, ty.span), self_struct_def, resolving);
+                }
             }
             TypeKind::Tuple(inner_ty_ids) => {
                 let mut resolved_inner_types = Vec::new();
