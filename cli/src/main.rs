@@ -27,6 +27,17 @@ struct Args {
     #[clap(long)]
     locked: bool,
 
+    /// Check source and ownership without emitting files. Success is silent.
+    #[clap(long, conflicts_with_all = &[
+        "emit-docs", "emit-ir", "emit-mir", "parse-only", "analyze-only",
+        "no-mir-opt", "output", "include-paths", "opt-level", "verbose"
+    ])]
+    check: bool,
+
+    /// Format check diagnostics (default: human).
+    #[clap(long, requires = "check", possible_values = &["human", "json"])]
+    format: Option<String>,
+
     /// Generate public API Markdown, without building or updating the lock file.
     #[clap(long)]
     emit_docs: bool,
@@ -145,6 +156,12 @@ fn package_file(
 
 fn run(args: Args) -> Result<(), (i32, String)> {
     if let Some(CommandMode::Test(options)) = args.command {
+        if args.check {
+            return Err((
+                2,
+                "--check cannot be combined with the test subcommand".into(),
+            ));
+        }
         if args.no_mir_opt {
             return Err((
                 2,
@@ -165,11 +182,16 @@ fn run(args: Args) -> Result<(), (i32, String)> {
     }
 
     let started = Instant::now();
+    let json_check = args.format.as_deref() == Some("json");
     let project = match (&args.input, &args.manifest_path) {
-        (None, Some(path)) => Some(
-            cli::packages::open(path, args.locked)
-                .map_err(|err| (1, format!("Package error: {err}")))?,
-        ),
+        (None, Some(path)) => Some(cli::packages::open(path, args.locked).map_err(|err| {
+            let message = if json_check {
+                cli::package_json(path, &err)
+            } else {
+                format!("Package error: {err}")
+            };
+            (1, message)
+        })?),
         (Some(_), None) if !args.locked => None,
         _ => {
             return Err((
@@ -183,6 +205,11 @@ fn run(args: Args) -> Result<(), (i32, String)> {
         .map(|project| &project.entry)
         .or(args.input.as_ref())
         .unwrap();
+
+    if args.check {
+        return cli::check(input, project.as_ref())
+            .map_err(|diagnostics| (1, diagnostics.render_check(json_check)));
+    }
 
     if args.emit_docs {
         if args.emit_ir || args.emit_mir || args.parse_only || args.analyze_only {
