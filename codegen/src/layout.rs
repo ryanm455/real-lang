@@ -152,7 +152,7 @@ impl Layouts {
                 });
             }
             TypeKind::Builtin(BuiltinType::Int(64)) => return Ok(Layout::scalar(types::I64)),
-            TypeKind::Builtin(BuiltinType::RawPointer) => {
+            TypeKind::Builtin(BuiltinType::RawPointer) | TypeKind::Callable(..) => {
                 return Ok(Layout::scalar(Type::int(usize::BITS as u16).unwrap()));
             }
             TypeKind::Builtin(BuiltinType::Int(8)) | TypeKind::Builtin(BuiltinType::Bool) => {

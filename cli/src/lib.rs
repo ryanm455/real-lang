@@ -1,11 +1,12 @@
 use ariadne::{Report, Source};
 use codegen::compiler::Compiler;
 use console::{Emoji, style};
-use errors::IntoDiagnosticReport;
+use errors::{IntoDiagnosticReport, error_report};
 use semantic::semantic_processing;
 use std::{collections::HashMap, path::Path};
 
 mod modules;
+pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 type ReportTy = Report<'static, errors::SimpleSpan>;
 
@@ -48,6 +49,42 @@ pub fn compile_file(
     parse_only: bool,
     analyze_only: bool,
 ) -> Result<Option<Compiler>, Diagnostics> {
+    compile(
+        file_name,
+        None,
+        opt_level,
+        verbose,
+        parse_only,
+        analyze_only,
+    )
+}
+
+pub fn compile_project_file(
+    file_name: &Path,
+    project: &packages::Project,
+    opt_level: &str,
+    verbose: bool,
+    parse_only: bool,
+    analyze_only: bool,
+) -> Result<Option<Compiler>, Diagnostics> {
+    compile(
+        file_name,
+        Some(project),
+        opt_level,
+        verbose,
+        parse_only,
+        analyze_only,
+    )
+}
+
+fn compile(
+    file_name: &Path,
+    project: Option<&packages::Project>,
+    opt_level: &str,
+    verbose: bool,
+    parse_only: bool,
+    analyze_only: bool,
+) -> Result<Option<Compiler>, Diagnostics> {
     let mut type_store = TypeStorage::new();
     let mut combined_ast = Vec::new();
     let mut sources_map = HashMap::new();
@@ -56,7 +93,7 @@ pub fn compile_file(
     let absolute = std::path::absolute(file_name).map_err(|err| {
         let name = Box::leak(file_name.display().to_string().into_boxed_str());
         let span = errors::SimpleSpan::dummy(errors::FileId::new(name));
-        let report = Report::build(ariadne::ReportKind::Error, span)
+        let report = error_report(span)
             .with_message(format!("Cannot resolve {name}: {err}"))
             .finish();
         (
@@ -89,7 +126,7 @@ pub fn compile_file(
         combined_ast.extend(ast);
     }
 
-    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose)?;
+    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose, project)?;
     combined_ast.extend(user.statements);
     let mut type_store = user.types;
     let sources_map = user.sources;

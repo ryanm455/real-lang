@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use ariadne::{Label, Report, ReportKind};
+use ariadne::{Config, IndexType, Label, Report, ReportBuilder, ReportKind};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -12,6 +12,7 @@ impl FileId {
     }
 }
 
+/// A UTF-8 byte range in a source file, as reported by the lexer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SimpleSpan {
     pub start: usize,
@@ -77,6 +78,11 @@ impl<T> Located<T> {
     }
 }
 
+pub fn error_report(span: SimpleSpan) -> ReportBuilder<'static, SimpleSpan> {
+    Report::build(ReportKind::Error, span)
+        .with_config(Config::default().with_index_type(IndexType::Byte))
+}
+
 pub trait IntoDiagnosticReport {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan>;
 }
@@ -99,7 +105,7 @@ pub struct SyntaxError {
 
 impl IntoDiagnosticReport for Located<SyntaxError> {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
-        Report::build(ReportKind::Error, self.span)
+        error_report(self.span)
             .with_message(self.value.message)
             .with_label(Label::new(self.span).with_message("Here"))
             .finish()
@@ -239,14 +245,14 @@ pub enum SemanticError {
 impl IntoDiagnosticReport for Located<SemanticError> {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
         if let SemanticError::UseAfterMove { moved_at, .. } = &self.value {
-            return Report::build(ReportKind::Error, self.span)
+            return error_report(self.span)
                 .with_message(self.value.to_string())
                 .with_label(Label::new(*moved_at).with_message("Ownership moved here"))
                 .with_label(Label::new(self.span).with_message("Used after move"))
                 .finish();
         }
         let message = self.value.to_string();
-        Report::build(ReportKind::Error, self.span)
+        error_report(self.span)
             .with_message(message)
             .with_label(Label::new(self.span).with_message("Here"))
             .finish()
@@ -272,7 +278,7 @@ pub enum IRError {
 impl IntoDiagnosticReport for Located<IRError> {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
         let message = self.value.to_string();
-        Report::build(ReportKind::Error, self.span)
+        error_report(self.span)
             .with_message(message)
             .with_label(Label::new(self.span).with_message("Here"))
             .finish()
@@ -307,7 +313,7 @@ pub enum CodegenError {
 impl IntoDiagnosticReport for Located<CodegenError> {
     fn to_diagnostic_report(self) -> Report<'static, SimpleSpan> {
         let message = self.value.to_string();
-        Report::build(ReportKind::Error, self.span)
+        error_report(self.span)
             .with_message(message)
             .with_label(Label::new(self.span).with_message("Here"))
             .finish()

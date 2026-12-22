@@ -5,6 +5,10 @@ protocol ExpressibleByIntegerLiteral {
     fn init(value: Int) -> Self;
 }
 
+protocol ExpressibleByFloatLiteral {
+    fn init(value: Float) -> Self;
+}
+
 protocol ExpressibleByBooleanLiteral {
     fn init(value: Bool) -> Self;
 }
@@ -46,6 +50,11 @@ protocol ExpressibleByArrayLiteral {
 protocol Equatable {
     fn ==(self: Self, other: Self) -> Bool;
     fn !=(self: Self, other: Self) -> Bool;
+}
+
+// Equal keys must have equal hashes; collisions are allowed.
+protocol Hashable {
+    fn hash(self: Self) -> Int;
 }
 
 protocol Comparable {

@@ -591,6 +591,25 @@ impl Analyzer {
                     }
                 }
             }
+            TypeKind::Callable(params, ret) => {
+                if let TypeKind::Callable(actual_params, actual_ret) =
+                    actual.get_kind(&self.type_store).clone()
+                    && params.len() == actual_params.len()
+                {
+                    for (lhs, rhs) in params
+                        .into_iter()
+                        .zip(actual_params)
+                        .chain([(ret, actual_ret)])
+                    {
+                        self.infer_pattern(
+                            Type::new(lhs, pattern.span),
+                            Type::new(rhs, actual.span),
+                            inferred,
+                            aliases,
+                        );
+                    }
+                }
+            }
             _ => (),
         }
     }
@@ -754,6 +773,10 @@ impl Analyzer {
             TypeKind::GenericInstance(_, items) | TypeKind::Tuple(items) => {
                 items.iter().any(|id| self.mentions_parameter(*id, params))
             }
+            TypeKind::Callable(items, ret) => {
+                self.mentions_parameter(*ret, params)
+                    || items.iter().any(|id| self.mentions_parameter(*id, params))
+            }
             _ => false,
         }
     }
@@ -786,7 +809,7 @@ impl Analyzer {
             analyzed.insert(0);
         }
         let Some((id, template)) = self.call_template(call) else {
-            self.analyze_expr(&mut call.callee, resolving);
+            self.analyze_callee(&mut call.callee, resolving);
             return Ok(analyzed);
         };
         let StmtKind::Fn(f) = &template.kind else {

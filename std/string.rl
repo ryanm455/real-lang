@@ -1,5 +1,5 @@
 // String indices and lengths refer to UTF-8 bytes.
-struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable {
+struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable, Hashable {
     type Storage = Array<Builtin.UInt8>;
     let bytes: Storage;
 
@@ -72,6 +72,17 @@ struct String: ExpressibleByStringLiteral, Equatable, Comparable, Describable {
     pub fn <=(self: Self, other: Self) -> Bool { ret self.compare(other) <= 0; }
     pub fn >(self: Self, other: Self) -> Bool { ret self.compare(other) > 0; }
     pub fn >=(self: Self, other: Self) -> Bool { ret self.compare(other) >= 0; }
+
+    // Bounded non-cryptographic hash over the same UTF-8 bytes as equality.
+    pub fn hash(self: Self) -> Int {
+        let mut value = 0;
+        let mut index = 0;
+        while index < self.len() {
+            value = (value * 131 + self.byte(index)) % 2147483647;
+            index = index + 1;
+        }
+        ret value;
+    }
 
     pub fn describe(self: Self) -> String { ret self; }
 }

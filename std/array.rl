@@ -59,6 +59,16 @@ struct Array<T>: Collection, ExpressibleByArrayLiteral, Drop {
         self.count = self.count + 1;
     }
 
+    // Unlike indexed assignment, preserve ownership of the old value.
+    // Private to the bundled library; used for dictionary replacement.
+    pub fn Builtin_replaceAt(mut self: Self, index: Int, consuming item: T) -> T {
+        Builtin.checkRange::<T>(index, index + 1, self.count);
+        self.reserve(0);
+        let previous = Builtin.take::<T>(self.storage, index, self.count);
+        Builtin.initialize::<T>(self.storage, index, self.count, item);
+        ret previous;
+    }
+
     pub fn remove(mut self: Self, index: Int) -> T {
         Builtin.checkRange::<T>(index, index + 1, self.count);
         self.reserve(0);

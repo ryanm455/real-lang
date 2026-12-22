@@ -36,7 +36,7 @@ cannot be named by any user source.
 
 An imported file only declares functions with bodies, types and protocols.
 Put executable top-level code, globals and foreign function declarations in
-the entry file. Linking still starts at its generated entry point.
+the entry file. Linking still starts at its generated entry point. [Package manifests](docs/PACKAGES.md) add local dependency namespaces without changing single-file builds.
 
 ## Functions, bindings and conditions
 
@@ -75,6 +75,40 @@ expressions of the same type (or convert to the expected type), and only
 the selected arm runs. This does not change the statement form of `if`.
 `a && b` skips `b` when `a` is false, and `a || b` skips `b` when
 `a` is true. Both operands are checked as `Bool`.
+
+## Numbers and booleans
+
+`Int` is a signed, two's-complement 64-bit integer. Addition, subtraction,
+multiplication and unary negation wrap modulo 2⁶⁴. `Int.minValue()` and
+`Int.maxValue()` provide its bounds. Division truncates towards zero, and a
+nonzero remainder has the sign of the dividend. Division by zero,
+remainder by zero and `Int.minValue() / -1` trap; the corresponding
+remainder by `-1` is zero.
+
+Use `bitAnd`, `bitOr`, `bitXor`, and `bitNot` for bitwise operations.
+`shiftLeft` discards bits shifted out; `shiftRight` fills with the sign
+bit. Counts outside 0–63 trap. `checkedAbs()` returns `none` when the
+positive magnitude would not fit in an `Int`. Booleans support `!`,
+short-circuiting `&&` and `||`, and the eager method `xor`.
+
+`Float` uses IEEE 754 binary64 (53 bits of precision, about 15–17 decimal
+digits). Write decimal literals such as `0.125`, `1.25e2` or `5e-1`;
+literals that overflow binary64 are rejected. Float arithmetic supports
+`+`, `-`, `*` and `/`, with round-to-nearest, ties-to-even. Zero can be
+positive or negative; the two compare equal. Division by zero produces
+signed infinity for nonzero finite numerators and NaN for zero divided by
+zero. `Float.nan()`, `Float.infinity()`, `isNaN()`, `isInfinite()` and
+`isFinite()` expose exceptional values. NaN compares unequal to everything,
+including itself; ordering comparisons involving NaN are false.
+
+Use `abs()`, `sqrt()`, `floor()`, `ceil()`, `trunc()` and `round()`
+on floats. `sqrt()` yields NaN on negative input except negative zero.
+`round()` chooses the nearest integral float, ties to even. The rounding
+functions preserve infinities and NaN. There are no implicit mixed
+`Int`/`Float` operators: `Int.toFloat()` rounds as needed,
+`Int.toFloatExact()` returns `none` if rounding would change the value,
+and `Float.toInt()` truncates towards zero or returns `none` for an
+out-of-range value, infinity or NaN.
 
 ## Generic structs
 
@@ -463,6 +497,50 @@ The first line of output is `Hello, Zoë! Next year you'll be 30.` The second is
 
 A borrowed argument such as `"a" + "b"` in `print("a" + "b")` stays alive until the call returns. The compiler then releases temporary arguments in reverse order. If the call lends part of the argument back to you, give the owner a name first, as in `let items = ["a"]; let first = items[0];`.
 
+## Dictionaries and sets
+
+```real-lang
+let mut ages = dictionary::<String, Int>();
+ages.insert("Zoë", 29);
+ages.insert("Ada", 36);
+let previous = ages.insert("Zoë", 30); // Optional.some(29)
+let unknown = ages.get("Lin");         // Optional.none()
+for entry in ages {
+    print("\(entry.key): \(entry.value)");
+}
+
+let mut names = set::<String>();
+names.insert("Zoë"); // true
+names.insert("Zoë"); // false
+names.remove("Ada"); // false
+```
+
+Keys need `Equatable`, `Hashable` and `Copyable`. `Int`, `Bool` and
+`String` implement `hash() -> Int`. Equal keys must produce the same hash,
+and neither hashing nor equality may change while the key is stored. Unequal
+keys may collide; equality decides whether they are the same entry. String
+hashing uses the same UTF-8 bytes that string equality compares. These are
+non-cryptographic collection hashes.
+
+- A dictionary's `insert(key, value)` consumes the value and returns
+  the previous owned value, or `Optional.none()` for a new key.
+  `remove(key)` similarly transfers ownership of the value, or returns
+  none for an absent key. A replacement keeps the original key and position.
+- `containsKey(key)`, `len()` and `keys()` work with move-only values.
+  `get(key)` and direct `for entry in dictionary` require copyable values
+  because they yield owned copies. Use the `keys()` snapshot to traverse
+  keys without copying unique values.
+- Set `insert(item)` and `remove(item)` return whether the membership
+  changed. `contains(item)` tests membership; `len()` counts the unique
+  elements.
+- Enumeration follows insertion order. Removing and reinserting a key
+  or element puts it at the end. Copies and iterators snapshot storage
+  using copy-on-write; mutations do not change existing copies or
+  snapshot iterators.
+- The bucket table uses linear probing and grows as it fills. Removal
+  shifts the dense entries and rebuilds the bucket table to preserve
+  order and keep colliding keys reachable.
+
 ## Console input and text files
 
 `readLine() -> Result<String?, IOError>` reads one line of UTF-8 from standard input. A newline is not part of the returned text: it removes the trailing LF and an adjacent CR, if present. A blank line is `ok(some(""))`, end-of-file before any bytes is `ok(none())`, and a final line without a newline is still returned. Malformed UTF-8 returns `err(invalidUtf8)` after consuming that line; the next call can read the following line. See [the native example](examples/io.rl).
@@ -516,3 +594,20 @@ alias. An alias whose structure exposes a function type parameter (for example
 `Bag<T>`) can participate in generic argument inference. The compiler does not
 infer arguments by reversing associated type projections. Use the original type
 name in a `new` expression.
+## Function values
+
+A named, non-generic function with borrowed parameters can be used as a
+value. The type `fn(Int) -> Int` describes its parameter and result types,
+not the declaration name. A callback can be called, returned or passed to
+another function. Use `Nil` for a function with no result.
+
+```real-lang
+fn double(x: Int) -> Int { ret x * 2; }
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { ret f(x); }
+let transform: fn(Int) -> Int = double;
+print("\(apply(transform, 5))");
+```
+
+Capturing local functions are currently callable by name only. This initial
+callable ABI does not erase mutable or consuming argument modes into a
+borrowed-parameter type.

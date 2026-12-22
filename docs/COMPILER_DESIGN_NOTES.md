@@ -39,11 +39,24 @@ The [library](../std/array.rl) chooses between relocation and duplication. Uniqu
 
 The native compiler lowers the typed AST directly to Cranelift. The frontend owns the type store during analysis and hands the frozen store and function bodies to code generation. `--emit-ir` records the Cranelift functions already compiled for the object file. The [experimental transform](../ir/src/transform.rs) separately borrows the syntax tree and type store and returns its own module. It has no native backend.
 
+Keep the experimental IR independent of native compilation. New syntax first
+needs typed-AST and native tests; do not duplicate its lowering in the
+experimental module without an inspection use case. Unsupported inspection
+nodes should return a span-bearing diagnostic. The CLI's `--emit-ir` continues
+to dump Cranelift output, not the experimental representation.
+
 ## Verifying changes
 
 Run `cargo test --workspace --no-fail-fast`. Each [portable fixture](../compiler-tests/src/lib.rs) is a separate test. Register new files in the passing list or add a failing case with a diagnostic substring. Passing cases must emit an object. The harness writes no snapshots and has no update mode. Target-specific calling conventions and symbol spellings stay out of the expectations.
 
 The [driver tests](../cli/tests/driver.rs) run the same program with and without IR inspection, compare repeated dumps, and check shadowed bindings and bounds traps. The [ownership tests](../cli/tests/ownership.rs) use a C fixture to record destructor order. Linux native tests require GCC. Use `cargo test -p compiler-tests function_call` to filter the portable suite.
+
+Run `cargo test -p cli --test diagnostics` for the source-span, output-path and
+deterministic malformed-input checks. The corpus mutates short, valid sources at
+UTF-8 character boundaries and checks that the CLI either analyses them or
+reports an error without panicking; it never runs generated native programs.
+Add a small named regression for each confirmed compiler crash rather than
+depending on the corpus to rediscover it.
 
 For a Linux allocator check, run the following with GCC and libasan installed. This links the allocator interceptors and checks leaks. Cranelift-generated instructions do not receive sanitizer instrumentation.
 

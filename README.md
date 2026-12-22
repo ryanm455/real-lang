@@ -8,7 +8,7 @@ This project has been in development for many years (on and off) with the langua
 
 ## Running the compiler
 
-Build from the repository root with Rust nightly. Native compilation on Linux requires GCC. The build embeds the top-level sources in [std](std/), so the resulting compiler works from any directory. The entry file can also [import declarations from other files](SYNTAX.md#modules).
+Build from the repository root with Rust nightly. Native compilation on Linux requires GCC. The build embeds the top-level sources in [std](std/), so the resulting compiler works from any directory. The entry file can also [import declarations from other files](SYNTAX.md#modules). To build a local package with a manifest and lock, see [local packages](docs/PACKAGES.md).
 
 ```sh
 cargo run -p cli -- --analyze-only examples/collection.rl

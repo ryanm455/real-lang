@@ -182,7 +182,7 @@ impl Analyzer {
             byte,
             &builtin_ty_rc,
         );
-        self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
+        let float_ty = self.add_builtin_type("Float64", BuiltinType::Float(64), &builtin_ty_rc);
         let bool_ty = self.add_builtin_type("Bool", BuiltinType::Bool, &builtin_ty_rc);
         let raw_pointer =
             self.add_builtin_type("RawPointer", BuiltinType::RawPointer, &builtin_ty_rc);
@@ -191,7 +191,12 @@ impl Analyzer {
         self.add_builtin_method("write_byte", vec![("byte", byte)], void, &builtin_ty_rc);
 
         for (names, result) in [
-            (&["add", "sub", "mul", "div", "rem"][..], int64_ty),
+            (
+                &[
+                    "add", "sub", "mul", "div", "rem", "and", "or", "xor", "shl", "shr",
+                ][..],
+                int64_ty,
+            ),
             (&["eq", "ne", "lt", "le", "gt", "ge"][..], bool_ty),
         ] {
             for name in names {
@@ -202,6 +207,35 @@ impl Analyzer {
                     &builtin_ty_rc,
                 );
             }
+        }
+
+        for (names, result) in [
+            (&["add", "sub", "mul", "div"][..], float_ty),
+            (&["eq", "ne", "lt", "le", "gt", "ge"][..], bool_ty),
+        ] {
+            for name in names {
+                self.add_builtin_method(
+                    &format!("float64_{name}"),
+                    vec![("a", float_ty), ("b", float_ty)],
+                    result,
+                    &builtin_ty_rc,
+                );
+            }
+        }
+        for name in ["abs", "sqrt", "floor", "ceil", "nearest", "trunc"] {
+            self.add_builtin_method(
+                &format!("float64_{name}"),
+                vec![("value", float_ty)],
+                float_ty,
+                &builtin_ty_rc,
+            );
+        }
+        for (name, input, output) in [
+            ("int64_not", int64_ty, int64_ty),
+            ("int64_to_float64", int64_ty, float_ty),
+            ("float64_to_int64", float_ty, int64_ty),
+        ] {
+            self.add_builtin_method(name, vec![("value", input)], output, &builtin_ty_rc);
         }
 
         self.add_builtin_method(
@@ -335,28 +369,7 @@ impl Analyzer {
 
         self.analysis_depth += 1;
         self.extract_generic_methods(ast);
-        // Pass 1: Register all top-level declarations (names only)
-        let mut declarations = HashSet::new();
-        for stmt in ast.iter() {
-            let name = match &stmt.kind {
-                StmtKind::Struct(def) => Some(def.name),
-                StmtKind::Protocol(def) => Some(def.name),
-                StmtKind::Type(_, (name, _), _) => Some(*name),
-                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
-                _ => None,
-            };
-            if let Some(name) = name
-                && !declarations.insert(name)
-            {
-                return Err(vec![Located::new(
-                    SemanticError::InvalidTypeDeclaration {
-                        message: format!("Duplicate declaration of {name}"),
-                    },
-                    stmt.span,
-                )]);
-            }
-            self.register_names(stmt);
-        }
+        self.register_scope_names(ast)?;
         self.capture_aliases(ast);
         ast.retain(|stmt| !self.register_template(stmt));
         for stmt in ast.iter() {
@@ -402,6 +415,34 @@ impl Analyzer {
 
         self.symbol_table.exit_scope();
 
+        Ok(())
+    }
+
+    fn register_scope_names(
+        &mut self,
+        statements: &[Stmt],
+    ) -> Result<(), Vec<Located<SemanticError>>> {
+        let mut declarations = HashSet::new();
+        for stmt in statements {
+            let name = match &stmt.kind {
+                StmtKind::Struct(def) => Some(def.name),
+                StmtKind::Protocol(def) => Some(def.name),
+                StmtKind::Type(_, (name, _), _) => Some(*name),
+                StmtKind::Fn(f) => Some(f.borrow().prototype.name),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !declarations.insert(name)
+            {
+                return Err(vec![Located::new(
+                    SemanticError::InvalidTypeDeclaration {
+                        message: format!("Duplicate declaration of {name}"),
+                    },
+                    stmt.span,
+                )]);
+            }
+            self.register_names(stmt);
+        }
         Ok(())
     }
 
@@ -592,10 +633,18 @@ impl Analyzer {
             StmtKind::Fn(f) => self.resolve_signature(&f.borrow().prototype, resolving),
             StmtKind::Prototype(p) => self.resolve_signature(&p.borrow(), resolving),
             StmtKind::Struct(uncomp_ty) => {
-                let owner = self.symbol_table.lookup(&uncomp_ty.name).unwrap();
-                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                let Some(TypeKind::CompositeDefinition(cp)) = self
+                    .symbol_table
+                    .lookup(&uncomp_ty.name)
+                    .map(|ty| ty.get_kind(&self.type_store).clone())
                 else {
-                    unreachable!()
+                    self.errors.push(Located::new(
+                        SemanticError::Redeclaration {
+                            name: uncomp_ty.name.to_string(),
+                        },
+                        stmt.span,
+                    ));
+                    return;
                 };
 
                 for stmt in &uncomp_ty.body {
@@ -1046,9 +1095,7 @@ impl Analyzer {
                 // Methods also enter here without a standalone declaration pass.
                 self.resolve_signature(&f.borrow().prototype, resolving);
                 self.register_prototype_args(&f.borrow().prototype);
-                for stmt in f.borrow().body.iter() {
-                    self.register_names(stmt);
-                }
+                self.register_scope_names(&f.borrow().body)?;
 
                 self.capture_aliases(&f.borrow().body);
                 for stmt in f.borrow().body.iter() {
@@ -1067,10 +1114,16 @@ impl Analyzer {
                 self.symbol_table.exit_scope();
             }
             StmtKind::Struct(uncomp_composite_ty) => {
-                let owner = *self.symbol_table.lookup(&uncomp_composite_ty.name).unwrap();
-                let TypeKind::CompositeDefinition(cp) = owner.get_kind(&self.type_store).clone()
+                let owner = self.symbol_table.lookup(&uncomp_composite_ty.name).copied();
+                let Some((owner, TypeKind::CompositeDefinition(cp))) =
+                    owner.map(|ty| (ty, ty.get_kind(&self.type_store).clone()))
                 else {
-                    unreachable!()
+                    return Err(vec![Located::new(
+                        SemanticError::Redeclaration {
+                            name: uncomp_composite_ty.name.to_string(),
+                        },
+                        stmt.span,
+                    )]);
                 };
                 self.symbol_table.enter_scope();
                 self.symbol_table.add_symbol(Symbol::intern("Self"), owner);
@@ -1123,6 +1176,20 @@ impl Analyzer {
         self.errors.push(Located::new(error, expr.span));
         let invalid_id = self.type_store.add(TypeKind::Invalid);
         self.type_store.set(expr.ty.get_id(), invalid_id);
+    }
+
+    fn analyze_callee(&mut self, callee: &mut Expr, resolving: &mut HashSet<Symbol>) {
+        // A direct call names a declaration; using that same name as an
+        // ordinary expression materializes a checked function address.
+        if let ExprKind::Variable(name) = callee.kind
+            && let Some(&ty) = self.symbol_table.lookup(&name)
+            && matches!(ty.get_kind(&self.type_store), TypeKind::Function(_))
+            && !self.function_templates.contains_key(&ty.get_id())
+        {
+            self.type_store.set(callee.ty.get_id(), ty.get_id());
+        } else {
+            self.analyze_expr(callee, resolving);
+        }
     }
 
     fn analyze_expr<'a>(
@@ -1198,6 +1265,31 @@ impl Analyzer {
                     } else {
                         new_ty
                     };
+                    if let TypeKind::Function(decl) = new_ty.get_kind(&self.type_store) {
+                        if decl.borrows_result
+                            || decl.buffer_op.is_some()
+                            || decl
+                                .modes
+                                .iter()
+                                .any(|m| *m != syntax::ast::ParamMode::Borrow)
+                        {
+                            self.report_error_and_set_invalid(
+                                SemanticError::InvalidOperation {
+                                    message: "Function values require borrowed parameters and an owned result".into(),
+                                },
+                                expr,
+                            );
+                            return &expr.ty;
+                        }
+                        let kind = TypeKind::Callable(
+                            decl.params.iter().map(|(_, ty)| ty.get_id()).collect(),
+                            decl.return_type.get_id(),
+                        );
+                        let id = self.type_store.add(kind);
+                        expr.kind = ExprKind::FunctionValue(*name);
+                        self.type_store.set(expr.ty.get_id(), id);
+                        return &expr.ty;
+                    }
                     self.type_store.set(expr.ty.get_id(), new_ty.get_id());
                 } else {
                     self.report_error_and_set_invalid(
@@ -1268,7 +1360,16 @@ impl Analyzer {
                 self.analyze_expr(&mut op.rhs, resolving);
                 let name = match op.op {
                     syntax::ast::UnaryOp::Not => "Bool",
-                    syntax::ast::UnaryOp::Neg | syntax::ast::UnaryOp::Pos => "Int",
+                    syntax::ast::UnaryOp::Neg | syntax::ast::UnaryOp::Pos => {
+                        let operand = op.rhs.ty.get_kind(&self.type_store);
+                        if matches!(operand, TypeKind::UnresolvedLiteral(LiteralType::Float))
+                            || matches!(operand, TypeKind::CompositeInstance(def) if def.borrow().name.as_str() == "Float")
+                        {
+                            "Float"
+                        } else {
+                            "Int"
+                        }
+                    }
                 };
                 if let Some(def) = self.symbol_table.lookup(&Symbol::intern(name)).copied() {
                     let target = self.convert_definition_to_instance(&def);
@@ -1309,8 +1410,11 @@ impl Analyzer {
                         .set(expr.ty.get_id(), call_expr.callee.ty.get_id());
                     return &expr.ty;
                 }
-                let TypeKind::Function(function) =
-                    call_expr.callee.ty.get_kind(&self.type_store).clone()
+                let Some(function) = call_expr
+                    .callee
+                    .ty
+                    .get_kind(&self.type_store)
+                    .signature(call_expr.callee.span)
                 else {
                     self.report_error_and_set_invalid(
                         SemanticError::InvalidCallExpression {
@@ -1457,6 +1561,12 @@ impl Analyzer {
         let ExprKind::Access(lhs, field_name) = &mut expr.kind else {
             unreachable!()
         };
+        if matches!(
+            lhs.ty.get_kind(&self.type_store),
+            TypeKind::UnresolvedLiteral(_)
+        ) {
+            self.default_unresolved_in_expr(lhs);
+        }
         let lhs_ty = lhs.ty;
         if matches!(lhs_ty.get_kind(&self.type_store), TypeKind::CompositeInstance(d) | TypeKind::CompositeDefinition(d) if !d.borrow().cases.is_empty())
         {
@@ -1485,7 +1595,7 @@ impl Analyzer {
             && let TypeKind::CompositeInstance(def) = lhs_ty.get_kind(&self.type_store)
             && matches!(
                 (def.borrow().name.as_str(), field_name.as_str()),
-                ("Int" | "Bool", "value") | ("String", "bytes")
+                ("Int" | "Float" | "Bool", "value") | ("String", "bytes")
             )
         {
             self.report_error_and_set_invalid(
@@ -1740,7 +1850,7 @@ impl Analyzer {
                 span,
             )
         };
-        if matches!(inst.name.as_str(), "Int" | "Bool")
+        if matches!(inst.name.as_str(), "Int" | "Float" | "Bool")
             && !self.type_store.is_stdlib_file(span.file_id)
         {
             return Err(Located::new(
@@ -2010,6 +2120,21 @@ impl Analyzer {
                     .type_store
                     .add(TypeKind::Array(substituted_inner_ty.get_id()));
                 Type::new(new_id, ty.span)
+            }
+            TypeKind::Callable(params, ret) => {
+                let params = params
+                    .into_iter()
+                    .map(|id| {
+                        self.substitute_type(&Type::new(id, ty.span), substitution_map)
+                            .get_id()
+                    })
+                    .collect();
+                let ret = self.substitute_type(&Type::new(ret, ty.span), substitution_map);
+                Type::new(
+                    self.type_store
+                        .add(TypeKind::Callable(params, ret.get_id())),
+                    ty.span,
+                )
             }
             TypeKind::Tuple(inner_ty_ids) => {
                 let substituted_inner_tys: Vec<TypeId> = inner_ty_ids
@@ -2332,6 +2457,11 @@ impl Analyzer {
                 let inner_ty = self.resolve_type(&inner_ty, self_struct_def, resolving);
                 let new_extern_id = self.type_store.add(TypeKind::Array(inner_ty.get_id()));
                 self.type_store.set(ty.get_id(), new_extern_id);
+            }
+            TypeKind::Callable(params, ret) => {
+                for id in params.into_iter().chain([ret]) {
+                    self.resolve_type(&Type::new(id, ty.span), self_struct_def, resolving);
+                }
             }
             TypeKind::Tuple(inner_ty_ids) => {
                 let mut resolved_inner_types = Vec::new();
