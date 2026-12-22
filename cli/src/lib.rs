@@ -6,6 +6,7 @@ use semantic::semantic_processing;
 use std::{collections::HashMap, path::Path};
 
 mod modules;
+pub mod packages;
 use syntax::{SourceOrigin, parse_source, type_provider::TypeStorage};
 type ReportTy = Report<'static, errors::SimpleSpan>;
 
@@ -43,6 +44,42 @@ type Diagnostics = (Vec<ReportTy>, SourceMap);
 
 pub fn compile_file(
     file_name: &Path,
+    opt_level: &str,
+    verbose: bool,
+    parse_only: bool,
+    analyze_only: bool,
+) -> Result<Option<Compiler>, Diagnostics> {
+    compile(
+        file_name,
+        None,
+        opt_level,
+        verbose,
+        parse_only,
+        analyze_only,
+    )
+}
+
+pub fn compile_project_file(
+    file_name: &Path,
+    project: &packages::Project,
+    opt_level: &str,
+    verbose: bool,
+    parse_only: bool,
+    analyze_only: bool,
+) -> Result<Option<Compiler>, Diagnostics> {
+    compile(
+        file_name,
+        Some(project),
+        opt_level,
+        verbose,
+        parse_only,
+        analyze_only,
+    )
+}
+
+fn compile(
+    file_name: &Path,
+    project: Option<&packages::Project>,
     opt_level: &str,
     verbose: bool,
     parse_only: bool,
@@ -89,7 +126,7 @@ pub fn compile_file(
         combined_ast.extend(ast);
     }
 
-    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose)?;
+    let user = modules::load(&absolute, err_fn, type_store, sources_map, verbose, project)?;
     combined_ast.extend(user.statements);
     let mut type_store = user.types;
     let sources_map = user.sources;
