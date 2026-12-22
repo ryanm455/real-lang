@@ -15,7 +15,15 @@ use std::{
 struct Args {
     // Input file to compile
     #[clap(value_parser)]
-    input: PathBuf,
+    input: Option<PathBuf>,
+
+    /// Build a local package from a Real manifest instead of a single source.
+    #[clap(long, value_parser)]
+    manifest_path: Option<PathBuf>,
+
+    /// Require the existing lock file to match, without rewriting it.
+    #[clap(long)]
+    locked: bool,
 
     // Emit IR
     #[clap(short, long)]
@@ -110,8 +118,26 @@ fn main() {
 
     let started = Instant::now();
 
+    let project = match (&args.input, &args.manifest_path) {
+        (None, Some(path)) => Some(
+            cli::packages::open(path, args.locked).unwrap_or_else(|err| {
+                eprintln!("Package error: {err}");
+                std::process::exit(1);
+            }),
+        ),
+        (Some(_), None) if !args.locked => None,
+        _ => {
+            eprintln!("Specify one entry file or --manifest-path; --locked requires a manifest");
+            std::process::exit(2);
+        }
+    };
+    let input = project
+        .as_ref()
+        .map(|project| &project.entry)
+        .or(args.input.as_ref())
+        .unwrap();
     let output_path = args.output.unwrap_or_else(|| {
-        args.input.with_extension(if cfg!(target_os = "windows") {
+        input.with_extension(if cfg!(target_os = "windows") {
             "exe"
         } else {
             ""
@@ -119,18 +145,30 @@ fn main() {
     });
 
     if args.verbose {
-        println!("Input file: {}", args.input.display());
+        println!("Input file: {}", input.display());
         println!("Output file: {}", output_path.display());
         println!("Optimization level: {}", args.opt_level);
     }
 
-    match cli::compile_file(
-        &args.input,
-        &args.opt_level,
-        args.verbose,
-        args.parse_only,
-        args.analyze_only,
-    ) {
+    let result = if let Some(project) = &project {
+        cli::compile_project_file(
+            input,
+            project,
+            &args.opt_level,
+            args.verbose,
+            args.parse_only,
+            args.analyze_only,
+        )
+    } else {
+        cli::compile_file(
+            input,
+            &args.opt_level,
+            args.verbose,
+            args.parse_only,
+            args.analyze_only,
+        )
+    };
+    match result {
         Ok(Some(compiler)) => {
             if args.emit_ir {
                 // Emit IR
@@ -146,6 +184,12 @@ fn main() {
                             "Compilation failed: {}",
                             String::from_utf8_lossy(&output.stderr)
                         );
+                        std::process::exit(1);
+                    }
+                    if let Some(project) = &project
+                        && let Err(err) = project.write_lock()
+                    {
+                        eprintln!("Package error: {err}");
                         std::process::exit(1);
                     }
                 }

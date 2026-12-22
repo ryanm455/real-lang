@@ -36,7 +36,7 @@ cannot be named by any user source.
 
 An imported file only declares functions with bodies, types and protocols.
 Put executable top-level code, globals and foreign function declarations in
-the entry file. Linking still starts at its generated entry point.
+the entry file. Linking still starts at its generated entry point. [Package manifests](docs/PACKAGES.md) add local dependency namespaces without changing single-file builds.
 
 ## Functions, bindings and conditions
 
