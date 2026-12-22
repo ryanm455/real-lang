@@ -222,6 +222,71 @@ counts(5, 5);
 
 #[test]
 #[cfg(target_os = "linux")]
+fn insert_remove_and_pop_reuse_capacity_and_only_detach_on_write() {
+    check_allocations(
+        r#"
+fn edit() {
+    let mut a = [1, 2];
+    a.reserve(8);
+    counts(2, 1);
+    a.insert(1, 42);
+    let middle = a.remove(1);
+    a.pop();
+    counts(2, 1);
+    let alias = a;
+    a.insert(1, middle);
+    counts(3, 1);
+    a.remove(1);
+    a.pop();
+    a.pop();
+    counts(3, 1);
+}
+edit();
+counts(3, 3);
+"#,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn invalid_array_operation_indices_trap_even_with_reserved_space() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bounds.rl");
+    let exe = dir.path().join("bounds");
+    for op in [
+        "a.insert(-1, 3);",
+        "a.insert(3, 3);",
+        "a.remove(-1);",
+        "a.remove(2);",
+        "a.remove(9223372036854775807);",
+        "a.slice(2, 1);",
+        "a.slice(-1, 1);",
+        "a.slice(3, 3);",
+        "a.slice(0, 3);",
+    ] {
+        fs::write(&input, format!("let mut a = [1, 2]; a.reserve(8); {op}")).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_cli"))
+            .arg(&input)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let status = Command::new(&exe).current_dir(dir.path()).status().unwrap();
+        assert!(
+            matches!(status.signal(), Some(4 | 5)),
+            "expected bounds trap for {op}, got {status}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn iteration_releases_snapshots_and_ranges_allocate_nothing() {
     check_allocations(
         r#"

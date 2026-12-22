@@ -23,6 +23,7 @@ impl Analyzer {
     ) -> Result<(), Vec<Located<SemanticError>>> {
         let mut checker = Analyzer::new(self.file_id, self.type_store.clone());
         checker.symbol_table = self.symbol_table.clone();
+        checker.aliases = self.aliases.clone();
         checker.function_templates = self.function_templates.clone();
         checker.instantiation_cache = self.instantiation_cache.clone();
         // Nested blocks belong to the declaration, not an outer emission pass.
@@ -527,31 +528,65 @@ impl Analyzer {
         }
     }
 
-    fn infer_from(&self, pattern: Type, actual: Type, inferred: &mut HashMap<Symbol, Type>) {
-        match pattern.get_kind(&self.type_store) {
+    fn infer_from(&mut self, pattern: Type, actual: Type, inferred: &mut HashMap<Symbol, Type>) {
+        self.infer_pattern(pattern, actual, inferred, &mut HashSet::new());
+    }
+
+    fn infer_pattern(
+        &mut self,
+        pattern: Type,
+        actual: Type,
+        inferred: &mut HashMap<Symbol, Type>,
+        aliases: &mut HashSet<TypeId>,
+    ) {
+        match pattern.get_kind(&self.type_store).clone() {
             TypeKind::Named(name) => {
-                inferred.entry(*name).or_insert(actual);
+                inferred.entry(name).or_insert(actual);
             }
             TypeKind::GenericInstance(base, parameters) => {
-                if let TypeKind::Named(name) = self.type_store.get(*base)
-                    && let TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) =
-                        actual.get_kind(&self.type_store)
-                    && let Some((origin, args)) =
-                        self.type_store.specializations.get(&def.borrow().name)
+                let TypeKind::Named(name) = *self.type_store.get(base) else {
+                    return;
+                };
+                let patterns: Vec<_> = parameters
+                    .into_iter()
+                    .map(|id| Type::new(id, pattern.span))
+                    .collect();
+                if let Some((id, target, scope)) = self.alias_pattern(name, &patterns) {
+                    if aliases.insert(id) {
+                        let caller = scope.map(|scope| {
+                            std::mem::replace(&mut self.symbol_table, (*scope).clone())
+                        });
+                        self.infer_pattern(target, actual, inferred, aliases);
+                        if let Some(caller) = caller {
+                            self.symbol_table = caller;
+                        }
+                        aliases.remove(&id);
+                    }
+                    return;
+                }
+                let concrete = match actual.get_kind(&self.type_store) {
+                    TypeKind::CompositeInstance(def) | TypeKind::CompositeDefinition(def) => {
+                        def.borrow().name
+                    }
+                    _ => return,
+                };
+                if let Some((origin, args)) =
+                    self.type_store.specializations.get(&concrete).cloned()
                     && origin == name
                 {
-                    for (id, arg) in parameters.iter().zip(args) {
-                        self.infer_from(Type::new(*id, pattern.span), *arg, inferred);
+                    for (pattern, arg) in patterns.into_iter().zip(args) {
+                        self.infer_pattern(pattern, arg, inferred, aliases);
                     }
                 }
             }
             TypeKind::Tuple(items) => {
-                if let TypeKind::Tuple(types) = actual.get_kind(&self.type_store) {
-                    for (item, ty) in items.iter().zip(types) {
-                        self.infer_from(
-                            Type::new(*item, pattern.span),
-                            Type::new(*ty, actual.span),
+                if let TypeKind::Tuple(types) = actual.get_kind(&self.type_store).clone() {
+                    for (item, ty) in items.into_iter().zip(types) {
+                        self.infer_pattern(
+                            Type::new(item, pattern.span),
+                            Type::new(ty, actual.span),
                             inferred,
+                            aliases,
                         );
                     }
                 }
@@ -570,8 +605,8 @@ impl Analyzer {
             };
             let mut aliases = HashMap::new();
             for member in &def.body {
-                if let StmtKind::Type(_, (name, ty)) = &member.kind {
-                    aliases.insert(*name, *ty);
+                if let StmtKind::Type(_, (name, _), _) = &member.kind {
+                    aliases.insert(*name, member.span);
                 }
             }
             for member in std::mem::take(&mut def.body) {
@@ -593,7 +628,7 @@ impl Analyzer {
         &mut self,
         def: &UncompiledCompositeType,
         member: &Stmt,
-        aliases: &HashMap<Symbol, Type>,
+        aliases: &HashMap<Symbol, SimpleSpan>,
     ) -> Result<Stmt, Located<SemanticError>> {
         let StmtKind::Fn(f) = &member.kind else {
             unreachable!()
@@ -640,8 +675,20 @@ impl Analyzer {
             self.type_store.add(TypeKind::GenericInstance(base, args))
         };
         let receiver = Type::new(receiver, member.span);
+        // Qualify aliases with the receiver instead of substituting their
+        // targets here: targets may refer to other aliases or to Self.
+        let aliases = aliases
+            .iter()
+            .filter(|(name, _)| !outer.iter().chain(inner).any(|(param, _)| param == *name))
+            .map(|(&name, &span)| {
+                let id = self
+                    .type_store
+                    .add(TypeKind::Access(receiver.get_id(), name));
+                (name, Type::new(id, span))
+            })
+            .collect::<Vec<_>>();
         let mut substitutions: HashMap<_, _> =
-            aliases.iter().map(|(&name, ty)| (name, ty)).collect();
+            aliases.iter().map(|(name, ty)| (*name, ty)).collect();
         substitutions.insert(Symbol::intern("Self"), &receiver);
         let method = self.substitute_stmt(member, &substitutions);
         let StmtKind::Fn(f) = &method.kind else {
