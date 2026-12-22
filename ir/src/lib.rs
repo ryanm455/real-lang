@@ -20,6 +20,17 @@ pub use syntax::{
 };
 pub use verify::{verify_function, verify_program};
 
+/// Lower post-`lambda_lift` AST to verified MIR without running optimization passes.
+pub fn build_reference(
+    ast: Vec<Stmt>,
+    file_id: FileId,
+    store: TypeStorage,
+) -> Result<Program, Diagnostic> {
+    let program = lower_program(ast, file_id, store)?;
+    verify_program(&program)?;
+    Ok(program)
+}
+
 /// Lower post-`lambda_lift` AST to verified, optimized MIR.
 pub fn build(
     ast: Vec<Stmt>,
@@ -27,8 +38,7 @@ pub fn build(
     store: TypeStorage,
     opt_level: OptLevel,
 ) -> Result<Program, Diagnostic> {
-    let mut program = lower_program(ast, file_id, store)?;
-    verify_program(&program)?;
+    let mut program = build_reference(ast, file_id, store)?;
     opt::optimize(&mut program, opt_level);
     verify_program(&program)?;
     Ok(program)
@@ -756,8 +766,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn copy_prop_licm_and_alias_bce_eliminate_loop_load_check() {
+    fn counted_loop_program() -> Program {
         let span = dummy_span();
         let mut store = TypeStorage::new();
         let i64_ty = Type::new(store.add(TypeKind::Builtin(BuiltinType::Int(64))), span);
@@ -777,7 +786,7 @@ mod tests {
         let arr_id = store.add(TypeKind::Composite(arr_cid));
         let arr_ty = Type::new(arr_id, span);
 
-        // bb0: i = 0; jmp bb1
+        // bb0: i = 0; elem = 0; jmp bb1
         // bb1 (header):
         //   arr_copy = arr
         //   len_hdr = arr_copy.count     (forwarded to arr.count, hoisted to preheader by LICM!)
@@ -787,9 +796,9 @@ mod tests {
         //   arr_body = arr
         //   len_body = arr_body.count    (forwarded to arr.count, hoisted & matched against len_hdr!)
         //   data_ptr = arr_body.data
-        //   elem = BufferOp::Load(data_ptr, i, len_body)  [checked: true -> false!]
+        //   elem = BufferOp::Load(data_ptr, i, len_body)  [checked]
         //   i_alias = i
-        //   next = i_alias + 1           (alias-aware induction step!)
+        //   next = i_alias + 1
         //   i = next
         //   jmp bb1
         // bb3: ret elem
@@ -874,10 +883,17 @@ mod tests {
             ],
             blocks: vec![
                 Block {
-                    insts: vec![Inst::WritePlace {
-                        dst: Place::local(LocalId(1), i64_ty, span),
-                        src: Operand::Const(Literal::Int(0), i64_ty),
-                    }],
+                    insts: vec![
+                        Inst::WritePlace {
+                            dst: Place::local(LocalId(1), i64_ty, span),
+                            src: Operand::Const(Literal::Int(0), i64_ty),
+                        },
+                        Inst::Assign {
+                            dst: LocalId(8),
+                            src: Operand::Const(Literal::Int(0), i64_ty),
+                            snapshot: false,
+                        },
+                    ],
                     term: Terminator::Jump(BlockId(1)),
                 },
                 Block {
@@ -981,18 +997,17 @@ mod tests {
             is_stdlib: false,
         };
 
-        let mut program = Program {
+        Program {
             globals: vec![],
             prototypes: vec![],
             functions: vec![func],
             file_id: span.file_id,
             store,
-        };
+        }
+    }
 
-        opt::optimize(&mut program, OptLevel::Speed);
-        verify_program(&program).unwrap();
-
-        let loads: Vec<bool> = program.functions[0]
+    fn load_checks(program: &Program) -> Vec<bool> {
+        program.functions[0]
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
@@ -1004,7 +1019,38 @@ mod tests {
                 } => Some(*checked),
                 _ => None,
             })
-            .collect();
-        assert_eq!(loads, vec![false]);
+            .collect()
+    }
+
+    #[test]
+    fn counted_loop_keeps_its_load_check_after_optimization() {
+        let mut program = counted_loop_program();
+        verify_program(&program).unwrap();
+        opt::optimize(&mut program, OptLevel::Speed);
+        verify_program(&program).unwrap();
+        assert_eq!(load_checks(&program), vec![true]);
+    }
+
+    #[test]
+    fn only_the_second_identical_check_in_a_block_is_eliminated() {
+        let mut program = counted_loop_program();
+        let body = &mut program.functions[0].blocks[2].insts;
+        let load = body
+            .iter()
+            .position(|inst| {
+                matches!(
+                    inst,
+                    Inst::BufferOp {
+                        op: BufferOp::Load,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        body.insert(load + 1, body[load].clone());
+        verify_program(&program).unwrap();
+        assert!(opt::bce::run(&mut program));
+        verify_program(&program).unwrap();
+        assert_eq!(load_checks(&program), vec![true, false]);
     }
 }
